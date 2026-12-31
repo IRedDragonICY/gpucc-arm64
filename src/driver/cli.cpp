@@ -71,9 +71,16 @@ bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+bool is_shared_lib_path(const std::string& s) {
+    if (s.empty() || s[0] == '-') return false;
+    if (has_suffix(s, ".so")) return true;
+    size_t p = s.find(".so.");
+    return p != std::string::npos && p > 0;
+}
+
 void print_usage(FILE* fp) {
     fprintf(fp,
-        "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
+        "Usage: gpucc [options] file1.c [file2.c ...] [obj.o ...] [lib.a ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
@@ -84,6 +91,18 @@ void print_usage(FILE* fp) {
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
+        "  -T <script>            Use custom linker script (e.g. vmlinux.lds)\n"
+        "  -e <entry>             Set executable entry symbol\n"
+        "  --whole-archive        Include all members of subsequent archives\n"
+        "  --no-whole-archive     Stop including all members of subsequent archives\n"
+        "  --start-group / -(     Start archive rescan group\n"
+        "  --end-group / -)       End archive rescan group\n"
+        "  --gpu-ld / --host-ld   Use GPU in-VRAM linker (default) or host cc linker\n"
+        "  --gpu-kallsyms         Generate Linux kallsyms on GPU during kernel link\n"
+        "  --gpu-sorttable        Sort Linux __ex_table + ORC tables on GPU\n"
+        "  --emit-bzimage <path>  Package linked vmlinux into bootable x86 bzImage\n"
+        "  --linux-tree <dir>     Linux kernel tree path for bzImage packaging\n"
+        "  --exclude-archive-objs Exclude specified/compiled objects from input archives\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  -E, --dump-pp          Preprocess only and dump preprocessed source\n"
         "  --dump-tokens          Run frontend and dump token stream + brace matching\n"
@@ -103,14 +122,301 @@ void print_usage(FILE* fp) {
     );
 }
 
+namespace {
+
+struct LinkParseState {
+    bool whole_archive = false;
+    bool in_group      = false;
+};
+
+void record_input_file(const std::string& path, CliOpts& opt, const LinkParseState& st) {
+    if (has_suffix(path, ".o") || has_suffix(path, ".lo")) {
+        opt.link_inputs.push_back(path);
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::ObjectFile, path, UINT32_MAX, st.whole_archive, st.in_group
+        });
+    } else if (has_suffix(path, ".a")) {
+        opt.link_inputs.push_back(path);
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::ArchiveFile, path, UINT32_MAX, st.whole_archive, st.in_group
+        });
+    } else if (is_shared_lib_path(path)) {
+        opt.link_inputs.push_back(path);
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::SharedLib, path, UINT32_MAX, st.whole_archive, st.in_group
+        });
+    } else {
+        uint32_t tu_idx = (uint32_t)opt.inputs.size();
+        opt.inputs.push_back(path);
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::CompiledTu, path, tu_idx, st.whole_archive, st.in_group
+        });
+    }
+}
+
+// Parse a single linker-domain option token (either direct or unpacked from -Wl,...).
+// Returns true if the token was consumed as a linker option/item.
+bool parse_linker_token(
+    const std::string& a,
+    const std::vector<std::string>& stream,
+    size_t& idx,
+    bool from_wl,
+    CliOpts& opt,
+    LinkParseState& st)
+{
+    auto has_next = [&]() -> bool { return idx + 1 < stream.size(); };
+
+    if (a == "--whole-archive") {
+        st.whole_archive = true;
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::WholeArchive, "", UINT32_MAX, true, st.in_group
+        });
+        opt.link_flags.push_back("-Wl,--whole-archive");
+        return true;
+    }
+    if (a == "--no-whole-archive") {
+        st.whole_archive = false;
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::NoWholeArchive, "", UINT32_MAX, false, st.in_group
+        });
+        opt.link_flags.push_back("-Wl,--no-whole-archive");
+        return true;
+    }
+    if (a == "--start-group" || a == "-(") {
+        st.in_group = true;
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::StartGroup, "", UINT32_MAX, st.whole_archive, true
+        });
+        opt.link_flags.push_back("-Wl,--start-group");
+        return true;
+    }
+    if (a == "--end-group" || a == "-)") {
+        st.in_group = false;
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::EndGroup, "", UINT32_MAX, st.whole_archive, false
+        });
+        opt.link_flags.push_back("-Wl,--end-group");
+        return true;
+    }
+    if (a == "-T" && has_next()) {
+        opt.linker_script = stream[++idx];
+        opt.link_flags.push_back("-Wl,-T," + opt.linker_script);
+        return true;
+    }
+    if (a.rfind("-T", 0) == 0 && a.size() > 2 &&
+        a.rfind("-Ttext", 0) != 0 && a.rfind("-Tdata", 0) != 0 && a.rfind("-Tbss", 0) != 0) {
+        opt.linker_script = a.substr(2);
+        opt.link_flags.push_back("-Wl,-T," + opt.linker_script);
+        return true;
+    }
+    if (a == "--script" && has_next()) {
+        opt.linker_script = stream[++idx];
+        opt.link_flags.push_back("-Wl,-T," + opt.linker_script);
+        return true;
+    }
+    if (a.rfind("--script=", 0) == 0) {
+        opt.linker_script = a.substr(9);
+        opt.link_flags.push_back("-Wl,-T," + opt.linker_script);
+        return true;
+    }
+    if (a == "-e" && has_next()) {
+        opt.entry_symbol = stream[++idx];
+        opt.link_flags.push_back("-Wl,-e," + opt.entry_symbol);
+        return true;
+    }
+    if (from_wl && a.rfind("-e", 0) == 0 && a.size() > 2 && a.rfind("-export", 0) != 0) {
+        opt.entry_symbol = a.substr(2);
+        opt.link_flags.push_back("-Wl,-e," + opt.entry_symbol);
+        return true;
+    }
+    if (a == "--entry" && has_next()) {
+        opt.entry_symbol = stream[++idx];
+        opt.link_flags.push_back("-Wl,-e," + opt.entry_symbol);
+        return true;
+    }
+    if (a.rfind("--entry=", 0) == 0) {
+        opt.entry_symbol = a.substr(8);
+        opt.link_flags.push_back("-Wl,-e," + opt.entry_symbol);
+        return true;
+    }
+    if (a == "-L" && has_next()) {
+        std::string dir = stream[++idx];
+        opt.lib_dirs.push_back(dir);
+        opt.link_flags.push_back("-L" + dir);
+        return true;
+    }
+    if (a.rfind("-L", 0) == 0 && a.size() > 2) {
+        std::string dir = a.substr(2);
+        opt.lib_dirs.push_back(dir);
+        opt.link_flags.push_back(a);
+        return true;
+    }
+    if (a == "-l" && has_next()) {
+        std::string lib = stream[++idx];
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::LibraryFlag, lib, UINT32_MAX, st.whole_archive, st.in_group
+        });
+        opt.link_flags.push_back("-l" + lib);
+        return true;
+    }
+    if (a.rfind("-l", 0) == 0 && a.size() > 2) {
+        std::string lib = a.substr(2);
+        opt.link_items.push_back(LinkInputItem{
+            LinkInputKind::LibraryFlag, lib, UINT32_MAX, st.whole_archive, st.in_group
+        });
+        opt.link_flags.push_back(a);
+        return true;
+    }
+    if (a == "-z" && has_next()) {
+        std::string zopt = stream[++idx];
+        opt.z_options.push_back(zopt);
+        opt.link_flags.push_back("-Wl,-z," + zopt);
+        return true;
+    }
+    if (a.rfind("-z", 0) == 0 && a.size() > 2) {
+        std::string zopt = a.substr(2);
+        opt.z_options.push_back(zopt);
+        opt.link_flags.push_back("-Wl,-z," + zopt);
+        return true;
+    }
+    if (a == "--build-id") {
+        opt.build_id = "sha1";
+        opt.link_flags.push_back("-Wl,--build-id");
+        return true;
+    }
+    if (a.rfind("--build-id=", 0) == 0) {
+        opt.build_id = a.substr(11);
+        opt.link_flags.push_back("-Wl," + a);
+        return true;
+    }
+    if (a == "--orphan-handling" && has_next()) {
+        opt.orphan_handling = stream[++idx];
+        opt.link_flags.push_back("-Wl,--orphan-handling=" + opt.orphan_handling);
+        return true;
+    }
+    if (a.rfind("--orphan-handling=", 0) == 0) {
+        opt.orphan_handling = a.substr(18);
+        opt.link_flags.push_back("-Wl," + a);
+        return true;
+    }
+    if (a == "--no-warn-rwx-segments") {
+        opt.no_warn_rwx_segments = true;
+        opt.link_flags.push_back("-Wl,--no-warn-rwx-segments");
+        return true;
+    }
+    if (a == "--no-dynamic-linker") {
+        opt.no_dynamic_linker = true;
+        opt.link_flags.push_back("-Wl,--no-dynamic-linker");
+        return true;
+    }
+    if (a == "-m" && has_next()) {
+        opt.ld_emulation = stream[++idx];
+        opt.link_flags.push_back("-Wl,-m," + opt.ld_emulation);
+        return true;
+    }
+    if (a == "-melf_x86_64" || a == "-melf_i386") {
+        opt.ld_emulation = a.substr(2);
+        opt.link_flags.push_back("-Wl,-m," + opt.ld_emulation);
+        return true;
+    }
+    if (a == "-nostdlib") {
+        opt.nostdlib = true;
+        opt.link_flags.push_back(a);
+        return true;
+    }
+    if (a == "-nolibc") {
+        opt.nolibc = true;
+        opt.link_flags.push_back(a);
+        return true;
+    }
+    if (a == "-nodefaultlibs") {
+        opt.nodefaultlibs = true;
+        opt.link_flags.push_back(a);
+        return true;
+    }
+    if (a == "-static" || a == "-Bstatic") {
+        opt.is_static = true;
+        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : a);
+        return true;
+    }
+    if (a == "-no-pie" || a == "-nopie") {
+        opt.no_pie = true;
+        opt.is_pie = false;
+        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : "-no-pie");
+        return true;
+    }
+    if (a == "-pie") {
+        opt.is_pie = true;
+        opt.no_pie = false;
+        opt.link_flags.push_back(from_wl ? "-Wl,-pie" : "-pie");
+        return true;
+    }
+    if (a == "-shared") {
+        opt.is_shared = true;
+        opt.link_flags.push_back(from_wl ? "-Wl,-shared" : "-shared");
+        return true;
+    }
+    if (a == "-r" || a == "--relocatable") {
+        opt.is_relocatable = true;
+        opt.link_flags.push_back(from_wl ? "-Wl,-r" : "-r");
+        return true;
+    }
+    if (a == "-rdynamic") {
+        opt.is_rdynamic = true;
+        opt.link_flags.push_back(from_wl ? "-Wl,-export-dynamic" : "-rdynamic");
+        return true;
+    }
+    if (from_wl) {
+        // Inside -Wl,..., also recognize positional .o / .a / .so inputs (e.g. -Wl,--whole-archive,foo.a,--no-whole-archive)
+        if (!a.empty() && a[0] != '-' &&
+            (has_suffix(a, ".o") || has_suffix(a, ".lo") || has_suffix(a, ".a") || is_shared_lib_path(a))) {
+            record_input_file(a, opt, st);
+            return true;
+        }
+        // Preserve any unrecognized -Wl,<flag> verbatim for host fallback
+        opt.extra_wl_flags.push_back(a);
+        opt.link_flags.push_back("-Wl," + a);
+        return true;
+    }
+    return false;
+}
+
+void parse_wl_group(const std::string& payload, CliOpts& opt, LinkParseState& st) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= payload.size()) {
+        size_t comma = payload.find(',', start);
+        if (comma == std::string::npos) {
+            if (start < payload.size()) parts.push_back(payload.substr(start));
+            break;
+        }
+        parts.push_back(payload.substr(start, comma - start));
+        start = comma + 1;
+    }
+    for (size_t k = 0; k < parts.size(); k++) {
+        if (parts[k].empty()) continue;
+        parse_linker_token(parts[k], parts, k, true, opt, st);
+    }
+}
+
+} // namespace
+
 bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
+    std::vector<std::string> args;
+    args.reserve((size_t)(argc > 1 ? argc - 1 : 0));
+    for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
+
+    LinkParseState lstate;
+    for (size_t i = 0; i < args.size(); i++) {
+        const std::string& a = args[i];
+        auto has_next = [&]() -> bool { return i + 1 < args.size(); };
+
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
-        if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
-        if (a == "--timeout-ms" && i + 1 < argc) { i++; continue; }
+        if (a == "--daemon-sock" && has_next()) { i++; continue; }
+        if (a == "--timeout-ms" && has_next()) { i++; continue; }
         if (a.rfind("--timeout-ms=", 0) == 0) continue;
+
         if (a == "-c") { opt.compile_only = true; }
         else if (a == "-E" || a == "--dump-pp") { opt.dump_pp = true; }
         else if (a == "--dump-tokens") { opt.dump_tokens = true; }
@@ -119,22 +425,45 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--verify-elf") { opt.verify_elf = true; }
         else if (a == "--verify") { opt.verify_ir = true; opt.verify_elf = true; opt.verify_braces = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
-        else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
-        else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
-        else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
-        else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
+        else if (a == "-o" && has_next()) { opt.out_file = args[++i]; }
+        else if (a.rfind("-o", 0) == 0 && a.size() > 2 && a[2] != '-') { opt.out_file = a.substr(2); }
+        else if (a == "--outdir" && has_next()) { opt.out_dir = args[++i]; }
+        else if (a == "--emit-archive" && has_next()) { opt.emit_archive = args[++i]; }
+        else if (a == "--batch-size" && has_next()) {
+            opt.batch_size = (uint32_t)atoi(args[++i].c_str());
+            if (opt.batch_size < 1) opt.batch_size = 1;
+        }
         else if (a == "--profile") { opt.profile = true; }
         else if (a == "--arch=D" || a == "--arch=d") { /* default IR pipeline */ }
         else if (a.rfind("--arch=", 0) == 0) {
             fprintf(stderr, "gpucc: legacy backend '%s' has been removed; only the default Arch D IR pipeline is supported.\n", a.c_str());
             return false;
         }
-        else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
+        // GPU Linker & Kernel Packaging CLI Options
+        else if (a == "--gpu-ld") { opt.use_gpu_ld = true; opt.force_host_ld = false; }
+        else if (a == "--host-ld") { opt.use_gpu_ld = false; opt.force_host_ld = true; }
+        else if (a == "--gpu-kallsyms") { opt.gpu_kallsyms = true; }
+        else if (a == "--gpu-sorttable") { opt.gpu_sorttable = true; }
+        else if (a == "--emit-bzimage" && has_next()) { opt.emit_bzimage = args[++i]; }
+        else if (a.rfind("--emit-bzimage=", 0) == 0) { opt.emit_bzimage = a.substr(15); }
+        else if (a == "--linux-tree" && has_next()) { opt.linux_tree = args[++i]; }
+        else if (a.rfind("--linux-tree=", 0) == 0) { opt.linux_tree = a.substr(13); }
+        else if (a == "--exclude-archive-objs" && has_next()) {
+            opt.exclude_archive_objs.push_back(args[++i]);
+        }
+        else if (a.rfind("--exclude-archive-objs=", 0) == 0) {
+            opt.exclude_archive_objs.push_back(a.substr(23));
+        }
+        else if (a == "--no-auto-dedup-archive-objs") {
+            opt.auto_dedup_archive_objs = false;
+        }
+        // Preprocessor & compiler flags
+        else if (a == "-I" && has_next()) { opt.inc_dirs.push_back(args[++i]); }
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
-        else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
-        else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
+        else if (a == "-isystem" && has_next()) { opt.inc_dirs.push_back(args[++i]); }
+        else if (a == "-D" && has_next()) { opt.defines.push_back(args[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
-        else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
+        else if ((a == "-include" || a == "-imacros") && has_next()) { opt.force_includes.push_back(args[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
@@ -191,29 +520,29 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.is_c11 = true;
         }
         else if (a == "-pthread") {
+            opt.is_pthread = true;
             opt.link_flags.push_back(a);
             opt.defines.push_back("_REENTRANT=1");
         }
-        else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
-        else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
-                 a == "-static" || a == "-shared" || a == "-rdynamic") {
-            opt.link_flags.push_back(a);
+        else if (a.rfind("-Wl,", 0) == 0) {
+            parse_wl_group(a.substr(4), opt, lstate);
         }
-        else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }
+        else if (parse_linker_token(a, args, i, false, opt, lstate)) {
+            // Handled as a direct linker flag / modifier
+        }
+        else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && has_next()) { i++; }
         else if (a.size() > 1 && a[0] == '@') {
             std::ifstream ifs(a.substr(1));
             std::string line;
             while (std::getline(ifs, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) opt.inputs.push_back(line);
+                if (!line.empty()) record_input_file(line, opt, lstate);
             }
         } else if (a[0] == '-') {
-            // Accept standard GCC/Clang flags cleanly
-        } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
-            opt.link_inputs.push_back(a);
+            // Accept standard GCC/Clang compiler flags cleanly
         } else {
-            opt.inputs.push_back(a);
+            record_input_file(a, opt, lstate);
         }
     }
-    return !opt.inputs.empty();
+    return !opt.inputs.empty() || !opt.link_inputs.empty() || opt.has_link_payload_items();
 }

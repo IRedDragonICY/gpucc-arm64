@@ -38,16 +38,16 @@ void gpu_build_multi_pch(
     uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
     bool small_pch = (avg_pch_toks < 60000u);
     bool wide_pch  = (!small_pch && K >= 8u);
-    const uint32_t P_TYPES  = small_pch ? 8192  : (wide_pch ? 32768 : 49152);
-    const uint32_t P_FIELDS = small_pch ? 16384 : (wide_pch ? 65536 : 98304);
-    const uint32_t P_PARAMS = small_pch ? 16384 : (wide_pch ? 65536 : 98304);
-    const uint32_t P_SYMS   = small_pch ? 8192  : (wide_pch ? 36864 : 49152);
-    const uint32_t P_RODATA = small_pch ? (64 * 1024) : (256 * 1024);
-    const uint32_t P_DATA   = small_pch ? (64 * 1024) : (256 * 1024);
-    const uint32_t P_DRELOC = small_pch ? 2048  : 8192;
-    const uint32_t P_SYNTH  = small_pch ? (16 * 1024) : (64 * 1024);
-    const uint32_t P_ASMTXT = small_pch ? (16 * 1024) : (64 * 1024);
-    const uint32_t P_JOBS   = small_pch ? 4096  : (wide_pch ? 20480 : 24576);
+    const uint32_t P_TYPES  = small_pch ? 8192  : (wide_pch ? 26624 : 49152);
+    const uint32_t P_FIELDS = small_pch ? 16384 : (wide_pch ? 24576 : 98304);
+    const uint32_t P_PARAMS = small_pch ? 16384 : (wide_pch ? 36864 : 98304);
+    const uint32_t P_SYMS   = small_pch ? 8192  : (wide_pch ? 32768 : 49152);
+    const uint32_t P_RODATA = small_pch ? (64 * 1024) : (wide_pch ? (48 * 1024) : (256 * 1024));
+    const uint32_t P_DATA   = small_pch ? (64 * 1024) : (wide_pch ? (128 * 1024) : (256 * 1024));
+    const uint32_t P_DRELOC = small_pch ? 2048  : (wide_pch ? 4096 : 8192);
+    const uint32_t P_SYNTH  = small_pch ? (16 * 1024) : (wide_pch ? (24 * 1024) : (64 * 1024));
+    const uint32_t P_ASMTXT = small_pch ? (16 * 1024) : (wide_pch ? (32 * 1024) : (64 * 1024));
+    const uint32_t P_JOBS   = small_pch ? 4096  : (wide_pch ? 14336 : 24576);
 
     auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
     size_t off_types   = 0;

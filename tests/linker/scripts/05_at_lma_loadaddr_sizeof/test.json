@@ -1,0 +1,33 @@
+{
+  "description": "AT(...) physical LMA != virtual VMA with LOADADDR(.data), ADDR(.data), SIZEOF(.data), and ABSOLUTE(.)",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "payload.c",
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true,
+    "check_lma_neq_vma": true
+  },
+  "expected_exit": 0,
+  "name": "scripts/05_at_lma_loadaddr_sizeof",
+  "category": "scripts",
+  "kind": "positive"
+}

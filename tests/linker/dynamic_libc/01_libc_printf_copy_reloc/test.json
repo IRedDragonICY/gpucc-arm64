@@ -1,0 +1,24 @@
+{
+  "description": "Dynamic libc linking: printf, fprintf(stdout/stderr) with R_X86_64_COPY, malloc/free, qsort callback",
+  "cflags": [
+    "-fno-pie"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "no-pie"
+      },
+      "cmp.c",
+      "main.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_copy_reloc": true
+  },
+  "expected_stdout": "printf_ok=100\nstdout_ok=-5\n",
+  "expected_exit": 0,
+  "name": "dynamic_libc/01_libc_printf_copy_reloc",
+  "category": "dynamic_libc",
+  "kind": "positive"
+}

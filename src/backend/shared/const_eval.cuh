@@ -593,8 +593,8 @@ struct ConstEval {
         }
         if (k == TK_LPAREN) {
             cur.pos++;
-            if (is_type_start(cur, env)) {
-                uint32_t cast_tid = parse_type_name(cur, env, depth + 1);
+            if (is_type_start(cur, env, ltabs)) {
+                uint32_t cast_tid = parse_type_name(cur, env, depth + 1, ltabs);
                 cur.match(TK_RPAREN);
                 int64_t v = eval_unary();
                 const TypeRec& t = env.types[cast_tid];

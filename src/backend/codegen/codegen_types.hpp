@@ -89,6 +89,16 @@ struct GotoPatch {
     uint32_t inline_id;
 };
 
+static constexpr uint32_t FC_MAX_LOCAL_LABELS = 32;
+
+struct LocalLabelRec {
+    uint64_t hash;
+    uint32_t off;
+    uint32_t len;
+    uint32_t scope_depth;
+    uint32_t label_id;
+};
+
 struct FuncProf {
     uint64_t clk_const;
     uint64_t clk_inval;
@@ -183,6 +193,8 @@ struct FuncScratch {
     int32_t           vla_sp_slots[32];
     uint32_t          vla_scope[32];
     uint32_t          label_vla_cnt[FC_MAX_LABELS];
+    // GNU block-scoped `__label__` declarations
+    LocalLabelRec     local_labels[FC_MAX_LOCAL_LABELS];
 };
 
 enum LvalFlags : uint8_t {

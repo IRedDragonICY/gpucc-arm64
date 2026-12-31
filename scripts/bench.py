@@ -157,7 +157,7 @@ PROJECTS = {
         "files": load_list("/tmp/linux_boot_all_cfiles.txt"),
         "gpu_flags": [
             "-mcmodel=kernel", "-mno-sse", "-mno-mmx", "-mno-red-zone",
-            "-funsigned-char", "-nostdinc", "-std=c11",
+            "-funsigned-char", "-nostdinc", "-std=gnu11",
             f"-I{LB}/arch/x86/include", f"-I{LB}/arch/x86/include/generated", f"-I{LB}/include",
             f"-I{LB}/arch/x86/include/uapi", f"-I{LB}/arch/x86/include/generated/uapi",
             f"-I{LB}/include/uapi", f"-I{LB}/include/generated/uapi",
@@ -184,10 +184,10 @@ PROJECTS = {
             "-include", f"{LE}/include/linux/kconfig.h",
             "-include", f"{LE}/include/linux/compiler_types.h",
             "-include", f"{LE}/include/generated/utsversion.h",
-            "-D__KERNEL__", "-D__GNUC__=13", "-D__GNUC_MINOR__=3", "-D__GNUC_PATCHLEVEL__=0",
+            "-D__KERNEL__", "-D__GNUC__=13", "-D__GNUC_MINOR__=3", "-D__GNUC_PATCHLEVEL__=0", "-DBUILDING_ACPICA",
             "-DKBUILD_MODFILE=__GPUCC_STEM__", "-DKBUILD_BASENAME=__GPUCC_STEM__", "-DKBUILD_MODNAME=__GPUCC_STEM__",
         ],
-        "batch_size": 600,
+        "batch_size": 1500,
         "cwd": LE,
     },
 }

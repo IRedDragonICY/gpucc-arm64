@@ -1,0 +1,16 @@
+{
+  "kind": "negative",
+  "description": "Multiply-defined strong global variable across two TUs rejected cleanly",
+  "link": {
+    "args": [
+      "a.c",
+      "b.c",
+      "main.c"
+    ]
+  },
+  "expected_error_regex": [
+    "multiple definition|duplicate symbol|collide_var"
+  ],
+  "name": "diagnostics/03_dup_strong_var",
+  "category": "diagnostics"
+}

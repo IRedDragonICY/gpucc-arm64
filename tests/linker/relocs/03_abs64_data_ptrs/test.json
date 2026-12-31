@@ -1,0 +1,14 @@
+{
+  "description": "R_X86_64_64 64-bit function and data pointer tables in .data and .rodata across 3 TUs",
+  "link": {
+    "args": [
+      "ops.c",
+      "tables.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/03_abs64_data_ptrs",
+  "category": "relocs",
+  "kind": "positive"
+}

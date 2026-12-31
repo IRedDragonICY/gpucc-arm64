@@ -1,0 +1,29 @@
+{
+  "description": "Freestanding -nostdlib executable with custom _start and raw Linux exit_group(42) syscall",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      "calc.c",
+      "start.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true
+  },
+  "expected_exit": 42,
+  "name": "dynamic_libc/04_nostdlib_freestanding_syscall",
+  "category": "dynamic_libc",
+  "kind": "positive"
+}

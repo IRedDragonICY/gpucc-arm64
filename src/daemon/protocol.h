@@ -34,6 +34,7 @@ static const char *const GPUCC_DAEMON_ENV_KEYS[] = {
     "GPUCC_DUAL_LEAN",
     "GPUCC_NO_PAR_SPLIT",
     "GPUCC_NO_ICF",
+    "GPUCC_FORCE_HOST_LD",
 };
 
 #define GPUCC_DAEMON_ENV_KEY_COUNT \

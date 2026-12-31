@@ -1,0 +1,15 @@
+{
+  "kind": "negative",
+  "description": "Missing -l_nonexistent_library_xyz rejected cleanly without crash or hang",
+  "link": {
+    "args": [
+      "main.c",
+      "-l_nonexistent_library_xyz"
+    ]
+  },
+  "expected_error_regex": [
+    "cannot find|not found|unable to find|_nonexistent_library_xyz"
+  ],
+  "name": "diagnostics/05_missing_library",
+  "category": "diagnostics"
+}

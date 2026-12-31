@@ -5,6 +5,8 @@
 #include <string>
 #include <functional>
 
+struct VramLinkArena;
+
 struct OutputSink {
     std::vector<std::string> paths;     // full output paths
     std::vector<std::string> rel_names; // basenames for openat() and GNU ar member names
@@ -23,6 +25,15 @@ struct CompiledObjResult {
     std::function<void()> start_bg_pin;
     std::function<void(uint8_t*& pinned_buf, size_t& pinned_cap)> ensure_pinned_ready;
     std::function<bool(const OutputSink&, bool /*append_archive*/)> async_finalize_and_write;
+
+    // Zero-D2H In-VRAM Link Mode: finalized host RAM objects for ONLY hybrid Mini-GAS / Full-GAS TUs
+    struct HybridRamObj {
+        uint32_t             tu_id    = 0;
+        uint32_t             orig_idx = 0;
+        uint8_t              origin   = 1; // 1=Mini-GAS, 2=Full-GAS
+        std::vector<uint8_t> elf_bytes;
+    };
+    std::function<bool(std::vector<HybridRamObj>&)> async_finalize_hybrid_to_ram;
 };
 
 struct GpuPchContext {
@@ -87,13 +98,19 @@ void gpu_build_multi_pch(
 void gpu_release_multi_pch(GpuPchContext& pch);
 
 struct BackendOpts {
-    bool         dump_ir       = false;
-    bool         skip_elf      = false;
-    bool         verify_ir     = false;
-    bool         verify_elf    = false;
-    bool         verify_failed = false;
-    bool         has_errors    = false;
-    GpuDiagArena diag{};
+    bool           dump_ir       = false;
+    bool           skip_elf      = false;
+    bool           verify_ir     = false;
+    bool           verify_elf    = false;
+    bool           verify_failed = false;
+    bool           has_errors    = false;
+    GpuDiagArena   diag{};
+    // Zero-D2H In-VRAM Compile->Link mode:
+    // When non-null, pure-GPU TUs stay in GPU VRAM via D2D into vram_link_arena (0 D2H!),
+    // and only hybrid Mini-GAS/Full-GAS TUs are finalized in RAM + uploaded via 1 packed H2D.
+    VramLinkArena*                  vram_link_arena   = nullptr;
+    const uint32_t*                 wave_orig_indices = nullptr;
+    const std::vector<std::string>* input_names       = nullptr;
 };
 
 void gpu_run_backend_arch_d(

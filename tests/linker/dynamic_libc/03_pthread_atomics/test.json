@@ -1,0 +1,18 @@
+{
+  "description": "Dynamic linking with -pthread (pthread_create, pthread_mutex_lock) and C11 <stdatomic.h>",
+  "cflags": [
+    "-std=c11",
+    "-pthread"
+  ],
+  "link": {
+    "args": [
+      "worker.c",
+      "main.c",
+      "-pthread"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "dynamic_libc/03_pthread_atomics",
+  "category": "dynamic_libc",
+  "kind": "positive"
+}

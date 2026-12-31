@@ -266,6 +266,7 @@ bool has_hi8_conflict(const AsmOperand& a, const AsmOperand& b) {
 
 bool parse_asm_statements(std::string_view raw, std::string& scratch_cleaned, std::vector<AsmStmt>& stmts) {
     stmts.clear();
+    if (raw.find('\0') != std::string_view::npos) return false;
     std::string_view src = raw;
     if (raw.find("/*") != std::string_view::npos) {
         scratch_cleaned.clear();
@@ -513,7 +514,15 @@ bool emit_directive(
             ExprCtx ectx = ctx;
             ectx.cur_off = out.pos();
             AsmVal v;
-            if (!eval_expr(sv, ectx, v)) return false;
+            if (!eval_expr(sv, ectx, v)) {
+                auto tsv = trim_sv(sv);
+                if (tsv.size() >= 3 && tsv[0] == '%' && parse_reg(tsv).cls != RC_NONE) {
+                    v.kind = VK_ABS;
+                    v.val = 0;
+                } else {
+                    return false;
+                }
+            }
             uint32_t roff = out.pos();
             if (v.kind == VK_ABS) {
                 if (width == 1) out.emit8((uint8_t)(v.val & 0xFF));

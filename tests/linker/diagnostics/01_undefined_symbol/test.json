@@ -1,0 +1,14 @@
+{
+  "kind": "negative",
+  "description": "Undefined symbol reference rejected with clean error diagnostic",
+  "link": {
+    "args": [
+      "main.c"
+    ]
+  },
+  "expected_error_regex": [
+    "undefined reference|unresolved symbol|undefined symbol|missing_symbol_alpha"
+  ],
+  "name": "diagnostics/01_undefined_symbol",
+  "category": "diagnostics"
+}

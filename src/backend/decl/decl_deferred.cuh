@@ -408,20 +408,8 @@ __device__ inline uint32_t parse_deferred_func_sig_dev(
                 uint64_t th = __ldg(tvals + pos + 1u);
                 uint32_t to = __ldg(ts.d_off + pos + 1u);
                 uint32_t tl = __ldg(ts.d_len + pos + 1u);
-                uint32_t ttid = 0;
-                if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) {
-                    TypeRec tr{};
-                    tr.kind = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
-                    tr.is_complete = (pk == TK_ENUM) ? 1 : 0;
-                    tr.align = (pk == TK_ENUM) ? 4 : 1;
-                    tr.size  = (pk == TK_ENUM) ? 4 : 0;
-                    ttid = tu_alloc_type(env, tr);
-                    SymRec sr{};
-                    sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
-                    sr.type_id = ttid; sr.kind = SYM_TAG; sr.is_defined = (pk == TK_ENUM) ? 1 : 0;
-                    tu_add_sym(env, env.tag_hash, sr);
-                }
-                ctid = ttid;
+                uint8_t tk_k = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
+                ctid = tu_get_or_add_tag_tid(env, src, th, to, tl, tk_k);
                 pos += 2u;
                 continue;
             }

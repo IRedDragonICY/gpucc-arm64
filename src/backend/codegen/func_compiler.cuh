@@ -46,6 +46,8 @@ struct FuncCompilerT {
     uint32_t     num_gotos;
     uint32_t     num_rets;
     uint32_t     num_vla_sp;
+    uint32_t     num_local_labels;
+    uint32_t     next_local_lbl_id;
     uint32_t     static_seq;
     uint32_t     asm_seq;
     uint32_t     inline_depth;
@@ -89,7 +91,7 @@ struct FuncCompilerT {
     __device__ __noinline__ void check_readonly_lval(const ExprVal& lv, uint32_t op_tok);
     __device__ __noinline__ void check_scalar_cond(uint32_t tid, uint32_t err_tok);
     __device__ __noinline__ bool check_ptr_arith_pointee(uint32_t ptr_tid, uint32_t op_tok);
-    __device__ __noinline__ bool check_assign_compat(uint32_t ltid, uint8_t lcm, const ExprVal& rhs, uint32_t err_tok, bool is_return = false);
+    __device__ __noinline__ bool check_assign_compat(uint32_t ltid, uint8_t lcm, const ExprVal& rhs, uint32_t err_tok, bool is_return = false, bool is_param_arg = false);
     __device__ __noinline__ bool check_binop_types(uint8_t op, uint32_t ltid, uint32_t rtid, uint32_t op_tok, uint8_t l_lfl = 0, uint8_t r_lfl = 0);
     __device__ __noinline__ uint8_t find_typedef_const_mask(uint32_t ts, uint32_t te) const;
     __device__ __noinline__ bool check_dup_local(uint32_t name_tok, bool is_extern = false);
@@ -110,6 +112,8 @@ struct FuncCompilerT {
     __device__ inline void emit_vla_restore_down_to_scope(uint32_t target_scope);
     __device__ inline void push_scope();
     __device__ inline void pop_scope(bool run_cleanups = true, bool reclaim_frame = true);
+    __device__ inline void declare_local_label(uint64_t h, uint32_t off, uint32_t len);
+    __device__ inline uint32_t resolve_label_scope_id(uint64_t h, const char* nm, uint32_t len) const;
     __device__ inline LocalTypedefTable get_ltabs() const;
     __device__ inline int32_t find_local_tag(uint64_t h, const char* nm, uint32_t len) const;
     __device__ inline void add_local_tag(uint64_t h, uint32_t off, uint32_t len, uint32_t tid, uint8_t kind);

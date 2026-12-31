@@ -1,0 +1,28 @@
+{
+  "kind": "negative",
+  "description": "Linker script ASSERT(0, ...) fails link and emits custom assertion message",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "bad_assert.lds"
+      },
+      "entry.c"
+    ]
+  },
+  "expected_error_regex": [
+    "custom script assertion failed"
+  ],
+  "name": "diagnostics/04_script_assert_fail",
+  "category": "diagnostics"
+}

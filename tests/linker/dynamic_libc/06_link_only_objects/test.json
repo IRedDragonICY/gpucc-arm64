@@ -1,0 +1,37 @@
+{
+  "description": "Link-only mode invoking compiler driver with only precompiled .o inputs (0 .c files)",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "tu1.c",
+      "out": "tu1.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "tu2.c",
+      "out": "tu2.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "main.c",
+      "out": "main.o",
+      "flags": []
+    }
+  ],
+  "link": {
+    "args": [
+      "tu1.o",
+      "tu2.o",
+      "main.o"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "dynamic_libc/06_link_only_objects",
+  "category": "dynamic_libc",
+  "kind": "positive"
+}

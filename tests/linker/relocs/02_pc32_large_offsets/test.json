@@ -1,0 +1,15 @@
+{
+  "description": "Large positive and negative PC32/PLT32 displacements across >512KB rodata/bss sections",
+  "link": {
+    "args": [
+      "pad_lo.c",
+      "pad_mid.c",
+      "pad_hi.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/02_pc32_large_offsets",
+  "category": "relocs",
+  "kind": "positive"
+}

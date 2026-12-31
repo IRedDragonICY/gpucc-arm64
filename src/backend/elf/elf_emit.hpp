@@ -13,6 +13,7 @@ void launch_elf_layout_tus(
     TuEnv* d_envs,
     FuncJob* d_jobs,
     uint32_t num_jobs,
+    const RelocRec* d_reloc_arena,
     const char* d_src,
     ElfOutputDesc* d_out,
     uint32_t* d_tu_elf_sizes);

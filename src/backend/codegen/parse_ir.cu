@@ -1467,7 +1467,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (d_trace) local_prof = {};
         FuncJob& fj = d_jobs[jid];
 
-        uint32_t est_ir = fj.tok_len * 6u + 1536u;
+        uint32_t est_ir = fj.tok_len * 6u + 640u;
         if (est_ir > 512 * 1024u) est_ir = 512 * 1024u;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
@@ -1533,7 +1533,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (d_trace) local_prof = {};
         const FuncJob& fj = d_jobs[pd.jid];
         uint32_t c_tlen = (cr.tok_end > cr.tok_start) ? (cr.tok_end - cr.tok_start) : 1u;
-        uint32_t est_ir = c_tlen * 6u + 1536u;
+        uint32_t est_ir = c_tlen * 6u + 640u;
         if (est_ir > 256 * 1024u) est_ir = 256 * 1024u;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {

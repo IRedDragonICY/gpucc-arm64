@@ -1,0 +1,17 @@
+{
+  "description": "Over-aligned sections (_Alignas(64) and _Alignas(4096)) preserve runtime virtual alignment across 3 TUs",
+  "cflags": [
+    "-std=c11"
+  ],
+  "link": {
+    "args": [
+      "a.c",
+      "b.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "scripts/07_overaligned_sections",
+  "category": "scripts",
+  "kind": "positive"
+}

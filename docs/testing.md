@@ -1,12 +1,13 @@
 # Testing, Fuzzing & Conformance Verification
 
-`gpucc` uses a 6-layer testing architecture natively covering **C99, C11, C17 (default `-std=gnu17`), and C23**:
+`gpucc` uses a 7-layer testing architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, and GPU-native ELF64 linking**:
 1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard matrix, IR verifier including C11 atomics & TLS opcodes, ELF64 verifier, Mini-GAS encoder, archive writer),
 2. Stage-isolated IR/token/preprocessor/objdump FileCheck-lite snapshots (`14` snapshots),
 3. Multi-standard ISO C99/C11/C17/C23 conformance & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
 4. Bidirectional System V AMD64 cross-compiler ABI fuzzing (`36` curated static triplets = `72` directional links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
 5. Multi-standard UB-free Csmith + Clang UBSan/ASan differential fuzzing + 4-gate `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
-6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites.
+6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites,
+7. **GPU-Native ELF64 Linker Conformance & `<500ms` Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness).
 
 ---
 
@@ -108,3 +109,53 @@ cmake --build build --target check-thorough
    python3 scripts/run_compute_sanitizer.py --tool racecheck --batch --extra-gpucc-arg=--verify --extra-gpucc-arg=-std=c11 \
        --check-exit-code yes tests/c11_c23/25_c11_atomic_basic_ops.c tests/c11_c23/33_c11_thread_local_basic.c
    ```
+
+---
+
+## Layer 7: GPU-Native ELF64 Linker & Full-Kernel Verification
+
+Layer 7 validates both **ELF64 linker correctness** (`tests/linker/`, `scripts/run_linker_tests.py`) and **end-to-end `<500ms` full-kernel compile + GPU link + QEMU boot performance** (`scripts/bench_kernel_link.py`).
+
+### 1. GPU Linker Conformance, Relocation, Linker-Script & Diagnostic Suite (`scripts/run_linker_tests.py`)
+
+`tests/linker/` contains **42 self-contained multi-file linker test cases** organized into 5 categories, 100% golden-verified against `gcc` + GNU `ld` and `clang` + GNU `ld`:
+
+| Category | Count | Coverage |
+|---|---|---|
+| `relocs/` | 9 | Cross-TU `R_X86_64_PC32`/`PLT32` (including `>512KB` large offsets), `R_X86_64_64` pointer tables & positive/negative addends, `R_X86_64_32`/`32S` (`-fno-pie` & `-mcmodel=kernel`), cross-compiler `GOTPCREL`/`GOTPCRELX`/`REX_GOTPCRELX` (`gcc -fPIC -fno-plt` + target `-c`), and `_Thread_local` `.tdata`/`.tbss` (single-thread & 4-thread `pthread_create`) |
+| `symbols_archives/` | 10 | `STB_WEAK` function & variable overrides, weak undefined symbols resolving to `0`, `SHN_COMMON` tentative merge + alignment upgrade (`-fcommon`), `STB_LOCAL` static isolation, `__attribute__((alias(...)))`, GNU `ar` lazy extraction (`!<arch>`), thin archives (`ar cDPrsT`, `!<thin>`), `--whole-archive`/`--no-whole-archive` constructors, and circular `--start-group`/`--end-group` archives |
+| `dynamic_libc/` | 6 | Dynamic `libc` (`printf`, `fprintf(stdout/stderr)` `R_X86_64_COPY`, `malloc`/`free`, `qsort` callback), `-lm`, `-pthread` + `<stdatomic.h>`, freestanding `-nostdlib` `_start` raw Linux `exit_group(42)` syscall, `-static` `libc.a` linking, and link-only `.o` mode (0 `.c` files) |
+| `scripts/` | 9 | Custom `.lds` (`ENTRY`, `SECTIONS`, `. = 0x400000`, `ALIGN`, boundary symbols), auto-synthesized `__start_<sec>`/`__stop_<sec>` across 3 TUs, `KEEP(*(SORT(___ksymtab+*)))`, `PROVIDE()`, `AT(...)` physical LMA != virtual VMA (`LOADADDR`/`ADDR`/`SIZEOF`/`ABSOLUTE` verified via `readelf -l`), `/DISCARD/` (verified via `readelf -S`), `_Alignas(64)`/`_Alignas(4096)` over-aligned sections, expression arithmetic/`DEFINED()`, and wildcard section ordering |
+| `diagnostics/` | 8 | Negative linker error tests: undefined symbol, multiply-defined strong function/variable, linker script `ASSERT(0, ...)`, missing `-l` library, missing `.o` file, and truncated/corrupt `.o` & `.a` files (verifying clean non-zero exit with zero segfaults or CUDA crashes) |
+
+Passing `--verify-elf` enforces structural ELF64 invariants on every output binary: valid ELF64/x86-64 headers, `PT_LOAD` page alignment (`p_offset % p_align == p_vaddr % p_align`), non-overlapping `PT_LOAD` ranges, `e_entry` inside an executable `PT_LOAD` segment, non-executable `PT_GNU_STACK`, and zero unexpected leftover static `SHT_RELA` sections.
+
+```bash
+# Golden reference verification (100% pass against gcc + GNU ld and clang + GNU ld)
+python3 scripts/run_linker_tests.py --compiler gcc --verify-elf --jobs 8
+python3 scripts/run_linker_tests.py --compiler clang --verify-elf --jobs 8
+
+# Test gpucc / gpucc-client with GPU-native ELF64 linker (--gpu-ld)
+python3 scripts/run_linker_tests.py --compiler gpucc-client --linker-flag=--gpu-ld --verify-elf --jobs 8
+
+# Test host-ld fallback baseline, filter by category, or emit JSON report
+python3 scripts/run_linker_tests.py --compiler gpucc-client --linker-flag=--host-ld --verify-elf \
+    --category relocs,symbols_archives --json-out /tmp/linker_report.json
+```
+
+### 2. End-to-End `<500ms` Linux 6.12.6 SMP Compile + GPU Link + QEMU Boot Benchmark (`scripts/bench_kernel_link.py`)
+
+Benchmarks cold-start (`gpucc`) and warm-daemon (`gpucc-client`) end-to-end compile + link wall time (best & median of `N` repeats) across multi-TU user-space targets (`zlib`, `lua`, `sqlite`) and both Linux 6.12.6 kernels (`linux_boot_695` UP & `linux_boot_ext_1648` 1,473-C + 23-`.S` SMP), strictly inside an isolated `/tmp/gpucc_klink_bench_<pid>/` workspace (never mutating `/tmp/linux-boot*`). Validates `vmlinux` via `readelf -h -l` and boots `bzImage` live in `qemu-system-x86_64 -smp 2` (asserting `GPUCC_VM_BOOT_OK`, `NET_PING_OK`, and absence of `Bad page map`).
+
+```bash
+# Dry-run: validate all paths, non-C .S object lists, linker scripts, initramfs, and QEMU commands
+python3 scripts/bench_kernel_link.py --dry-run --mode all --targets all
+
+# Single-command GPU compile + in-VRAM GPU link (<500ms budget PASS/FAIL gate) + live QEMU -smp 2 boot
+python3 scripts/bench_kernel_link.py --mode gpu-single-cmd --targets linux_boot_ext_1648 \
+    --repeats 3 --budget-ms 500 --json-out /tmp/kernel_gpu_link_bench.json
+
+# Compare all three modes side-by-side: gpu-single-cmd vs gpu-compile-host-ld vs gcc-baseline
+python3 scripts/bench_kernel_link.py --mode all --targets all --repeats 3 \
+    --json-out /tmp/kernel_link_comparison.json
+```

@@ -1153,7 +1153,17 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     // Reject stray non-declaration tokens at top level (e.g. `= 42;`, stray `}`, operators, literals)
                     {
                         uint8_t st_k = cur.kind();
-                        if (st_k != TK_IDENT && st_k != TK_INVALID && !is_type_start(cur, env) && !is_c23_attr(cur)) {
+                        bool obvious_ok = (st_k == TK_IDENT || st_k == TK_INVALID || st_k == TK_STATIC ||
+                                           st_k == TK_EXTERN || st_k == TK_TYPEDEF || st_k == TK_INLINE ||
+                                           st_k == TK_CONST || st_k == TK_VOLATILE || st_k == TK_STRUCT ||
+                                           st_k == TK_UNION || st_k == TK_ENUM || st_k == TK_VOID ||
+                                           st_k == TK_INT_KW || st_k == TK_LONG || st_k == TK_UNSIGNED ||
+                                           st_k == TK_SIGNED || st_k == TK_CHAR_KW || st_k == TK_SHORT ||
+                                           st_k == TK_BOOL || st_k == TK_ATTRIBUTE || st_k == TK_EXTENSION ||
+                                           st_k == TK_FLOAT_KW || st_k == TK_DOUBLE || st_k == TK_TYPEOF ||
+                                           st_k == TK_TYPEOF_UNQUAL || st_k == TK_ATOMIC || st_k == TK_CONSTEXPR ||
+                                           st_k == TK_THREAD || st_k == TK_ALIGNAS || st_k == TK_NORETURN);
+                        if (!obvious_ok && !is_type_start(cur, env) && !is_c23_attr(cur)) {
                             if (env.diags) {
                                 tu_emit_diag(env, DIAG_ERROR, DSTG_DECL, cur.tok_off(), cur.tok_len(),
                                              "expected identifier or '(' before token");
@@ -1254,6 +1264,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                  "'constexpr' not permitted on typedef");
                                 }
                             }
+                            if (dattr.is_transparent_union && decl_tid < env.max_types && env.types[decl_tid].kind == TY_UNION) {
+                                env.types[decl_tid].is_variadic = 1;
+                            }
                             if (dalign > 0 && decl_tid < env.max_types) {
                                 if (!env.types[decl_tid].is_complete &&
                                     (env.types[decl_tid].kind == TY_STRUCT || env.types[decl_tid].kind == TY_UNION)) {
@@ -1264,6 +1277,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     tr.align = dalign;
                                     tr.size = (tr.size + dalign - 1) & ~(dalign - 1);
                                     tr.ptr_tid = UINT32_MAX;
+                                    if ((tr.kind == TY_STRUCT || tr.kind == TY_UNION || tr.kind == TY_ENUM) && tr.array_len == 0u) {
+                                        tr.array_len = decl_tid;
+                                    }
                                     decl_tid = tu_alloc_type(env, tr);
                                 }
                             }
@@ -1374,12 +1390,16 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                       __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
                                 if (is_empty_stub) env.syms[sid].is_inline_asm = 3;
                                 if (n_jobs < job_cap_lim) {
-                                    FuncJob& fj = my_jobs[n_jobs++];
+                                    uint32_t jslot = n_jobs++;
+                                    FuncJob& fj = my_jobs[jslot];
                                     fj.tu_id = td.tu_id; fj.sym_id = (uint32_t)sid; fj.type_id = decl_tid;
                                     fj.body_start = body_s; fj.body_end = body_e; fj.tok_len = tlen;
                                     fj.code_off = 0; fj.code_len = 0; fj.reloc_off = 0; fj.reloc_count = 0;
                                     fj.text_sec_off = 0; fj.error_code = 0;
                                     fj.func_flags = (is_si ? 1u : 0u) | ((dflags & SF_USED) ? 32u : 0u) | (is_static_cand ? 128u : 0u);
+                                    handle_func_ctor_dtor_dev(ts, env, (uint32_t)sid, ws.st_start_pos, body_s, dflags, true, &fj);
+                                } else {
+                                    handle_func_ctor_dtor_dev(ts, env, (uint32_t)sid, ws.st_start_pos, body_s, dflags, true, nullptr);
                                 }
                             }
                             goto next_top_decl_w;
@@ -1414,8 +1434,12 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
-                                tu_add_sym(env, env.sym_hash, sr);
+                                int32_t nsid = tu_add_sym(env, env.sym_hash, sr);
+                                if (nsid >= 0) {
+                                    handle_func_ctor_dtor_dev(ts, env, (uint32_t)nsid, ws.st_start_pos, decl_end_p, dflags, false);
+                                }
                             } else {
+                                handle_func_ctor_dtor_dev(ts, env, (uint32_t)sid, ws.st_start_pos, decl_end_p, dflags, false);
                                 if (env.diags) {
                                     if (check_func_redecl_compat_dev(ts, env, (uint32_t)sid, decl_tid, new_pf, false, no, nl, deferred_arr)) {
                                         if ((new_pf & SYMF_HAS_PROTO) && !(env.syms[sid].sym_flags & SYMF_HAS_PROTO)) {
@@ -1511,6 +1535,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     }
                                 }
                             }
+                            if (dattr.is_transparent_union && decl_tid < env.max_types && env.types[decl_tid].kind == TY_UNION) {
+                                env.types[decl_tid].is_variadic = 1;
+                            }
                             if (dalign > 0 && decl_tid < env.max_types) {
                                 if (!env.types[decl_tid].is_complete &&
                                     (env.types[decl_tid].kind == TY_STRUCT || env.types[decl_tid].kind == TY_UNION)) {
@@ -1525,6 +1552,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     TypeRec tr = env.types[decl_tid];
                                     tr.align = dalign;
                                     tr.ptr_tid = UINT32_MAX;
+                                    if ((tr.kind == TY_STRUCT || tr.kind == TY_UNION || tr.kind == TY_ENUM) && tr.array_len == 0u) {
+                                        tr.array_len = decl_tid;
+                                    }
                                     decl_tid = tu_alloc_type(env, tr);
                                 }
                             }

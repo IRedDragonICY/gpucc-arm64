@@ -14,6 +14,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         if (cur.kind() == TK_IDENT && cur.tok_len() == 9u && dev_streq_cstr(cur.tok_str(), 9u, "__label__")) {
             cur.pos++;
             while (cur.pos < cur.end && cur.kind() == TK_IDENT) {
+                declare_local_label(cur.tok_val(), cur.tok_off(), cur.tok_len());
                 cur.pos++;
                 if (!cur.match(TK_COMMA)) break;
             }
@@ -24,9 +25,10 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint64_t lh = cur.tok_val();
             uint32_t lo_raw = cur.tok_off(), ll = cur.tok_len();
             uint32_t lo = tag_cur_off(lo_raw);
+            uint32_t lbl_sid = resolve_label_scope_id(lh, cur.src + lo_raw, ll);
             bool dup_lbl = false;
             for (uint32_t li = 0; li < num_labels; li++) {
-                if (sc->labels[li].inline_id == cur_inline_id && sc->labels[li].hash == lh && sc->labels[li].len == ll &&
+                if (sc->labels[li].inline_id == lbl_sid && sc->labels[li].hash == lh && sc->labels[li].len == ll &&
                     dev_streq(tu_str_ptr(*env, cur.src, sc->labels[li].off), sc->labels[li].len, cur.src + lo_raw, ll)) {
                     dup_lbl = true; break;
                 }
@@ -34,8 +36,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (dup_lbl) {
                 emit_err_slice_at(cur.pos, "duplicate label '", cur.src + lo_raw, ll, "'");
             }
-            if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
-            if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
+            if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, lbl_sid};
+            if (!dup_lbl) a.clabel(lo, ll, lbl_sid);
             cur.pos += 2;
         }
         if (cur.kind() == TK_RBRACE || cur.kind() == TK_EOF) break;

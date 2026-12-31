@@ -1,0 +1,68 @@
+{
+  "description": "Circular archive dependency (libA.a <-> libB.a) resolved via --start-group / --end-group",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "a1.c",
+      "out": "a1.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "a2.c",
+      "out": "a2.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "b1.c",
+      "out": "b1.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "b2.c",
+      "out": "b2.o",
+      "flags": []
+    },
+    {
+      "op": "archive",
+      "out": "libA.a",
+      "members": [
+        "a1.o",
+        "a2.o"
+      ],
+      "thin": false
+    },
+    {
+      "op": "archive",
+      "out": "libB.a",
+      "members": [
+        "b1.o",
+        "b2.o"
+      ],
+      "thin": false
+    }
+  ],
+  "link": {
+    "args": [
+      "main.c",
+      {
+        "flag": "start-group"
+      },
+      "libB.a",
+      "libA.a",
+      {
+        "flag": "end-group"
+      }
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/10_start_group_circular",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

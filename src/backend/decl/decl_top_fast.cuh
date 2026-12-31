@@ -439,6 +439,146 @@ __device__ __forceinline__ WarpFuncScanResult warp_scan_func_decl(
     return { matched, end_kind, qflags, fn_name_tok, end_tok };
 }
 static constexpr uint8_t SYMF_GNU_EXT_INLINE = 1u << 2; // internal: GNU `extern inline` def
+static constexpr uint8_t SYMF_CTOR_PEND      = 1u << 6; // internal: prototype had __attribute__((constructor))
+static constexpr uint8_t SYMF_DTOR_PEND      = 1u << 7; // internal: prototype had __attribute__((destructor))
+
+__device__ __noinline__ void scan_ctor_dtor_attrs_dev(
+    const TokenStreamSoA& ts, uint32_t start_p, uint32_t end_p,
+    bool& has_ctor, bool& has_dtor, int32_t& ctor_prio, int32_t& dtor_prio)
+{
+    using namespace decl_attr_hash;
+    has_ctor = false; has_dtor = false;
+    ctor_prio = -1;   dtor_prio = -1;
+    const uint8_t*  kinds = ts.d_kind;
+    const uint64_t* tvals = ts.d_val;
+    for (uint32_t p = start_p; p < end_p; p++) {
+        if (__ldg(kinds + p) != TK_ATTRIBUTE) continue;
+        p++;
+        if (p >= end_p || __ldg(kinds + p) != TK_LPAREN) continue;
+        uint32_t as = p, ae = p + 1u;
+        int pd = 1;
+        while (ae < end_p && pd > 0) {
+            uint8_t ck = __ldg(kinds + ae);
+            if (ck == TK_LPAREN) pd++;
+            else if (ck == TK_RPAREN) pd--;
+            ae++;
+        }
+        for (uint32_t i = as; i < ae; i++) {
+            if (__ldg(kinds + i) != TK_IDENT) continue;
+            uint64_t h = __ldg(tvals + i);
+            bool is_c = (h == H_CTOR || h == H_PCTOR);
+            bool is_d = (h == H_DTOR || h == H_PDTOR);
+            if (!is_c && !is_d) continue;
+            int32_t prio = -1;
+            if (i + 3u < ae && __ldg(kinds + i + 1u) == TK_LPAREN &&
+                __ldg(kinds + i + 2u) == TK_INT && __ldg(kinds + i + 3u) == TK_RPAREN) {
+                uint32_t no = __ldg(ts.d_off + i + 2u), nl = __ldg(ts.d_len + i + 2u);
+                int32_t v = 0;
+                bool ok_n = (nl > 0u);
+                for (uint32_t c = 0u; c < nl; c++) {
+                    char ch = ts.d_src[no + c];
+                    if (ch >= '0' && ch <= '9') v = v * 10 + (ch - '0');
+                    else { ok_n = false; break; }
+                }
+                if (ok_n && v >= 0 && v <= 65535) prio = v;
+            }
+            if (is_c) { has_ctor = true; if (prio >= 0) ctor_prio = prio; }
+            if (is_d) { has_dtor = true; if (prio >= 0) dtor_prio = prio; }
+        }
+        p = ae - 1u;
+    }
+}
+
+__device__ __noinline__ void emit_ctor_dtor_array_entry_dev(
+    const TokenStreamSoA& ts, TuEnv& env, uint32_t fn_sid, bool is_dtor, int32_t prio)
+{
+    if (!env.custom_secs || env.max_custom_secs == 0 || !env.cdata_items) return;
+    char sname[24];
+    uint32_t slen = 0u;
+    const char* base = is_dtor ? ".fini_array" : ".init_array";
+    for (uint32_t k = 0u; k < 11u; k++) sname[slen++] = base[k];
+    if (prio >= 0 && prio <= 65535) {
+        sname[slen++] = '.';
+        uint32_t pv = (uint32_t)prio;
+        sname[slen + 4u] = (char)('0' + (pv % 10u)); pv /= 10u;
+        sname[slen + 3u] = (char)('0' + (pv % 10u)); pv /= 10u;
+        sname[slen + 2u] = (char)('0' + (pv % 10u)); pv /= 10u;
+        sname[slen + 1u] = (char)('0' + (pv % 10u)); pv /= 10u;
+        sname[slen + 0u] = (char)('0' + (pv % 10u));
+        slen += 5u;
+    }
+    sname[slen] = '\0';
+
+    uint64_t h = fnv1a_hash(sname, slen);
+    uint8_t vsec = 0u;
+    for (uint32_t i = 0u; i < env.num_custom_secs && i < env.max_custom_secs; i++) {
+        CustomSecRec& cs = env.custom_secs[i];
+        const char* cnm = tu_str_ptr(env, ts.d_src, cs.name_off);
+        if (cs.name_hash == h && cs.name_len == slen && dev_streq(cnm, cs.name_len, sname, slen)) {
+            if (cs.align < 8u) cs.align = 8u;
+            cs.is_write = 1u;
+            vsec = (uint8_t)(SEC_FIRST_CUSTOM + i);
+            break;
+        }
+    }
+    if (vsec < SEC_FIRST_CUSTOM) {
+        uint32_t soff = tu_alloc_synth(env, slen + 1u);
+        if (soff == UINT32_MAX || env.num_custom_secs >= env.max_custom_secs) return;
+        for (uint32_t k = 0u; k <= slen; k++) env.synth_names[soff + k] = sname[k];
+        uint32_t idx = env.num_custom_secs++;
+        CustomSecRec& cs = env.custom_secs[idx];
+        cs.name_hash = h;
+        cs.name_off  = 0x80000000u | soff;
+        cs.name_len  = slen;
+        cs.is_exec   = 0u;
+        cs.is_write  = 1u;
+        cs.is_nobits = 0u;
+        cs.is_tls    = 0u;
+        cs.align     = 8u;
+        cs.size      = 0u;
+        cs.reloc_cnt = 0u;
+        vsec = (uint8_t)(SEC_FIRST_CUSTOM + idx);
+    }
+
+    uint32_t doff = tu_alloc_data(env, 8u, 8u);
+    if (doff == UINT32_MAX || env.num_data_relocs >= env.max_data_relocs ||
+        env.num_cdata_items >= env.max_cdata_items) return;
+    if (doff + 8u <= env.data_cap) {
+        for (uint32_t b = 0u; b < 8u; b++) env.data[doff + b] = 0u;
+    }
+    env.data_relocs[env.num_data_relocs++] = {doff, fn_sid, 0, R_X86_64_64, REL_SYM, vsec, 0};
+    env.cdata_items[env.num_cdata_items++] = {UINT32_MAX, doff, 8u, 8u, 0u, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+    env.syms[fn_sid].is_referenced |= 1u;
+}
+
+__device__ __forceinline__ void handle_func_ctor_dtor_dev(
+    const TokenStreamSoA& ts, TuEnv& env, uint32_t fn_sid,
+    uint32_t start_p, uint32_t end_p, uint16_t flags, bool is_def, FuncJob* fj_ptr = nullptr)
+{
+    if (fn_sid >= env.max_syms) return;
+    uint8_t pend = env.syms[fn_sid].sym_flags & (SYMF_CTOR_PEND | SYMF_DTOR_PEND);
+    if (!(flags & SF_USED) && !(is_def && pend)) return;
+    bool has_ctor = (is_def && (pend & SYMF_CTOR_PEND) != 0u);
+    bool has_dtor = (is_def && (pend & SYMF_DTOR_PEND) != 0u);
+    int32_t ctor_prio = -1, dtor_prio = -1;
+    if (flags & SF_USED) {
+        bool sc = false, sd = false;
+        int32_t cp = -1, dp = -1;
+        scan_ctor_dtor_attrs_dev(ts, start_p, end_p, sc, sd, cp, dp);
+        if (sc) { has_ctor = true; ctor_prio = cp; }
+        if (sd) { has_dtor = true; dtor_prio = dp; }
+    }
+    if (!has_ctor && !has_dtor) return;
+    if (!is_def) {
+        if (has_ctor) env.syms[fn_sid].sym_flags |= SYMF_CTOR_PEND;
+        if (has_dtor) env.syms[fn_sid].sym_flags |= SYMF_DTOR_PEND;
+    } else {
+        env.syms[fn_sid].sym_flags &= (uint8_t)~(SYMF_CTOR_PEND | SYMF_DTOR_PEND);
+        if (fj_ptr) fj_ptr->func_flags = (fj_ptr->func_flags | 32u) & ~(1u | 128u);
+        if (has_ctor) emit_ctor_dtor_array_entry_dev(ts, env, fn_sid, false, ctor_prio);
+        if (has_dtor) emit_ctor_dtor_array_entry_dev(ts, env, fn_sid, true,  dtor_prio);
+    }
+}
 
 static __device__ __noinline__ uint32_t parse_aligned_func_def_inline(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t end_p, uint16_t prev_al,
@@ -463,6 +603,38 @@ static __device__ __noinline__ uint32_t parse_aligned_func_def_inline(
     }
     if (out_pflags) *out_pflags = classify_func_proto_flags(ts, env, start_p, end_p, name_tok);
     return decl_tid;
+}
+
+__device__ __forceinline__ uint8_t fast_classify_func_proto_flags(
+    const TokenStreamSoA& ts, const TuEnv& env, uint32_t start_p, uint32_t end_p, uint32_t name_tok)
+{
+    const uint8_t* kinds = ts.d_kind;
+    if (name_tok != UINT32_MAX && name_tok + 1u < end_p) {
+        uint32_t p = name_tok + 1u;
+        while (p < end_p && __ldg(kinds + p) == TK_RPAREN) p++;
+        if (p < end_p && __ldg(kinds + p) == TK_LPAREN) {
+            if (p + 1u >= end_p) return SYMF_KR_EMPTY;
+            uint8_t k1 = __ldg(kinds + p + 1u);
+            if (k1 == TK_RPAREN) return cf_is_c23(env.compile_flags) ? SYMF_HAS_PROTO : SYMF_KR_EMPTY;
+            if (k1 == TK_VOID || k1 == TK_CONST || k1 == TK_VOLATILE || k1 == TK_RESTRICT ||
+                k1 == TK_STRUCT || k1 == TK_UNION || k1 == TK_ENUM || k1 == TK_INT_KW ||
+                k1 == TK_LONG || k1 == TK_UNSIGNED || k1 == TK_SIGNED || k1 == TK_CHAR_KW ||
+                k1 == TK_SHORT || k1 == TK_BOOL || k1 == TK_FLOAT_KW || k1 == TK_DOUBLE ||
+                k1 == TK_ELLIPSIS || k1 == TK_STATIC || k1 == TK_REGISTER || k1 == TK_ATTRIBUTE ||
+                k1 == TK_ATOMIC || k1 == TK_TYPEOF || k1 == TK_TYPEOF_UNQUAL || k1 == TK_INT128 ||
+                k1 == TK_BUILTIN_VA_LIST || k1 == TK_EXTENSION) {
+                return SYMF_HAS_PROTO;
+            }
+            if (k1 == TK_IDENT && p + 2u < end_p) {
+                uint8_t k2 = __ldg(kinds + p + 2u);
+                if (k2 == TK_STAR || k2 == TK_IDENT || k2 == TK_CONST || k2 == TK_VOLATILE ||
+                    k2 == TK_RESTRICT || k2 == TK_LPAREN || k2 == TK_ATTRIBUTE) {
+                    return SYMF_HAS_PROTO;
+                }
+            }
+        }
+    }
+    return classify_func_proto_flags(ts, env, start_p, end_p, name_tok);
 }
 
 __device__ inline bool check_func_redecl_compat_dev(
@@ -559,7 +731,7 @@ __device__ inline void warp_flush_func_batch_inline(
     // Also check if any lane's pre-existing symbol is non-func, already defined def, near job-cap limit,
     // or a rare K&R empty-paren function being upgraded by a prototype.
     // Normal prototype->definition upgrades stay on the 32-lane fast path and check C99 compatibility across all 82 SMs!
-    uint32_t safe_jlim = (max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : 0u;
+    uint32_t safe_jlim = (max_jobs_per_tu > 512u) ? (max_jobs_per_tu - 512u) : 0u;
     bool near_jcap = (lane == 0) && (io_n_jobs + 32u >= safe_jlim);
     bool tricky = near_jcap || dup_in_batch || (active && sid >= 0 && (
         env.syms[sid].kind != SYM_FUNC ||
@@ -592,6 +764,9 @@ __device__ inline void warp_flush_func_batch_inline(
                             }
                         }
                         if (env.syms[s].kind == SYM_FUNC && (qf & SF_WEAK)) env.syms[s].is_weak = 1;
+                        if (env.syms[s].kind == SYM_FUNC) {
+                            handle_func_ctor_dtor_dev(ts, env, (uint32_t)s, ws.fb_start[i], ws.fb_end[i] + 1u, qf, false);
+                        }
                     } else {
                         if (io_chunk_rem == 0u) {
                             uint32_t b = atomicAdd(deferred_count, 32u);
@@ -605,10 +780,11 @@ __device__ inline void warp_flush_func_batch_inline(
                             sr.linkage = (qf & SF_STATIC) ? LINK_STATIC : LINK_EXTERN;
                             sr.section = SEC_UNDEF; sr.is_defined = 0;
                             sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
-                            sr.sym_flags = classify_func_proto_flags(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, nt);
+                            sr.sym_flags = fast_classify_func_proto_flags(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, nt);
                             sr.val = (int64_t)didx;
                             int32_t ns = tu_add_sym(env, env.sym_hash, sr);
                             if (ns >= 0) {
+                                handle_func_ctor_dtor_dev(ts, env, (uint32_t)ns, ws.fb_start[i], ws.fb_end[i] + 1u, qf, false);
                                 deferred_arr[didx] = {tu_id, ws.fb_start[i], ws.fb_end[i] + 1u, UINT32_MAX,
                                                       (uint32_t)ns, UINT32_MAX, 0, 0, qf, UINT32_MAX};
                             } else {
@@ -651,7 +827,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC; sr.linkage = link;
                                 sr.section = SEC_TEXT; sr.is_defined = 1;
                                 sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
-                                sr.sym_flags = classify_func_proto_flags(ts, env, ws.fb_start[i], bs, nt);
+                                sr.sym_flags = fast_classify_func_proto_flags(ts, env, ws.fb_start[i], bs, nt);
                                 if (is_gnu_ext_inl) sr.sym_flags |= SYMF_GNU_EXT_INLINE;
                                 sr.val = (int64_t)didx;
                                 s = tu_add_sym(env, env.sym_hash, sr);
@@ -695,7 +871,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 uint32_t tlen = be - bs + 1u;
                                 bool is_si = (((qf & SF_STATIC) || is_gnu_ext_inl) && (qf & SF_INLINE) && !(qf & SF_USED));
                                 bool is_sc = (((qf & SF_STATIC) || is_gnu_ext_inl) && !(qf & SF_USED));
-                                uint32_t jlim = (is_si && max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : max_jobs_per_tu;
+                                uint32_t jlim = (is_si && max_jobs_per_tu > 512u) ? (max_jobs_per_tu - 512u) : max_jobs_per_tu;
                                 if (!(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
                                     env.syms[s].is_inline_asm = 3;
                                 }
@@ -709,6 +885,8 @@ __device__ inline void warp_flush_func_batch_inline(
                                     fj.text_sec_off = 0; fj.error_code = 0;
                                     fj.func_flags = (is_si ? 1u : 0u) | ((qf & SF_USED) ? 32u : 0u) | (is_sc ? 128u : 0u);
                                 }
+                                handle_func_ctor_dtor_dev(ts, env, (uint32_t)s, ws.fb_start[i], bs, qf, true,
+                                                          (jslot != UINT32_MAX) ? &my_jobs[jslot] : nullptr);
                                 deferred_arr[didx] = {tu_id, ws.fb_start[i], bs, be, (uint32_t)s, jslot, 1, (uint8_t)(resolved_now ? 1 : 0), qf, UINT32_MAX};
                             } else {
                                 deferred_arr[didx].skip = 1;
@@ -729,6 +907,10 @@ __device__ inline void warp_flush_func_batch_inline(
     if (active && end_kind == 1 && sid >= 0) {
         if (qflags & SF_WEAK) env.syms[sid].is_weak = 1;
     }
+    uint32_t ctor_cand_mask = __ballot_sync(
+        0xFFFFFFFFu,
+        active && (((qflags & SF_USED) != 0) ||
+                   (sid >= 0 && (env.syms[sid].sym_flags & (SYMF_CTOR_PEND | SYMF_DTOR_PEND)) != 0u)));
     bool need_def  = active && ((end_kind == 1 && (sid < 0 || env.diags != nullptr)) || (end_kind == 2 && body_e > end_tok));
     bool need_nsym = need_def && (sid < 0);
     bool is_gnu_ext_inl = ((qflags & SF_EXTERN) != 0) && ((qflags & SF_INLINE) != 0);
@@ -784,7 +966,7 @@ __device__ inline void warp_flush_func_batch_inline(
     uint32_t my_sid_u = (sid >= 0) ? (uint32_t)sid : (base_sym + __popc(nsym_mask & below));
     bool sym_ok = has_didx && (my_sid_u < env.max_syms);
 
-    uint32_t jlim = (is_si && max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : max_jobs_per_tu;
+    uint32_t jlim = (is_si && max_jobs_per_tu > 512u) ? (max_jobs_per_tu - 512u) : max_jobs_per_tu;
     bool need_job = sym_ok && (end_kind == 2);
     uint32_t job_mask = __ballot_sync(0xFFFFFFFFu, need_job);
     uint32_t my_jrank = __popc(job_mask & below);
@@ -811,7 +993,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 dst.section    = (end_kind == 1) ? SEC_UNDEF : SEC_TEXT;
                 dst.is_defined = (end_kind == 2) ? 1 : 0;
                 dst.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
-                dst.sym_flags  = classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok);
+                dst.sym_flags  = fast_classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok);
                 if (end_kind == 2 && is_gnu_ext_inl) dst.sym_flags |= SYMF_GNU_EXT_INLINE;
                 dst.val        = (int64_t)didx;
             } else {
@@ -891,6 +1073,26 @@ __device__ inline void warp_flush_func_batch_inline(
         else env.num_syms = env.max_syms;
         uint32_t added_jobs = __popc(valid_job_mask);
         if (base_job + added_jobs > io_n_jobs) io_n_jobs = base_job + added_jobs;
+        if (ctor_cand_mask != 0u) {
+            uint32_t cm = ctor_cand_mask;
+            while (cm != 0u) {
+                int b = __ffs(cm) - 1;
+                cm &= cm - 1u;
+                int32_t cs_sid = ws.fb_sid[b];
+                if (cs_sid >= 0 && (uint32_t)cs_sid < env.num_syms) {
+                    uint32_t b_meta = ws.fb_meta[b];
+                    bool     b_def  = ((b_meta >> 16) == 2u);
+                    uint16_t b_qf   = (uint16_t)(b_meta & 0xFFFFu);
+                    uint32_t b_end  = b_def ? ws.fb_end[b] : (ws.fb_end[b] + 1u);
+                    FuncJob* fj_p   = nullptr;
+                    if (b_def && ((valid_job_mask >> b) & 1u)) {
+                        uint32_t jr = __popc(job_mask & ((1u << b) - 1u));
+                        fj_p = &my_jobs[base_job + jr];
+                    }
+                    handle_func_ctor_dtor_dev(ts, env, (uint32_t)cs_sid, ws.fb_start[b], b_end, b_qf, b_def, fj_p);
+                }
+            }
+        }
         ws.fb_n = 0u;
     }
     __syncwarp();

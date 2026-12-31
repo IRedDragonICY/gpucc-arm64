@@ -1,0 +1,18 @@
+{
+  "description": "-static executable statically linked against libc.a with no PT_INTERP",
+  "link": {
+    "args": [
+      "-static",
+      "fmt.c",
+      "main.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true
+  },
+  "expected_exit": 0,
+  "name": "dynamic_libc/05_static_libc_exec",
+  "category": "dynamic_libc",
+  "kind": "positive"
+}

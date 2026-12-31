@@ -1,0 +1,18 @@
+{
+  "description": "Multi-threaded _Thread_local (.tdata/.tbss) isolation verified across 4 pthread_create threads",
+  "cflags": [
+    "-std=c11",
+    "-pthread"
+  ],
+  "link": {
+    "args": [
+      "tls_mod.c",
+      "main.c",
+      "-pthread"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/09_tls_multithread_pthread",
+  "category": "relocs",
+  "kind": "positive"
+}

@@ -1,0 +1,32 @@
+{
+  "description": "Custom .lds linker script with ENTRY, SECTIONS, . = 0x400000, ALIGN, and boundary symbols",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "work.c",
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true
+  },
+  "expected_exit": 0,
+  "name": "scripts/01_basic_sections_entry",
+  "category": "scripts",
+  "kind": "positive"
+}

@@ -192,6 +192,22 @@ __device__ __forceinline__ void elf_copy_warp(
     }
 }
 
+__device__ __forceinline__ bool elf_should_keep_sym(const SymRec& s) {
+    uint8_t kind = s.kind;
+    uint8_t link = s.linkage;
+    if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) return false;
+    if (s.is_defined || s.section != SEC_UNDEF || s.is_alias || s.is_weak) {
+        return true;
+    }
+    return (s.is_referenced & 0x80u) != 0u;
+}
+
+__device__ __forceinline__ void elf_mark_reloc_sym(TuEnv& env, uint32_t nsyms, const RelocRec& rr) {
+    if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+        atomicOr(reinterpret_cast<uint32_t*>(&env.syms[rr.target_id].is_referenced), 0x80u);
+    }
+}
+
 // ============================================================
 // Stage 1: Block-Parallel Per-TU ELF64 Layout (<<<num_tus, 256>>>)
 // ============================================================
@@ -201,6 +217,7 @@ static __global__ void k_elf_layout_tus(
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
     uint32_t num_jobs,
+    const RelocRec* __restrict__ d_reloc_arena,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
     uint32_t* __restrict__ d_tu_elf_sizes)
@@ -253,6 +270,10 @@ static __global__ void k_elf_layout_tus(
         s_csec_align[c] = env.custom_secs[c].align;
         s_csec_exec[c]  = env.custom_secs[c].is_exec;
     }
+    uint32_t nsyms_init = env.num_syms;
+    for (uint32_t i = tid; i < nsyms_init; i += 256u) {
+        env.syms[i].is_referenced &= 0x7Fu;
+    }
     __syncthreads();
 
     // 1. Assign 16-byte aligned code offsets & exact reloc offsets for all functions!
@@ -277,6 +298,12 @@ static __global__ void k_elf_layout_tus(
                 } else {
                     clen = fj.code_len;
                     rcnt = fj.reloc_count;
+                    if (d_reloc_arena && rcnt > 0u) {
+                        const RelocRec* fr = d_reloc_arena + fj.reloc_off;
+                        for (uint32_t rk = 0u; rk < rcnt; rk++) {
+                            elf_mark_reloc_sym(env, nsyms_init, fr[rk]);
+                        }
+                    }
                     uint8_t sec = env.syms[sym_id].section;
                     if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) {
                         fsec = sec;
@@ -391,10 +418,14 @@ static __global__ void k_elf_layout_tus(
     uint32_t ndr = env.num_data_relocs;
     if (nc == 0u) {
         if (tid == 0u) s_drelocs = ndr;
+        for (uint32_t r = tid; r < ndr; r += 256u) {
+            elf_mark_reloc_sym(env, nsyms_init, env.data_relocs[r]);
+        }
     } else if (ndr > 0u) {
         uint32_t my_dr = 0u;
         for (uint32_t r = tid; r < ndr; r += 256u) {
             RelocRec& rr = env.data_relocs[r];
+            elf_mark_reloc_sym(env, nsyms_init, rr);
             if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
                 uint8_t cidx = rr.src_sec - SEC_FIRST_CUSTOM;
                 atomicAdd(&s_csec_reloc[cidx], 1u);
@@ -465,7 +496,7 @@ static __global__ void k_elf_layout_tus(
                 else if (s.section == SEC_BSS && sal > my_bs_al) my_bs_al = sal;
             }
         }
-        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
+        if (!elf_should_keep_sym(s)) continue;
         if (link == LINK_STATIC) my_loc++; else my_glb++;
         uint32_t alen = __ldg(&s.asm_name_len);
         uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
@@ -751,7 +782,15 @@ static __global__ void k_elf_emit_tus(
         sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, s_bs_al2, 0};
         for (uint32_t c = 0u; c < nc; c++) {
             const CustomSecRec& cs = env.custom_secs[c];
-            uint32_t shtype  = cs.is_nobits ? 8u : 1u;
+            const char* cnm = tu_str_ptr(env, d_src, cs.name_off);
+            uint32_t shtype = cs.is_nobits ? 8u : 1u;
+            if (!cs.is_nobits && cs.name_len >= 11u) {
+                if (dev_streq(cnm, 11u, ".init_array", 11u) && (cs.name_len == 11u || cnm[11] == '.')) {
+                    shtype = 14u; // SHT_INIT_ARRAY
+                } else if (dev_streq(cnm, 11u, ".fini_array", 11u) && (cs.name_len == 11u || cnm[11] == '.')) {
+                    shtype = 15u; // SHT_FINI_ARRAY
+                }
+            }
             uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
             if (cs.is_tls) shflags |= elf64::SHF_TLS;
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
@@ -800,7 +839,7 @@ static __global__ void k_elf_emit_tus(
             const SymRec& s = env.syms[i];
             kind = __ldg(&s.kind);
             uint8_t link = __ldg(&s.linkage);
-            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL) {
+            if (elf_should_keep_sym(s)) {
                 keep = true;
                 is_local = (link == LINK_STATIC);
                 uint32_t alen = __ldg(&s.asm_name_len);
@@ -1030,11 +1069,12 @@ void launch_elf_layout_tus(
     TuEnv* d_envs,
     FuncJob* d_jobs,
     uint32_t num_jobs,
+    const RelocRec* d_reloc_arena,
     const char* d_src,
     ElfOutputDesc* d_out,
     uint32_t* d_tu_elf_sizes)
 {
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, num_jobs, d_src, d_out, d_tu_elf_sizes);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, num_jobs, d_reloc_arena, d_src, d_out, d_tu_elf_sizes);
 }
 
 void launch_elf_emit_tus(

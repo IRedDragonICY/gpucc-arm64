@@ -1,0 +1,14 @@
+{
+  "description": "Dynamic linking with -lm (sin, cos, sqrt, pow, fabs)",
+  "link": {
+    "args": [
+      "math_ops.c",
+      "main.c",
+      "-lm"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "dynamic_libc/02_libm_math",
+  "category": "dynamic_libc",
+  "kind": "positive"
+}

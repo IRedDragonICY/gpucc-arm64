@@ -1,0 +1,14 @@
+{
+  "description": "__attribute__((alias(...))) function and variable resolution across TUs",
+  "link": {
+    "args": [
+      "defs.c",
+      "user.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/06_symbol_alias_cross_tu",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

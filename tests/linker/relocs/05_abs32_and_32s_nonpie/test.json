@@ -1,0 +1,22 @@
+{
+  "description": "R_X86_64_32 and R_X86_64_32S absolute 32-bit symbol references in non-PIE ET_EXEC",
+  "cflags": [
+    "-fno-pie"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "no-pie"
+      },
+      "data.c",
+      "main.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true
+  },
+  "expected_exit": 0,
+  "name": "relocs/05_abs32_and_32s_nonpie",
+  "category": "relocs",
+  "kind": "positive"
+}

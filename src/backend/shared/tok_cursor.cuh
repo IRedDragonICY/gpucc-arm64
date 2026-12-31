@@ -28,6 +28,8 @@ static constexpr uint64_t H_CLEANUP  = fnv1a_cstr("cleanup");
 static constexpr uint64_t H_PCLEANUP = fnv1a_cstr("__cleanup__");
 static constexpr uint64_t H_SEG_GS   = fnv1a_cstr("__seg_gs");
 static constexpr uint64_t H_SEG_FS   = fnv1a_cstr("__seg_fs");
+static constexpr uint64_t H_TRANSP_UNION  = fnv1a_cstr("transparent_union");
+static constexpr uint64_t H_PTRANSP_UNION = fnv1a_cstr("__transparent_union__");
 } // namespace decl_attr_hash
 
 struct TokCursor {
@@ -123,6 +125,7 @@ struct DeclAttrInfo {
     uint32_t cleanup_off;
     uint32_t cleanup_len;
     uint8_t  mode_bytes; // 0 = none, 1=QI, 2=HI, 4=SI, 8=DI, 16=TI
+    uint8_t  is_transparent_union;
 };
 
 struct ParsedDecl {
@@ -308,6 +311,8 @@ __device__ inline void skip_gnu_attrs(
                             flags |= SF_USED;
                         } else if (h == H_WEAK || h == H_PWEAK) {
                             flags |= SF_WEAK;
+                        } else if (attr && (h == H_TRANSP_UNION || h == H_PTRANSP_UNION)) {
+                            attr->is_transparent_union = 1;
                         } else if ((h == H_SECTION || h == H_PSECTION) && attr &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN && cur.ts->d_kind[i+2] == TK_STR) {
                             if (i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_STR && env.synth_names) {
@@ -525,6 +530,45 @@ static __device__ __noinline__ int64_t eval_const_expr_lt(
 static __device__ __noinline__ uint32_t resolve_expr_type_id(
     TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth, uint8_t* out_cm = nullptr);
 
+// C99/C11 §6.3.2.3p3 / §6.5.15p6: check if a `void *` expression is a null pointer constant
+// (e.g. `(void *)0` is NPC, whereas Linux `__is_constexpr(x)` uses `(void *)((long)(x) * 0l)` which is NOT NPC for non-const x!)
+static __device__ __noinline__ bool is_void_ptr_null_const_expr(
+    TokCursor sub, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
+{
+    if (depth > 24 || sub.pos >= sub.end) return false;
+    auto peel = [&]() {
+        while (sub.pos + 1u < sub.end && __ldg(sub.kinds + sub.pos) == TK_LPAREN &&
+               __ldg(sub.kinds + sub.end - 1u) == TK_RPAREN) {
+            int pd = 0; bool wraps = true;
+            for (uint32_t p = sub.pos; p + 1u < sub.end; p++) {
+                uint8_t k = __ldg(sub.kinds + p);
+                if (k == TK_LPAREN) pd++;
+                else if (k == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+            }
+            if (!wraps) break;
+            sub.pos++; sub.end--;
+        }
+    };
+    peel();
+    if (sub.pos < sub.end && __ldg(sub.kinds + sub.pos) == TK_LPAREN) {
+        TokCursor pr{sub.ts, sub.pos + 1u, sub.end, sub.dscr};
+        if (is_type_start(pr, env, ltabs)) {
+            uint32_t ctid = parse_type_name(pr, env, depth + 1, ltabs);
+            if (pr.match(TK_RPAREN) && ctid < env.max_types &&
+                env.types[ctid].kind == TY_PTR && env.types[ctid].base == TID_VOID) {
+                sub.pos = pr.pos;
+                peel();
+            } else {
+                return false;
+            }
+        }
+    }
+    if (sub.pos >= sub.end) return false;
+    bool failed = false;
+    int64_t val = parse_const_expr_checked(sub, env, depth + 1, failed, ltabs);
+    return (!failed && sub.pos == sub.end && val == 0);
+}
+
 // Shared C11 §6.5.1.1 `_Generic(ctrl, T1: e1, ..., default: ed)` branch resolver & validator
 // Cursor `tc` must be positioned AT `TK_GENERIC`; advances `tc.pos` past the closing `)`.
 static __device__ __noinline__ bool resolve_generic_branch(
@@ -584,14 +628,37 @@ static __device__ __noinline__ bool resolve_generic_branch(
     uint8_t  seen_tq[16];
     uint8_t  seen_at[16];
     uint8_t  seen_pam[16];
+    uint8_t  seen_ck[16];
     int n_seen = 0;
     int def_cnt = 0;
+
+    auto scan_char_kind = [&](uint32_t ts_p, uint32_t te_p) -> uint8_t {
+        bool has_c = false, has_s = false, has_u = false, has_d = false;
+        int nlong = 0, pd = 0, brd = 0;
+        for (uint32_t p = ts_p; p < te_p; p++) {
+            uint8_t tk = __ldg(tc.kinds + p);
+            if (tk == TK_LPAREN) { pd++; continue; }
+            if (tk == TK_RPAREN) { if (pd > 0) pd--; continue; }
+            if (tk == TK_LBRACK) { brd++; continue; }
+            if (tk == TK_RBRACK) { if (brd > 0) brd--; continue; }
+            if (pd > 0 || brd > 0) continue;
+            if (tk == TK_CHAR_KW) has_c = true;
+            else if (tk == TK_SIGNED) has_s = true;
+            else if (tk == TK_UNSIGNED) has_u = true;
+            else if (tk == TK_LONG) nlong++;
+            else if (tk == TK_DOUBLE) has_d = true;
+        }
+        if (has_c) return has_s ? 1u : (has_u ? 3u : 2u);
+        if (nlong >= 2 && !has_d) return 5u;
+        if (nlong == 1 && !has_d) return 4u;
+        return 0u;
+    };
 
     while (tc.pos < tc.end && tc.kind() != TK_RPAREN) {
         uint32_t assoc_tok = tc.pos;
         bool is_def = tc.match(TK_DEFAULT);
         uint32_t cand_tid = TID_VOID;
-        uint8_t  cand_pq = 0u, cand_tq = 0u, cand_at = 0u, cand_pam = 0u;
+        uint8_t  cand_pq = 0u, cand_tq = 0u, cand_at = 0u, cand_pam = 0u, cand_ck = 0u;
         if (!is_def) {
             uint32_t ts_p = tc.pos;
             cand_tid = parse_type_name(tc, env, depth + 1, ltabs);
@@ -600,10 +667,12 @@ static __device__ __noinline__ bool resolve_generic_branch(
             cand_tq  = scan_type_top_quals(tc, ts_p, te_p);
             cand_at  = (cand_tid < env.max_types && env.types[cand_tid].is_atomic) ? 1u : 0u;
             cand_pam = ptr_atom_mask(cand_tid);
+            cand_ck  = scan_char_kind(ts_p, te_p);
             bool dup_type = false;
             for (int si = 0; si < n_seen; si++) {
                 if (seen_pq[si] == cand_pq && seen_tq[si] == cand_tq && seen_at[si] == cand_at &&
-                    seen_pam[si] == cand_pam && ty_are_compatible(env, seen_tid[si], cand_tid)) {
+                    seen_pam[si] == cand_pam && ty_are_compatible(env, seen_tid[si], cand_tid) &&
+                    (seen_ck[si] == 0u || cand_ck == 0u || seen_ck[si] == cand_ck)) {
                     dup_type = true;
                     break;
                 }
@@ -618,6 +687,7 @@ static __device__ __noinline__ bool resolve_generic_branch(
                 seen_tq[n_seen]  = cand_tq;
                 seen_at[n_seen]  = cand_at;
                 seen_pam[n_seen] = cand_pam;
+                seen_ck[n_seen]  = cand_ck;
                 n_seen++;
             }
         } else {
@@ -733,7 +803,12 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             if (r1.kind == TY_PTR && r2.kind != TY_PTR) return t1;
             if (r2.kind == TY_PTR && r1.kind != TY_PTR) return t2;
             if (r1.kind == TY_PTR && r2.kind == TY_PTR) {
-                if (env.types[r1.base].kind == TY_VOID) return t2;
+                if (env.types[r1.base].kind == TY_VOID) {
+                    return is_void_ptr_null_const_expr(b1, env, ltabs, depth + 1) ? t2 : t1;
+                }
+                if (env.types[r2.base].kind == TY_VOID) {
+                    return is_void_ptr_null_const_expr(b2, env, ltabs, depth + 1) ? t1 : t2;
+                }
                 return t1;
             }
             if (r2.size > r1.size) return t2;
@@ -791,6 +866,45 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             break;
         }
         if (tc.kind() == TK_LPAREN) {
+            if (tc.kind(1) == TK_LBRACE) {
+                // GNU statement expression `({ stmt1; ...; last_expr; })` -> type of last top-level expression statement!
+                uint32_t lp = tc.pos;
+                tc.skip_balanced(TK_LPAREN, TK_RPAREN);
+                uint32_t rp = (tc.pos > lp) ? (tc.pos - 1u) : lp;
+                if (lp + 2u < rp && __ldg(tc.kinds + rp - 1u) == TK_RBRACE) {
+                    uint32_t bs = lp + 2u, be = rp - 1u;
+                    // Find the start of the last non-empty top-level statement before `be`
+                    uint32_t last_s = bs, last_e = be;
+                    while (last_e > bs && __ldg(tc.kinds + last_e - 1u) == TK_SEMI) last_e--;
+                    int pd = 0, bd = 0, bkd = 0;
+                    uint32_t stmt_s = bs;
+                    for (uint32_t p = bs; p < last_e; p++) {
+                        uint8_t pk = __ldg(tc.kinds + p);
+                        if (pk == TK_LPAREN) pd++;
+                        else if (pk == TK_RPAREN) { if (pd > 0) pd--; }
+                        else if (pk == TK_LBRACE) bd++;
+                        else if (pk == TK_RBRACE) {
+                            if (bd > 0) {
+                                bd--;
+                                if (bd == 0 && pd == 0 && bkd == 0 && p + 1u < last_e &&
+                                    __ldg(tc.kinds + p + 1u) != TK_SEMI && __ldg(tc.kinds + p + 1u) != TK_WHILE) {
+                                    stmt_s = p + 1u;
+                                }
+                            }
+                        } else if (pk == TK_LBRACK) bkd++;
+                        else if (pk == TK_RBRACK) { if (bkd > 0) bkd--; }
+                        else if (pk == TK_SEMI && pd == 0 && bd == 0 && bkd == 0) {
+                            stmt_s = p + 1u;
+                        }
+                    }
+                    last_s = stmt_s;
+                    if (last_s < last_e) {
+                        TokCursor ssub{tc.ts, last_s, last_e, tc.dscr};
+                        res_tid = resolve_expr_type_id(ssub, env, ltabs, depth + 1, &res_cm);
+                    }
+                }
+                break;
+            }
             TokCursor pr{tc.ts, tc.pos + 1, end_p, tc.dscr};
             if (is_type_start(pr, env, ltabs)) {
                 uint32_t c_s = tc.pos + 1;

@@ -124,7 +124,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::check_assign_compat(
-    uint32_t ltid, uint8_t lcm, const ExprVal& rhs, uint32_t err_tok, bool is_return)
+    uint32_t ltid, uint8_t lcm, const ExprVal& rhs, uint32_t err_tok, bool is_return, bool is_param_arg)
 {
     uint32_t rtid = ty_decay(*env, rhs.type_id);
     if (ltid >= env->max_types || rtid >= env->max_types) return true;
@@ -137,8 +137,20 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     }
     if (lt.kind == TY_STRUCT || lt.kind == TY_UNION || rt.kind == TY_STRUCT || rt.kind == TY_UNION) {
         if (lt.kind == rt.kind &&
-            (ltid == rtid || (lt.is_atomic != rt.is_atomic && lt.members_start == rt.members_start &&
-                              lt.members_count == rt.members_count && lt.size == rt.size))) return true;
+            (ty_c99_types_compatible(*env, ltid, rtid) ||
+             (lt.is_atomic != rt.is_atomic && lt.members_start == rt.members_start &&
+              lt.members_count == rt.members_count && lt.size == rt.size))) return true;
+        if (is_param_arg && lt.kind == TY_UNION && lt.is_variadic != 0u) {
+            for (uint32_t fi = 0u; fi < lt.members_count && lt.members_start + fi < env->max_fields; fi++) {
+                uint32_t mtid = env->fields[lt.members_start + fi].type_id;
+                if (mtid < env->max_types) {
+                    const TypeRec& mt = env->types[mtid];
+                    if (mt.kind == TY_PTR && (rt.kind == TY_PTR || (rhs.lval_flags & LVF_NULL_CONST) != 0u)) return true;
+                    if (ty_is_arith(mt) && ty_is_arith(rt)) return true;
+                    if (ty_c99_types_compatible(*env, mtid, rtid)) return true;
+                }
+            }
+        }
         emit_err_at(err_tok, is_return ? "incompatible types when returning" : "incompatible types when assigning");
         return false;
     }
@@ -666,6 +678,15 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
         if (k == TK_CONST) { fl |= SF_CONST; c.pos++; continue; }
         if (k == TK_VOLATILE) { fl |= SF_VOLATILE; c.pos++; continue; }
         if (k == TK_RESTRICT || k == TK_EXTENSION) { c.pos++; continue; }
+        if (k == TK_ATTRIBUTE || is_c23_attr(c)) {
+            skip_all_attrs(c, *env, fl, al, nullptr, nullptr, nullptr, lt);
+            continue;
+        }
+        if (k == TK_IDENT) {
+            uint64_t ih = c.tok_val();
+            if (ih == decl_attr_hash::H_SEG_GS) { fl |= SF_SEG_GS; c.pos++; continue; }
+            if (ih == decl_attr_hash::H_SEG_FS) { fl |= SF_SEG_FS; c.pos++; continue; }
+        }
         if (k == TK_ATOMIC) {
             c.pos++;
             if (c.kind() == TK_LPAREN) {
@@ -696,6 +717,13 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
             c.pos++;
         }
     }
+    if (base_tid != UINT32_MAX && (fl & (SF_SEG_GS | SF_SEG_FS))) {
+        if (base_tid < env->max_types && !env->types[base_tid].is_complete &&
+            (env->types[base_tid].kind == TY_STRUCT || env->types[base_tid].kind == TY_UNION)) {
+            ensure_type_complete(*env, c.ts, base_tid, c.dscr, 0);
+        }
+        base_tid = tu_make_addr_space(*env, base_tid, (fl & SF_SEG_GS) ? 1 : 2);
+    }
     if (make_atom) base_tid = tu_make_atomic(*env, base_tid);
     uint32_t dummy = UINT32_MAX;
     uint32_t res = parse_declarator(c, *env, base_tid, dummy, true, depth + 1, lt);
@@ -717,8 +745,11 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     if (s >= e) return false;
     const uint32_t* dm = cur.ts->d_match;
     bool needs_c23_eval = false;
+    bool has_quest = false;
+    bool has_suspect_ident = false;
     for (uint32_t p = s; p < e; p++) {
         uint8_t k = __ldg(cur.kinds + p);
+        if (k == TK_QUEST) { has_quest = true; continue; }
         if (k == TK_TRUE || k == TK_FALSE || k == TK_NULLPTR) { needs_c23_eval = true; continue; }
         if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
             (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) || k == TK_COMMA ||
@@ -768,8 +799,13 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             return false;
         }
         if (k == TK_IDENT) {
-            // Allow field name after '.' on constexpr object
-            if (p > s && __ldg(cur.kinds + p - 1u) == TK_DOT && needs_c23_eval) continue;
+            // Allow tag name after struct/union/enum (e.g. `(unsigned long)((struct kernel_siginfo *)0)`)
+            // and field name after '.' on constexpr object
+            if (p > s) {
+                uint8_t pk = __ldg(cur.kinds + p - 1u);
+                if (pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) continue;
+                if (pk == TK_DOT && needs_c23_eval) continue;
+            }
             uint64_t h = __ldg(cur.vals + p);
             const char* nm = cur.src + __ldg(cur.offs + p);
             uint32_t nl = __ldg(cur.lens + p);
@@ -786,7 +822,8 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             if (li >= 0) {
                 if (sc->locals[li].kind == 3 || sc->locals[li].kind == 2) continue;
                 if ((sc->local_flags[li] & LVF_CONSTEXPR) != 0u) { needs_c23_eval = true; continue; }
-                return false;
+                has_suspect_ident = true;
+                continue;
             }
             int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
             if (sid >= 0 && (env->syms[sid].kind == SYM_ENUMVAL || env->syms[sid].kind == SYM_TYPEDEF)) continue;
@@ -794,10 +831,12 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 needs_c23_eval = true;
                 continue;
             }
-            return false;
+            has_suspect_ident = true;
+            continue;
         }
     }
-    if (needs_c23_eval) {
+    if (has_suspect_ident && !has_quest) return false;
+    if (needs_c23_eval && !has_suspect_ident) {
         return eval_c23_const_expr(s, e, out_val, 0);
     }
     TokCursor ec{cur.ts, s, e, cur.dscr};
@@ -1059,12 +1098,39 @@ __device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::pop
         if (popped_const) const_memo_epoch++;
         num_ltypedefs = sc->ltypedef_base[scope_depth];
         num_ltags = sc->ltag_base[scope_depth];
+        while (num_local_labels > 0u && sc->local_labels[num_local_labels - 1u].scope_depth > scope_depth) {
+            num_local_labels--;
+        }
         if (reclaim_frame && scope_depth >= 1u &&
             num_labels == sc->scope_label_base[scope_depth] &&
             frame_used > sc->scope_frame_base[scope_depth]) {
             frame_used = sc->scope_frame_base[scope_depth];
         }
     }
+}
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::declare_local_label(
+    uint64_t h, uint32_t off, uint32_t len)
+{
+    if (num_local_labels < FC_MAX_LOCAL_LABELS) {
+        uint32_t lid = 0x80000000u | (++next_local_lbl_id);
+        sc->local_labels[num_local_labels++] = {h, tag_cur_off(off), len, scope_depth, lid};
+    }
+}
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ inline uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::resolve_label_scope_id(
+    uint64_t h, const char* nm, uint32_t len) const
+{
+    for (int32_t i = (int32_t)num_local_labels - 1; i >= 0; i--) {
+        const LocalLabelRec& llr = sc->local_labels[i];
+        if (llr.hash == h && llr.len == len &&
+            dev_streq(tu_str_ptr(*env, cur.src, llr.off), llr.len, nm, len)) {
+            return llr.label_id;
+        }
+    }
+    return cur_inline_id;
 }
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>

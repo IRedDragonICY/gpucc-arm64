@@ -1,0 +1,14 @@
+{
+  "description": "STB_WEAK function overridden by strong STB_GLOBAL definition across TUs",
+  "link": {
+    "args": [
+      "weak_defs.c",
+      "strong_def.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/01_weak_fn_override",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

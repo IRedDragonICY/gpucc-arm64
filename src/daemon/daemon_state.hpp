@@ -1,5 +1,7 @@
 #pragma once
 #include "core/compiler_api.hpp"
+#include "daemon/daemon_link_cache.hpp"
+#include "driver/gpu_link_bridge.hpp"
 #include "host/vfs/vfs_cache.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,10 @@ struct DaemonState {
     size_t            last_big_tus = 0;
     GpuDiagRec*       d_diag_recs = nullptr;
     uint32_t*         d_diag_cnt = nullptr;
+
+    // Persistent In-VRAM Compile->Link Arena & External Object/Archive VRAM Cache
+    VramLinkArena     link_arena;
+    DaemonLinkCache   link_cache;
 
     void invalidate_vram_caches();
     void init_once();

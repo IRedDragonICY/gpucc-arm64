@@ -132,7 +132,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         if (nargs < (int)nparams) {
             const FuncParamRec& fpar = env->params[ft.members_start + nargs];
             uint32_t ptid = fpar.type_id;
-            check_assign_compat(ptid, fpar.const_mask, av, arg_before, false);
+            check_assign_compat(ptid, fpar.const_mask, av, arg_before, false, true);
             if (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128) {
                 emit_cast(atid, ptid);
                 atid = ptid;
@@ -1255,7 +1255,9 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                     emit_err_at(sz_tok, "invalid application of 'sizeof' to a void type");
                 }
             } else if (!st.is_complete) {
-                emit_err_at(sz_tok, "invalid application of 'sizeof' to incomplete type");
+                if (!(is_al && st.kind == TY_ARRAY && st.base < env->max_types && env->types[st.base].is_complete)) {
+                    emit_err_at(sz_tok, "invalid application of 'sizeof' to incomplete type");
+                }
             }
         };
         // Dynamic `sizeof(vla_typedef)` or `sizeof(vla_var)` / `sizeof vla_var` (C99 §6.5.3.4p2)
@@ -1323,7 +1325,10 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         uint32_t lea_ir = a.pos;
         a.lea(RAX, 255, (int32_t)UINT32_MAX);
         if (num_gotos < FC_MAX_GOTOS) {
-            sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), lea_ir, cur_inline_id};
+            uint64_t lh = cur.tok_val();
+            uint32_t lo_raw = cur.tok_off(), ll = cur.tok_len();
+            uint32_t lbl_sid = resolve_label_scope_id(lh, cur.src + lo_raw, ll);
+            sc->gotos[num_gotos++] = {lh, tag_cur_off(lo_raw), ll, lea_ir, lbl_sid};
         }
         cur.pos++;
         return {TID_VOIDPTR, false, 0, 0};

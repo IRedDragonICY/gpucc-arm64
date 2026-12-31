@@ -1,0 +1,22 @@
+{
+  "kind": "negative",
+  "description": "Truncated/corrupt GNU ar .a file rejected cleanly (zero segfault or CUDA crash)",
+  "steps": [
+    {
+      "op": "write_bytes",
+      "out": "libcorrupt.a",
+      "ascii": "!<arch>\nbroken.o/       0           0     0     100644  99999     `\n\u007fELF"
+    }
+  ],
+  "link": {
+    "args": [
+      "main.c",
+      "libcorrupt.a"
+    ]
+  },
+  "expected_error_regex": [
+    "archive|truncated|malformed|file format|corrupt|error|invalid|libcorrupt\\.a"
+  ],
+  "name": "diagnostics/08_corrupt_archive_file",
+  "category": "diagnostics"
+}

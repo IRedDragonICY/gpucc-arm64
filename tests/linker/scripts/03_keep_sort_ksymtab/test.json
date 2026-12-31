@@ -1,0 +1,35 @@
+{
+  "description": "KEEP(*(SORT(___ksymtab+*))) lexicographical input section sorting verified at runtime",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "s_zeta.c",
+      "s_mid.c",
+      "s_alpha.c",
+      "s_beta.c",
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true
+  },
+  "expected_exit": 0,
+  "name": "scripts/03_keep_sort_ksymtab",
+  "category": "scripts",
+  "kind": "positive"
+}

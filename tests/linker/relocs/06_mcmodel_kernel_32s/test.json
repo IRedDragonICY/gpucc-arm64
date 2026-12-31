@@ -1,0 +1,23 @@
+{
+  "description": "-mcmodel=kernel R_X86_64_32S sign-extended 32-bit relocations across TUs",
+  "cflags": [
+    "-mcmodel=kernel",
+    "-fno-pie"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "no-pie"
+      },
+      "kern_tu.c",
+      "main.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true
+  },
+  "expected_exit": 0,
+  "name": "relocs/06_mcmodel_kernel_32s",
+  "category": "relocs",
+  "kind": "positive"
+}

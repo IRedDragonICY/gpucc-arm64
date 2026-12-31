@@ -1,0 +1,17 @@
+{
+  "description": "Thread-local storage (.tdata initialized + .tbss zero-initialized) across multiple TUs",
+  "cflags": [
+    "-std=c11"
+  ],
+  "link": {
+    "args": [
+      "tls_a.c",
+      "tls_b.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/08_tls_tdata_tbss_single",
+  "category": "relocs",
+  "kind": "positive"
+}

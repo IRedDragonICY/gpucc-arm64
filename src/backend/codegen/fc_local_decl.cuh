@@ -1095,7 +1095,23 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 if (tk == TK_THREAD)      { is_tls = true; if (tls_tok == UINT32_MAX) tls_tok = cur.pos; cur.pos++; continue; }
                 if (tk == TK_CONSTEXPR)   { is_constexpr = true; if (ce_tok == UINT32_MAX) ce_tok = cur.pos; flags |= SF_CONST; cur.pos++; continue; }
                 if (tk == TK_ATOMIC)      { has_atomic_qual = true; cur.pos++; continue; }
+                if (tk == TK_ATTRIBUTE || is_c23_attr(cur)) {
+                    skip_all_attrs(cur, *env, flags, align_ov, &base_attr.asm_off, &base_attr.asm_len, &base_attr, &lt);
+                    continue;
+                }
+                if (tk == TK_IDENT) {
+                    uint64_t ih = cur.tok_val();
+                    if (ih == decl_attr_hash::H_SEG_GS) { flags |= SF_SEG_GS; cur.pos++; continue; }
+                    if (ih == decl_attr_hash::H_SEG_FS) { flags |= SF_SEG_FS; cur.pos++; continue; }
+                }
                 break;
+            }
+            if (base_tid != UINT32_MAX && (flags & (SF_SEG_GS | SF_SEG_FS))) {
+                if (base_tid < env->max_types && !env->types[base_tid].is_complete &&
+                    (env->types[base_tid].kind == TY_STRUCT || env->types[base_tid].kind == TY_UNION)) {
+                    ensure_type_complete(*env, cur.ts, base_tid, cur.dscr, 0);
+                }
+                base_tid = tu_make_addr_space(*env, base_tid, (flags & SF_SEG_GS) ? 1 : 2);
             }
             if (has_atomic_qual && base_tid != UINT32_MAX) base_tid = tu_make_atomic(*env, base_tid);
         } else {
@@ -1513,7 +1529,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     bool has_lbl_addr = false;
                     if (cur.kind() == TK_LBRACE && cur.ts->d_match) {
                         uint32_t irb = __ldg(cur.ts->d_match + cur.pos);
-                        if (irb != UINT32_MAX && irb < cur.end && (irb - cur.pos) < 1024u) {
+                        if (irb != UINT32_MAX && irb < cur.end && (irb - cur.pos) < 32768u) {
                             for (uint32_t lp = cur.pos + 1u; lp + 1u < irb; lp++) {
                                 if (__ldg(cur.kinds + lp) == TK_LAND && __ldg(cur.kinds + lp + 1u) == TK_IDENT) {
                                     has_lbl_addr = true; break;

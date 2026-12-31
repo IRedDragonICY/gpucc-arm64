@@ -1,0 +1,20 @@
+{
+  "description": "Auto-synthesized __start_<sec> and __stop_<sec> boundary symbols for custom section across 3 TUs",
+  "link": {
+    "args": [
+      "r1.c",
+      "r2.c",
+      "r3.c",
+      "main.c"
+    ]
+  },
+  "elf_checks": {
+    "section_present": [
+      "my_reg_tab"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "scripts/02_start_stop_custom_sec",
+  "category": "scripts",
+  "kind": "positive"
+}

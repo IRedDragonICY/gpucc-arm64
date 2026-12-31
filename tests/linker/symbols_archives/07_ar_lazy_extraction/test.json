@@ -1,0 +1,38 @@
+{
+  "description": "GNU ar (!<arch>) lazy extraction pulls referenced member and skips unreferenced broken member",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "used.c",
+      "out": "used.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "unused_broken.c",
+      "out": "unused_broken.o",
+      "flags": []
+    },
+    {
+      "op": "archive",
+      "out": "liblazy.a",
+      "members": [
+        "used.o",
+        "unused_broken.o"
+      ],
+      "thin": false
+    }
+  ],
+  "link": {
+    "args": [
+      "main.c",
+      "liblazy.a"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/07_ar_lazy_extraction",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

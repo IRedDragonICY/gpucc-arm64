@@ -1,0 +1,15 @@
+{
+  "description": "STB_LOCAL static function and variable isolation across 3 TUs with identical names",
+  "link": {
+    "args": [
+      "tu1.c",
+      "tu2.c",
+      "tu3.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/05_static_local_isolation",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

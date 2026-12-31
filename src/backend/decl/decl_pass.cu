@@ -30,6 +30,11 @@ __global__ void k_tag_pch_env_offsets(
     auto tag = [](uint32_t& off, uint32_t len) {
         if (len > 0 && !(off & 0x80000000u)) off |= 0x40000000u;
     };
+    uint32_t nt = (env.num_types <= env.max_types) ? env.num_types : env.max_types;
+    for (uint32_t i = tid; i < nt; i += bsz) {
+        uint8_t tk = env.types[i].kind;
+        if (tk == TY_STRUCT || tk == TY_UNION) env.types[i].base = 0u;
+    }
     uint32_t ns = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
     for (uint32_t i = tid; i < ns; i += bsz) {
         tag(env.syms[i].name_off, env.syms[i].name_len);

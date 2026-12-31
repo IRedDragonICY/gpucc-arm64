@@ -1,0 +1,34 @@
+{
+  "description": "Wildcard input section placement order (.init.first -> .init.mid* -> .init.last) across 3 TUs",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "t_last.c",
+      "t_mid.c",
+      "t_first.c",
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true
+  },
+  "expected_exit": 0,
+  "name": "scripts/09_multi_wildcard_order",
+  "category": "scripts",
+  "kind": "positive"
+}

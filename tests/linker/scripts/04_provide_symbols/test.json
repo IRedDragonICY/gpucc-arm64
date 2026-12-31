@@ -1,0 +1,32 @@
+{
+  "description": "PROVIDE() supplies fallback symbol value when undefined and yields to strong TU definition",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "defs.c",
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true
+  },
+  "expected_exit": 0,
+  "name": "scripts/04_provide_symbols",
+  "category": "scripts",
+  "kind": "positive"
+}

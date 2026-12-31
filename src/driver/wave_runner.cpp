@@ -242,7 +242,8 @@ std::vector<uint32_t> build_tail_wave_order(
 
 void print_compile_profile(
     const CompileProfile& tot, uint32_t num_waves,
-    double pch_build_ms, uint32_t npchs, bool is_daemon)
+    double pch_build_ms, uint32_t npchs, bool is_daemon,
+    const LinkProfile* link_prof = nullptr)
 {
     double gpu_total = pch_build_ms + tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
                        tot.gpu_struct_idx_ms + tot.gpu_decl_pass_ms + tot.gpu_func_sort_ms +
@@ -254,17 +255,22 @@ void print_compile_profile(
            npchs ? " [Multi-PCH]" : "",
            is_daemon ? " [Daemon]" : "");
     if (npchs > 0) {
-        printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+        printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms",
                tot.host_vfs_ms, npchs, pch_build_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
                tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
                tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
                tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
     } else {
-        printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+        printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms",
                tot.host_vfs_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
                tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
                tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
                tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
+    }
+    if (link_prof) {
+        printf(" | Link=%.2fms\n", link_prof->total_link_ms);
+    } else {
+        printf("\n");
     }
     printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
 }
@@ -414,9 +420,133 @@ bool verify_sink_elfs(const OutputSink& sink) {
     return true;
 }
 
-} // namespace
+bool verify_vram_obj_elf(const VramObjDesc& d) {
+    if (d.size == 0 || !d.d_ptr) return true;
+    std::vector<uint8_t> tmp(d.size);
+    CUDA_CHECK(cudaMemcpy(tmp.data(), d.d_ptr, d.size, cudaMemcpyDeviceToHost));
+    std::string err;
+    if (!verify_elf64_obj(tmp.data(), tmp.size(), err)) {
+        fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n",
+                d.name.c_str(), err.c_str());
+        fflush(stderr);
+        return false;
+    }
+    return true;
+}
 
-int run_compile(const CliOpts& opt, DaemonState* daemon) {
+bool upload_hybrid_ram_objs_to_arena(
+    std::vector<CompiledObjResult::HybridRamObj>& objs,
+    const std::vector<std::string>& input_names,
+    bool do_verify_elf,
+    VramLinkArena& arena)
+{
+    if (objs.empty()) return true;
+    auto t0 = Clock::now();
+
+    if (arena.skip_hybrid_h2d) {
+        // Zero-copy move fast path for kernel linker: 0 heap allocations, 0 memset, 0 memcpy!
+        arena.hybrid_owned_objs.reserve(arena.hybrid_owned_objs.size() + objs.size());
+        for (size_t i = 0; i < objs.size(); i++) {
+            uint32_t orig_idx = objs[i].orig_idx;
+            if (do_verify_elf) {
+                std::string err;
+                const char* nm = (orig_idx < input_names.size()) ? input_names[orig_idx].c_str() : "<hybrid>";
+                if (!verify_elf64_obj(objs[i].elf_bytes.data(), objs[i].elf_bytes.size(), err)) {
+                    fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n", nm, err.c_str());
+                    fflush(stderr);
+                    return false;
+                }
+            }
+            if (orig_idx >= arena.compiled_tu_objs.size()) {
+                arena.compiled_tu_objs.resize(orig_idx + 1);
+            }
+            uint32_t sz = (uint32_t)objs[i].elf_bytes.size();
+            arena.hybrid_owned_objs.push_back(std::move(objs[i].elf_bytes));
+            const uint8_t* hp = (sz > 0u) ? arena.hybrid_owned_objs.back().data() : nullptr;
+
+            VramObjDesc& desc = arena.compiled_tu_objs[orig_idx];
+            desc.tu_index = orig_idx;
+            desc.origin   = objs[i].origin;
+            desc.size     = sz;
+            desc.d_ptr    = nullptr;
+            desc.h_ptr    = hp;
+            if (orig_idx < input_names.size()) {
+                desc.name         = input_names[orig_idx];
+                desc.obj_basename = fast_stem(desc.name) + ".o";
+            }
+        }
+        arena.hybrid_tus += objs.size();
+        arena.hybrid_reup_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return true;
+    }
+
+    size_t total_packed = 0;
+    std::vector<size_t> offs(objs.size(), 0);
+    for (size_t i = 0; i < objs.size(); i++) {
+        if (do_verify_elf) {
+            std::string err;
+            const char* nm = (objs[i].orig_idx < input_names.size()) ? input_names[objs[i].orig_idx].c_str() : "<hybrid>";
+            if (!verify_elf64_obj(objs[i].elf_bytes.data(), objs[i].elf_bytes.size(), err)) {
+                fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n", nm, err.c_str());
+                fflush(stderr);
+                return false;
+            }
+        }
+        offs[i] = total_packed;
+        total_packed += (objs[i].elf_bytes.size() + 15ULL) & ~15ULL;
+    }
+
+    uint8_t* d_base = nullptr;
+    const uint8_t* h_base = nullptr;
+    if (total_packed > 0) {
+        std::vector<uint8_t> packed(total_packed, 0);
+        for (size_t i = 0; i < objs.size(); i++) {
+            if (!objs[i].elf_bytes.empty()) {
+                memcpy(packed.data() + offs[i], objs[i].elf_bytes.data(), objs[i].elf_bytes.size());
+            }
+        }
+        if (!arena.skip_hybrid_h2d) {
+            d_base = arena.append_h2d(packed.data(), packed.size(), 16);
+            arena.h2d_bytes += packed.size();
+        }
+        arena.host_slabs.push_back(std::move(packed));
+        h_base = arena.host_slabs.back().data();
+    }
+
+    for (size_t i = 0; i < objs.size(); i++) {
+        uint32_t orig_idx = objs[i].orig_idx;
+        if (orig_idx >= arena.compiled_tu_objs.size()) {
+            arena.compiled_tu_objs.resize(orig_idx + 1);
+        }
+        VramObjDesc& desc = arena.compiled_tu_objs[orig_idx];
+        desc.tu_index = orig_idx;
+        desc.origin   = objs[i].origin;
+        desc.size     = (uint32_t)objs[i].elf_bytes.size();
+        desc.d_ptr    = (desc.size > 0u && d_base) ? (d_base + offs[i]) : nullptr;
+        desc.h_ptr    = (desc.size > 0u && h_base) ? (h_base + offs[i]) : nullptr;
+        if (orig_idx < input_names.size()) {
+            desc.name         = input_names[orig_idx];
+            desc.obj_basename = fast_stem(desc.name) + ".o";
+        }
+    }
+    arena.hybrid_tus += objs.size();
+    arena.hybrid_reup_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return true;
+}
+
+struct CompileRunSummary {
+    CompileProfile prof{};
+    uint32_t num_waves = 0;
+    double pch_build_ms = 0.0;
+    uint32_t npchs = 0;
+};
+
+int run_compile_impl(
+    const CliOpts& opt,
+    DaemonState* daemon,
+    VramLinkArena* vram_arena,
+    CompileRunSummary* summary_out)
+{
     // Validate all input files exist and are readable before launching GPU work
     for (const auto& inp : opt.inputs) {
         struct stat st{};
@@ -436,10 +566,12 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
     const bool skip_elf         = syntax_only ||
                                   (opt.dump_ir && !opt.compile_only && opt.out_file.empty() &&
                                    opt.out_dir.empty() && opt.emit_archive.empty());
+    const bool in_vram_mode     = (vram_arena != nullptr);
     const bool need_outputs     = !opt.dump_pp && !opt.dump_tokens && !skip_elf;
+    const bool need_disk_outputs = need_outputs && !in_vram_mode;
 
     int out_dir_fd = -1;
-    if (need_outputs && !opt.out_dir.empty() && opt.emit_archive.empty()) {
+    if (need_disk_outputs && !opt.out_dir.empty() && opt.emit_archive.empty()) {
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (out_dir_fd < 0) {
             std::error_code ec;
@@ -503,7 +635,7 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     std::vector<std::string> all_out_paths(total_tus);
     std::vector<std::string> all_rel_names(total_tus);
-    if (need_outputs) {
+    if (need_disk_outputs) {
         for (uint32_t pos = 0; pos < total_tus; pos++) {
             uint32_t orig_idx = wave_order[pos];
             bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
@@ -517,13 +649,17 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
     }
 
+    if (in_vram_mode) {
+        vram_arena->reset(total_tus);
+    }
+
     OutdirPrecreator precreator;
-    if (need_outputs && !opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
+    if (need_disk_outputs && !opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
         precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
     }
 
     PinnedBufferMgr pin_mgr;
-    if (need_outputs) {
+    if (need_disk_outputs) {
         if (daemon) {
             pin_mgr.init_daemon(daemon->h_pinned[0], daemon->h_pinned[1], daemon->h_pinned_cap);
         } else {
@@ -578,7 +714,7 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
             if (local_pch_ctx.num_pchs > 0) gpu_release_multi_pch(local_pch_ctx);
             return rc;
         }
-        if (!getenv("GPUCC_CLEAN_EXIT")) {
+        if (!in_vram_mode && !getenv("GPUCC_CLEAN_EXIT")) {
             _exit(rc);
         }
         pin_mgr.release_cold();
@@ -751,10 +887,27 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
     }
 
     std::thread writer_thr;
+    std::vector<CompiledObjResult::HybridRamObj> pending_hybrid_objs;
     bool writer_err = false;
     bool had_error = false;
     double async_wait_ms = 0.0;
     bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+
+    auto flush_pending_hybrid = [&]() -> bool {
+        if (writer_thr.joinable()) {
+            auto twj0 = Clock::now();
+            writer_thr.join();
+            auto twj1 = Clock::now();
+            async_wait_ms += std::chrono::duration<double, std::milli>(twj1 - twj0).count();
+        }
+        if (writer_err) return false;
+        if (in_vram_mode && !pending_hybrid_objs.empty()) {
+            bool ok = upload_hybrid_ram_objs_to_arena(pending_hybrid_objs, opt.inputs, do_verify_elf, *vram_arena);
+            pending_hybrid_objs.clear();
+            if (!ok) return false;
+        }
+        return true;
+    };
 
     for (uint32_t w = 0; w < num_waves; w++) {
         auto tw_s0 = Clock::now();
@@ -841,7 +994,7 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         CompiledObjResult obj_out;
-        if (need_outputs && !had_error) {
+        if (need_disk_outputs && !had_error) {
             if (daemon) {
                 obj_out.pinned_buf = pin_mgr.h_pinned[slot];
                 obj_out.pinned_cap = pin_mgr.h_pinned_cap;
@@ -855,6 +1008,9 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
             }
         }
 
+        std::vector<uint32_t> wave_orig_idx(w_count);
+        for (uint32_t i = 0; i < w_count; i++) wave_orig_idx[i] = wave_order[w_start + i];
+
         reset_diag();
         BackendOpts bopt{};
         bopt.dump_ir    = opt.dump_ir;
@@ -862,6 +1018,11 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
         bopt.verify_ir  = do_verify_ir;
         bopt.verify_elf = do_verify_elf;
         bopt.diag       = diag_arena;
+        if (in_vram_mode && !bopt.skip_elf) {
+            bopt.vram_link_arena   = vram_arena;
+            bopt.wave_orig_indices = wave_orig_idx.data();
+            bopt.input_names       = &opt.inputs;
+        }
 
         gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                (active_pch && active_pch->num_pchs) ? active_pch : nullptr,
@@ -926,6 +1087,49 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         auto tw0 = Clock::now();
+        if (in_vram_mode) {
+            // Upload previous wave's finalized hybrid objects into VramLinkArena (1 packed H2D!)
+            if (!pending_hybrid_objs.empty()) {
+                if (!upload_hybrid_ram_objs_to_arena(pending_hybrid_objs, opt.inputs, do_verify_elf, *vram_arena)) {
+                    return finish_and_return(1);
+                }
+                pending_hybrid_objs.clear();
+            }
+            if (writer_err) {
+                return finish_and_return(1);
+            }
+            // Verify pure-GPU TUs in this wave ONLY when --verify-elf is explicitly requested
+            if (do_verify_elf) {
+                CUDA_CHECK(cudaStreamSynchronize(0));
+                for (uint32_t i = 0; i < w_count; i++) {
+                    uint32_t orig_idx = wave_orig_idx[i];
+                    if (orig_idx < vram_arena->compiled_tu_objs.size() &&
+                        vram_arena->compiled_tu_objs[orig_idx].origin == 0u &&
+                        vram_arena->compiled_tu_objs[orig_idx].size > 0u) {
+                        if (!verify_vram_obj_elf(vram_arena->compiled_tu_objs[orig_idx])) {
+                            return finish_and_return(1);
+                        }
+                    }
+                }
+            }
+            // If this wave has hybrid Mini-GAS or Full-GAS TUs, finalize ONLY those in RAM (0 disk writes!)
+            if (obj_out.async_finalize_hybrid_to_ram) {
+                auto fn = std::move(obj_out.async_finalize_hybrid_to_ram);
+                if (num_waves > 1) {
+                    writer_thr = std::thread([fn = std::move(fn), &pending_hybrid_objs, &writer_err]() {
+                        if (!fn(pending_hybrid_objs)) writer_err = true;
+                    });
+                } else {
+                    if (!fn(pending_hybrid_objs)) {
+                        return finish_and_return(1);
+                    }
+                    if (!upload_hybrid_ram_objs_to_arena(pending_hybrid_objs, opt.inputs, do_verify_elf, *vram_arena)) {
+                        return finish_and_return(1);
+                    }
+                    pending_hybrid_objs.clear();
+                }
+            }
+        } else {
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
         sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
@@ -1003,6 +1207,7 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
                 }
             }
         }
+        }
         auto tw1 = Clock::now();
         wp.host_write_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
@@ -1024,11 +1229,10 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
         tot.total_code_bytes       += wp.total_code_bytes;
     }
 
-    if (writer_thr.joinable()) {
-        auto tw0 = Clock::now();
-        writer_thr.join();
-        auto tw1 = Clock::now();
-        async_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    if (!flush_pending_hybrid()) {
+        precreator.join_all();
+        pin_mgr.join();
+        return finish_and_return(1);
     }
     precreator.join_all();
     tot.host_write_ms += async_wait_ms;
@@ -1036,16 +1240,30 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
         pin_mgr.join();
         return finish_and_return(1);
     }
+    if (in_vram_mode) {
+        CUDA_CHECK(cudaStreamSynchronize(0));
+    }
 
     auto wall_t1 = Clock::now();
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
 
-    if (opt.profile) {
-        uint32_t npchs = active_pch ? active_pch->num_pchs : 0u;
+    uint32_t npchs = active_pch ? active_pch->num_pchs : 0u;
+    if (summary_out) {
+        summary_out->prof         = tot;
+        summary_out->num_waves    = num_waves;
+        summary_out->pch_build_ms = pch_build_ms;
+        summary_out->npchs        = npchs;
+    } else if (opt.profile) {
         print_compile_profile(tot, num_waves, pch_build_ms, npchs, daemon != nullptr);
     }
 
     return finish_and_return(0);
+}
+
+} // namespace
+
+int run_compile(const CliOpts& opt, DaemonState* daemon) {
+    return run_compile_impl(opt, daemon, nullptr, nullptr);
 }
 
 int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
@@ -1053,14 +1271,97 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     bool skip_link_for_dump = opt.dump_pp || opt.dump_tokens || syntax_only ||
                               (opt.dump_ir && !opt.compile_only && opt.out_file.empty() &&
                                opt.out_dir.empty() && opt.emit_archive.empty());
+
+    // Standalone Link-Only Invocation (0 .c inputs, only .o/.a/.so/-l inputs!)
+    if (opt.inputs.empty()) {
+        if (opt.compile_only || skip_link_for_dump) {
+            fprintf(stderr, "gpucc: error: no C input files specified for compile-only/dump mode\n");
+            return 1;
+        }
+        VramLinkArena local_arena;
+        VramLinkArena& arena = daemon ? daemon->link_arena : local_arena;
+        arena.reset(0);
+        arena.skip_hybrid_h2d = false;
+
+        LinkProfile link_prof{};
+        LinkInvocationSpec spec;
+        const bool resolve_vram = (GPUCC_HAS_GPU_LINKER != 0) && should_use_gpu_linker(opt);
+        if (resolve_vram && !daemon) {
+            cudaFree(0);
+        }
+        int rc = 1;
+        if (build_link_invocation_spec(opt, arena, daemon ? &daemon->link_cache : nullptr,
+                                       resolve_vram, spec, link_prof)) {
+            rc = run_gpu_or_fallback_link(spec, link_prof);
+        }
+        if (opt.profile) {
+            printf("[gpucc profile] LinkOnly Mode=%s Inputs=%zu | CacheLoad=%.2fms (hits=%llu, misses=%llu) | Link=%.2fms | Total=%.2fms\n",
+                   link_prof.used_gpu_linker ? "GPU" : "HostFallback",
+                   spec.resolved_inputs.size(),
+                   link_prof.cache_load_ms,
+                   (unsigned long long)link_prof.cache_hits,
+                   (unsigned long long)link_prof.cache_misses,
+                   link_prof.gpu_link_ms,
+                   link_prof.total_link_ms);
+        }
+        fflush(stdout);
+        fflush(stderr);
+        if (!daemon && !getenv("GPUCC_CLEAN_EXIT")) _exit(rc);
+        return rc;
+    }
+
     bool auto_link = !skip_link_for_dump && !opt.compile_only && opt.out_dir.empty() &&
-                     opt.emit_archive.empty() && !has_suffix(opt.out_file, ".o");
+                     opt.emit_archive.empty() && (opt.is_relocatable || !has_suffix(opt.out_file, ".o"));
     if (!auto_link) {
         return run_compile(opt, daemon);
     }
 
+    // Zero-D2H In-VRAM Compile->Link Pipeline (default when --gpu-ld is active and not -shared / -m elf_i386)
+    if (should_use_gpu_linker(opt)) {
+        auto wall_t0 = Clock::now();
+        VramLinkArena local_arena;
+        if (!daemon) {
+            local_arena.default_slab_bytes = (opt.inputs.size() <= 8) ? (4ULL << 20) : (64ULL << 20);
+        }
+        VramLinkArena& arena = daemon ? daemon->link_arena : local_arena;
+        if (daemon && opt.inputs.size() >= 650) {
+            // Free any prior wide-wave device link slab before single-wave Decl/ParseIR so full 24 GB VRAM is available
+            arena.release_device_slabs();
+        }
+        arena.skip_hybrid_h2d = (GPUCC_HAS_GPU_LINKER != 0) &&
+                                (!opt.linker_script.empty() || opt.gpu_kallsyms ||
+                                 opt.gpu_sorttable || !opt.emit_bzimage.empty());
+
+        CompileRunSummary csum{};
+        int rc = run_compile_impl(opt, daemon, &arena, &csum);
+        LinkProfile link_prof{};
+        if (rc == 0) {
+            LinkInvocationSpec spec;
+            const bool resolve_vram = (GPUCC_HAS_GPU_LINKER != 0);
+            if (!build_link_invocation_spec(opt, arena, daemon ? &daemon->link_cache : nullptr,
+                                            resolve_vram, spec, link_prof)) {
+                rc = 1;
+            } else {
+                rc = run_gpu_or_fallback_link(spec, link_prof);
+            }
+        }
+        if (rc == 0 && opt.profile) {
+            csum.prof.total_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - wall_t0).count();
+            print_compile_profile(csum.prof, csum.num_waves, csum.pch_build_ms, csum.npchs, daemon != nullptr, &link_prof);
+        }
+        fflush(stdout);
+        fflush(stderr);
+        if (!daemon && !getenv("GPUCC_CLEAN_EXIT")) _exit(rc);
+        return rc;
+    }
+
+    // Explicit --host-ld / -shared / -m elf_i386 fallback using fast /dev/shm (or /tmp) staging
     static std::atomic<uint64_t> link_seq{0};
-    std::string tmp_dir = "/tmp/gpucc_link_" + std::to_string(::getpid()) + "_" +
+    struct stat st{};
+    std::string base_tmp = (::stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode) && ::access("/dev/shm", W_OK | X_OK) == 0)
+                               ? "/dev/shm/gpucc_link_"
+                               : "/tmp/gpucc_link_";
+    std::string tmp_dir = base_tmp + std::to_string(::getpid()) + "_" +
                           std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;

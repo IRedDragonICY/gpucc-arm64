@@ -1,0 +1,22 @@
+{
+  "kind": "negative",
+  "description": "Truncated/corrupt ELF64 .o file rejected cleanly (zero segfault or CUDA crash)",
+  "steps": [
+    {
+      "op": "write_bytes",
+      "out": "corrupt.o",
+      "hex": "7f454c4602010100000000000000000001003e0001000000"
+    }
+  ],
+  "link": {
+    "args": [
+      "main.c",
+      "corrupt.o"
+    ]
+  },
+  "expected_error_regex": [
+    "file format not recognized|truncated|corrupt|invalid|malformed|error|bad|corrupt\\.o"
+  ],
+  "name": "diagnostics/07_corrupt_object_file",
+  "category": "diagnostics"
+}

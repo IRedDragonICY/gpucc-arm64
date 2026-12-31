@@ -1,0 +1,13 @@
+{
+  "description": "Weak undefined function and variable symbols resolve cleanly to address 0",
+  "link": {
+    "args": [
+      "opt_caller.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/03_weak_undef_zero",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

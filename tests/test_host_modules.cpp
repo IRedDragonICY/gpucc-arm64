@@ -2,14 +2,17 @@
 #include "driver/cli.hpp"
 #include "host/asm/att_encoder.hpp"
 #include "host/asm/mini_elf_builder.hpp"
+#include "host/elf/ar_reader.hpp"
 #include "host/elf/ar_writer.hpp"
 #include "host/elf/elf_merge.hpp"
 #include "host/verify/ir_elf_verify.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -453,11 +456,201 @@ static int test_elf_verifier() {
     return 0;
 }
 
+static int test_linker_cli_parser() {
+    auto parse_args = [](std::initializer_list<const char*> args_list, CliOpts& out) -> bool {
+        std::vector<char*> av;
+        av.push_back(const_cast<char*>("gpucc"));
+        for (const char* s : args_list) av.push_back(const_cast<char*>(s));
+        return parse_cli_opts((int)av.size(), av.data(), out);
+    };
+
+    // 1. Link-only invocation (0 .c inputs!) must succeed
+    {
+        CliOpts o;
+        CHECK(parse_args({"a.o", "b.o", "libfoo.a", "-T", "/src/linux/arch/x86/kernel/vmlinux.lds",
+                          "-e", "startup_64", "-nostdlib", "-static", "-no-pie",
+                          "--gpu-kallsyms", "--gpu-sorttable",
+                          "--emit-bzimage", "arch/x86/boot/bzImage",
+                          "-o", "vmlinux"}, o));
+        CHECK(o.inputs.empty());
+        CHECK(o.link_inputs.size() == 3);
+        CHECK(o.link_items.size() == 3);
+        CHECK(o.link_items[0].kind == LinkInputKind::ObjectFile && o.link_items[0].value == "a.o");
+        CHECK(o.link_items[1].kind == LinkInputKind::ObjectFile && o.link_items[1].value == "b.o");
+        CHECK(o.link_items[2].kind == LinkInputKind::ArchiveFile && o.link_items[2].value == "libfoo.a");
+        CHECK(o.linker_script == "/src/linux/arch/x86/kernel/vmlinux.lds");
+        CHECK(o.entry_symbol == "startup_64");
+        CHECK(o.nostdlib && o.is_static && o.no_pie);
+        CHECK(o.use_gpu_ld && !o.force_host_ld);
+        CHECK(o.gpu_kallsyms && o.gpu_sorttable);
+        CHECK(o.emit_bzimage == "arch/x86/boot/bzImage");
+        CHECK(o.out_file == "vmlinux");
+    }
+
+    // 2. Flag-only invocation with no inputs must still return false
+    {
+        CliOpts o;
+        CHECK(!parse_args({"-static", "-nostdlib", "-L/usr/lib"}, o));
+    }
+
+    // 3. -Wl,<comma-separated> unpacking & positional --whole-archive / --start-group ordering
+    {
+        CliOpts o;
+        CHECK(parse_args({
+            "main.c",
+            "-Wl,--whole-archive,non_c_asm.a,--no-whole-archive",
+            "-Wl,-T,vmlinux.lds,-e,_start,-z,noexecstack,-z,max-page-size=0x200000",
+            "-Wl,--build-id=sha1,--orphan-handling=warn,--no-warn-rwx-segments,--no-dynamic-linker,-m,elf_x86_64",
+            "-Wl,--start-group", "liba.a", "libb.a", "-Wl,--end-group",
+            "-L/opt/lib", "-lm", "libfoo.so.6",
+            "--exclude-archive-objs", "cmdline.o,misc.o",
+            "-o", "out_bin"
+        }, o));
+
+        CHECK(o.inputs.size() == 1 && o.inputs[0] == "main.c");
+        CHECK(o.linker_script == "vmlinux.lds");
+        CHECK(o.entry_symbol == "_start");
+        CHECK(o.z_options.size() == 2 && o.z_options[0] == "noexecstack" && o.z_options[1] == "max-page-size=0x200000");
+        CHECK(o.build_id == "sha1");
+        CHECK(o.orphan_handling == "warn");
+        CHECK(o.no_warn_rwx_segments && o.no_dynamic_linker);
+        CHECK(o.ld_emulation == "elf_x86_64");
+        CHECK(o.lib_dirs.size() == 1 && o.lib_dirs[0] == "/opt/lib");
+        CHECK(o.exclude_archive_objs.size() == 1 && o.exclude_archive_objs[0] == "cmdline.o,misc.o");
+
+        // Verify exact positional link_items sequence:
+        // [0] CompiledTu(main.c)
+        // [1] WholeArchive
+        // [2] ArchiveFile(non_c_asm.a, whole_archive=true)
+        // [3] NoWholeArchive
+        // [4] StartGroup
+        // [5] ArchiveFile(liba.a, in_group=true)
+        // [6] ArchiveFile(libb.a, in_group=true)
+        // [7] EndGroup
+        // [8] LibraryFlag(m)
+        // [9] SharedLib(libfoo.so.6)
+        CHECK(o.link_items.size() == 10);
+        CHECK(o.link_items[0].kind == LinkInputKind::CompiledTu && o.link_items[0].tu_index == 0);
+        CHECK(o.link_items[1].kind == LinkInputKind::WholeArchive);
+        CHECK(o.link_items[2].kind == LinkInputKind::ArchiveFile && o.link_items[2].value == "non_c_asm.a" && o.link_items[2].whole_archive);
+        CHECK(o.link_items[3].kind == LinkInputKind::NoWholeArchive);
+        CHECK(o.link_items[4].kind == LinkInputKind::StartGroup);
+        CHECK(o.link_items[5].kind == LinkInputKind::ArchiveFile && o.link_items[5].value == "liba.a" && o.link_items[5].in_group && !o.link_items[5].whole_archive);
+        CHECK(o.link_items[6].kind == LinkInputKind::ArchiveFile && o.link_items[6].value == "libb.a" && o.link_items[6].in_group);
+        CHECK(o.link_items[7].kind == LinkInputKind::EndGroup);
+        CHECK(o.link_items[8].kind == LinkInputKind::LibraryFlag && o.link_items[8].value == "m" && !o.link_items[8].in_group);
+        CHECK(o.link_items[9].kind == LinkInputKind::SharedLib && o.link_items[9].value == "libfoo.so.6");
+    }
+
+    // 4. Short group aliases -( and -), --host-ld, --gpu-ld, -shared, -r, -m elf_i386
+    {
+        CliOpts o;
+        CHECK(parse_args({"-(", "x.a", "y.a", "-)", "--host-ld", "-shared", "-r", "-m", "elf_i386", "-o", "libx.so"}, o));
+        CHECK(o.force_host_ld && !o.use_gpu_ld);
+        CHECK(o.is_shared && o.is_relocatable);
+        CHECK(o.ld_emulation == "elf_i386");
+        CHECK(o.link_items.size() == 4);
+        CHECK(o.link_items[0].kind == LinkInputKind::StartGroup);
+        CHECK(o.link_items[1].kind == LinkInputKind::ArchiveFile && o.link_items[1].in_group);
+        CHECK(o.link_items[2].kind == LinkInputKind::ArchiveFile && o.link_items[2].in_group);
+        CHECK(o.link_items[3].kind == LinkInputKind::EndGroup);
+    }
+
+    return 0;
+}
+
+static int test_ar_reader_normal_and_thin() {
+    using namespace host_mini_asm;
+    std::string tmp_dir = "/tmp/gpucc_test_ar_reader_" + std::to_string(getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir + "/sub/dir", ec);
+
+    auto emit_obj = [](const std::string& path, const char* fn_name, uint8_t ret_val) -> bool {
+        MiniElfBuilder elf;
+        uint32_t text_idx = elf.get_or_add_sec(".text", elf64::SHF_ALLOC | elf64::SHF_EXECINSTR, 16);
+        HostX64Enc enc(elf.secs[text_idx].data, elf.secs[text_idx].relocs);
+        enc.mov_ri64(RAX, ret_val);
+        enc.ret();
+        elf.define_func_sym(fn_name, LINK_GLOBAL, 0, text_idx, 0, elf.secs[text_idx].data.size());
+        std::vector<uint8_t> obj;
+        elf.emit_elf(obj);
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(obj.data()), (std::streamsize)obj.size());
+        return ofs.good();
+    };
+
+    std::string obj1 = tmp_dir + "/sub/dir/long_member_name_alpha.o";
+    std::string obj2 = tmp_dir + "/beta.o";
+    CHECK(emit_obj(obj1, "alpha_sym", 11));
+    CHECK(emit_obj(obj2, "beta_sym", 22));
+
+    std::string norm_a = tmp_dir + "/normal.a";
+    std::string thin_a = tmp_dir + "/thin.a";
+    std::string cmd_norm = "cd \"" + tmp_dir + "\" && ar rcs normal.a sub/dir/long_member_name_alpha.o beta.o";
+    std::string cmd_thin = "cd \"" + tmp_dir + "\" && ar rcsT thin.a sub/dir/long_member_name_alpha.o beta.o";
+    CHECK(system(cmd_norm.c_str()) == 0);
+    CHECK(system(cmd_thin.c_str()) == 0);
+
+    // Normal archive
+    {
+        std::vector<uint8_t> raw;
+        CHECK(host_elf::read_whole_file(norm_a, raw));
+        CHECK(host_elf::is_gnu_archive_magic(raw.data(), raw.size()));
+        CHECK(!host_elf::is_gnu_thin_archive_magic(raw.data(), raw.size()));
+        host_elf::ParsedArchive pa;
+        std::string err;
+        CHECK(host_elf::parse_gnu_archive(raw.data(), raw.size(), norm_a, pa, &err));
+        CHECK(!pa.is_thin);
+        CHECK(pa.members.size() == 2);
+        CHECK(pa.members[0].basename == "long_member_name_alpha.o");
+        CHECK(pa.members[1].basename == "beta.o");
+        CHECK(host_elf::is_elf64_magic(raw.data() + pa.members[0].data_offset, pa.members[0].size));
+        bool found_alpha = false, found_beta = false;
+        for (const auto& s : pa.symtab) {
+            if (s.name == "alpha_sym" && s.member_idx == 0) found_alpha = true;
+            if (s.name == "beta_sym" && s.member_idx == 1) found_beta = true;
+        }
+        CHECK(found_alpha && found_beta);
+    }
+
+    // Thin archive
+    {
+        std::vector<uint8_t> raw;
+        CHECK(host_elf::read_whole_file(thin_a, raw));
+        CHECK(host_elf::is_gnu_archive_magic(raw.data(), raw.size()));
+        CHECK(host_elf::is_gnu_thin_archive_magic(raw.data(), raw.size()));
+        host_elf::ParsedArchive pa;
+        std::string err;
+        CHECK(host_elf::parse_gnu_archive(raw.data(), raw.size(), thin_a, pa, &err));
+        CHECK(pa.is_thin);
+        CHECK(pa.members.size() == 2);
+        CHECK(pa.members[0].name == "sub/dir/long_member_name_alpha.o");
+        CHECK(pa.members[0].basename == "long_member_name_alpha.o");
+        CHECK(pa.members[1].name == "beta.o");
+        std::vector<uint8_t> m0;
+        CHECK(host_elf::read_whole_file(pa.members[0].resolved_path, m0));
+        CHECK(host_elf::is_elf64_magic(m0.data(), m0.size()));
+
+        // Verify FileStatSig detects mtime/size mutation immediately
+        host_elf::FileStatSig sig;
+        CHECK(sig.capture(pa.members[0].resolved_path));
+        CHECK(sig.matches_disk());
+        CHECK(emit_obj(obj1, "alpha_sym_v2", 33));
+        CHECK(!sig.matches_disk());
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    return 0;
+}
+
 int main() {
     if (test_mini_elf_and_att_encoder() != 0) return 1;
     if (test_elf_merge() != 0) return 1;
     if (test_ar_writer() != 0) return 1;
     if (test_cli_parser() != 0) return 1;
+    if (test_linker_cli_parser() != 0) return 1;
+    if (test_ar_reader_normal_and_thin() != 0) return 1;
     if (test_ir_verifier() != 0) return 1;
     if (test_elf_verifier() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");

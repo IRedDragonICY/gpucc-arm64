@@ -661,10 +661,10 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     ConstEval cev{cur, env, depth + 1, ltabs};
     res.ival = cev.eval_cond();
     if (cev.failed) {
-        // Check if this is a constant-condition ternary yielding an address constant (e.g. `COND ? &sym : 0` or `COND ? "a" : "b"`)!
-        uint32_t qpos = UINT32_MAX, cpos = UINT32_MAX, expr_end = outer_save;
+        // Check if this is a constant-condition ternary yielding an address constant (e.g. `COND ? &sym : 0` or `(0 ? 0 : (ulong)&"STR")`)!
+        uint32_t expr_end = outer_save;
         {
-            int pd = 0, bd = 0, br = 0, qd = 0;
+            int pd = 0, bd = 0, br = 0;
             uint32_t p = outer_save;
             while (p < cur.end) {
                 uint8_t ek = __ldg(cur.kinds + p);
@@ -672,21 +672,42 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
                 if (ek == TK_LPAREN) pd++; else if (ek == TK_RPAREN) { if (pd > 0) pd--; }
                 else if (ek == TK_LBRACK) br++; else if (ek == TK_RBRACK) { if (br > 0) br--; }
                 else if (ek == TK_LBRACE) bd++; else if (ek == TK_RBRACE) { if (bd > 0) bd--; else break; }
-                else if (pd == 0 && bd == 0 && br == 0) {
-                    if (ek == TK_QUEST) { if (qd == 0 && qpos == UINT32_MAX) qpos = p; qd++; }
-                    else if (ek == TK_COLON && qd > 0) { qd--; if (qd == 0 && cpos == UINT32_MAX) cpos = p; }
-                }
                 p++;
             }
             expr_end = p;
         }
-        if (qpos != UINT32_MAX && cpos != UINT32_MAX && qpos > outer_save) {
-            TokCursor cond_c{cur.ts, outer_save, qpos, cur.dscr};
+        uint32_t scan_s = outer_save, scan_e = expr_end;
+        while (scan_s + 1u < scan_e && __ldg(cur.kinds + scan_s) == TK_LPAREN && __ldg(cur.kinds + scan_e - 1u) == TK_RPAREN) {
+            int pd = 0; bool wraps = true;
+            for (uint32_t p = scan_s; p + 1u < scan_e; p++) {
+                uint8_t ek = __ldg(cur.kinds + p);
+                if (ek == TK_LPAREN) pd++;
+                else if (ek == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+            }
+            if (!wraps) break;
+            scan_s++; scan_e--;
+        }
+        uint32_t qpos = UINT32_MAX, cpos = UINT32_MAX;
+        {
+            int pd = 0, bd = 0, br = 0, qd = 0;
+            for (uint32_t p = scan_s; p < scan_e; p++) {
+                uint8_t ek = __ldg(cur.kinds + p);
+                if (ek == TK_LPAREN) pd++; else if (ek == TK_RPAREN) { if (pd > 0) pd--; }
+                else if (ek == TK_LBRACK) br++; else if (ek == TK_RBRACK) { if (br > 0) br--; }
+                else if (ek == TK_LBRACE) bd++; else if (ek == TK_RBRACE) { if (bd > 0) bd--; else break; }
+                else if (pd == 0 && bd == 0 && br == 0) {
+                    if (ek == TK_QUEST) { if (qd == 0 && qpos == UINT32_MAX) qpos = p; qd++; }
+                    else if (ek == TK_COLON && qd > 0) { qd--; if (qd == 0 && cpos == UINT32_MAX) cpos = p; }
+                }
+            }
+        }
+        if (qpos != UINT32_MAX && cpos != UINT32_MAX && qpos > scan_s) {
+            TokCursor cond_c{cur.ts, scan_s, qpos, cur.dscr};
             ConstEval cond_ev{cond_c, env, depth + 1, ltabs};
             int64_t cv = cond_ev.eval_cond();
             if (!cond_ev.failed && cond_c.pos == qpos) {
                 uint32_t bs = cv ? (qpos + 1u) : (cpos + 1u);
-                uint32_t be = cv ? cpos : expr_end;
+                uint32_t be = cv ? cpos : scan_e;
                 if (bs < be) {
                     TokCursor bc{cur.ts, bs, be, cur.dscr};
                     GlobalInitVal br_res = eval_global_scalar_init(bc, env, depth + 1, ltabs);

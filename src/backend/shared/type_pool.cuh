@@ -76,6 +76,9 @@ __device__ __forceinline__ uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid,
     TypeRec tr = env.types[tid];
     tr.addr_space = as;
     tr.ptr_tid = UINT32_MAX;
+    if ((tr.kind == TY_STRUCT || tr.kind == TY_UNION || tr.kind == TY_ENUM) && tr.array_len == 0u) {
+        tr.array_len = tid;
+    }
     return tu_alloc_type(env, tr);
 }
 
@@ -262,7 +265,7 @@ __device__ inline bool tu_find_field(
     uint64_t name_hash, const char* name, uint32_t name_len,
     FieldRec& out_field, uint32_t& out_extra_offset, int depth = 0)
 {
-    if (depth > 8 || agg_tid >= env.max_types) return false;
+    if (depth > 12 || agg_tid >= env.max_types) return false;
     const TypeRec& t = env.types[agg_tid];
     if (t.kind != TY_STRUCT && t.kind != TY_UNION) return false;
     for (uint32_t i = 0; i < t.members_count && t.members_start + i < env.max_fields; i++) {
@@ -527,6 +530,58 @@ __device__ inline int32_t tu_add_sym(
     return (int32_t)idx;
 }
 
+// Race-free struct/union/enum tag lookup-or-create (prevents parallel Phase 3B-Func duplicate tag TypeRecs!)
+__device__ inline uint32_t tu_get_or_add_tag_tid(
+    TuEnv& env, const char* src, uint64_t h, uint32_t off, uint32_t len, uint8_t ty_kind)
+{
+    uint32_t tid = 0u;
+    if (tu_lookup_tag_tid(env, src, h, src + off, len, tid)) return tid;
+    bool is_enum = (ty_kind == TY_ENUM);
+    TypeRec tr{};
+    tr.kind        = ty_kind;
+    tr.is_complete = is_enum ? 1 : 0;
+    tr.align       = is_enum ? 4 : 1;
+    tr.size        = is_enum ? 4 : 0;
+    tid = tu_alloc_type(env, tr);
+    uint32_t pch_tag = (src == env.pch_src && env.pch_src != env.wave_src) ? 0x40000000u : 0u;
+    SymRec sr{};
+    sr.name_hash  = h;
+    sr.name_off   = (off & 0x80000000u) ? off : (off | pch_tag);
+    sr.name_len   = len;
+    sr.type_id    = tid;
+    sr.kind       = SYM_TAG;
+    sr.is_defined = is_enum ? 1 : 0;
+    if (env.single_threaded) {
+        tu_add_sym(env, env.tag_hash, sr);
+        return tid;
+    }
+    uint32_t idx = atomicAdd(&env.num_syms, 1u);
+    if (idx >= env.max_syms) return tid;
+    env.syms[idx] = sr;
+    env.syms[idx].next_hash = -1;
+    uint32_t slot = (uint32_t)(h & (TU_SYM_HASH_CAP - 1));
+    const char* nm = src + off;
+    int32_t old = *((volatile int32_t*)&env.tag_hash[slot]);
+    for (int tries = 0; tries < 64; tries++) {
+        int32_t cur_i = old;
+        int steps = 0;
+        while (cur_i >= 0 && (uint32_t)cur_i < env.max_syms && steps++ < 4096) {
+            const SymRec& s = env.syms[cur_i];
+            if (s.name_hash == h && s.name_len == len &&
+                dev_streq(tu_str_ptr(env, src, s.name_off), s.name_len, nm, len)) {
+                return s.type_id;
+            }
+            cur_i = *((const volatile int32_t*)&s.next_hash);
+        }
+        env.syms[idx].next_hash = old;
+        __threadfence();
+        int32_t prev = atomicCAS(&env.tag_hash[slot], old, (int32_t)idx);
+        if (prev == old) return tid;
+        old = prev;
+    }
+    return tid;
+}
+
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
 __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
     if (align == 0) align = 1u;
@@ -690,7 +745,11 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
         if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
         return ty_are_compatible(env, a.base, b.base, depth + 1);
     }
-    if (a.kind == TY_STRUCT || a.kind == TY_UNION || a.kind == TY_ENUM) return t1 == t2;
+    if (a.kind == TY_STRUCT || a.kind == TY_UNION || a.kind == TY_ENUM) {
+        uint32_t ca = (a.array_len != 0u && a.array_len < env.max_types) ? a.array_len : t1;
+        uint32_t cb = (b.array_len != 0u && b.array_len < env.max_types) ? b.array_len : t2;
+        return ca == cb;
+    }
     if (a.kind == TY_FUNC) return ty_are_compatible(env, a.base, b.base, depth + 1) && a.members_count == b.members_count;
     return a.size == b.size && a.is_unsigned == b.is_unsigned;
 }

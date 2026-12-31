@@ -1,0 +1,34 @@
+{
+  "description": "SHN_COMMON tentative definitions (-fcommon) merged with alignment upgrade and strong override",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "gcc",
+      "src": "c1.c",
+      "out": "c1.o",
+      "flags": [
+        "-fcommon"
+      ]
+    },
+    {
+      "op": "compile",
+      "compiler": "gcc",
+      "src": "c2.c",
+      "out": "c2.o",
+      "flags": [
+        "-fcommon"
+      ]
+    }
+  ],
+  "link": {
+    "args": [
+      "c1.o",
+      "c2.o",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/04_common_tentative_merge",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

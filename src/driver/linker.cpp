@@ -1,7 +1,571 @@
 #include "driver/linker.hpp"
+#include "core/dev_utils.cuh"
+#include "daemon/daemon_link_cache.hpp"
+#include "host/elf/ar_reader.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#include <unordered_map>
+
+#if GPUCC_HAS_GPU_LINKER
+#include "linker/gpu_linker.hpp"
+#include "linker/kernel/fast_bzimage.hpp"
+#include "linker/kernel/gpu_kernel_link.hpp"
+#endif
+
+namespace {
+
+using Clock = std::chrono::high_resolution_clock;
+
+size_t align_up(size_t v, size_t align) {
+    if (align <= 1) return v;
+    return (v + align - 1) & ~(align - 1);
+}
+
+std::string strip_leading_dot_slash(const std::string& s) {
+    size_t pos = 0;
+    while (pos + 2 <= s.size() && s[pos] == '.' && s[pos + 1] == '/') pos += 2;
+    return (pos == 0) ? s : s.substr(pos);
+}
+
+std::string normalize_to_obj_path(const std::string& raw) {
+    std::string p = strip_leading_dot_slash(raw);
+    if (has_suffix(p, ".c") || has_suffix(p, ".S") || has_suffix(p, ".s") || has_suffix(p, ".i")) {
+        p.replace(p.size() - 2, 2, ".o");
+    }
+    return p;
+}
+
+std::string basename_only(const std::string& p) {
+    size_t slash = p.find_last_of('/');
+    return (slash == std::string::npos) ? p : p.substr(slash + 1);
+}
+
+bool write_bytes_fd(int dir_fd, const std::string& rel_name, const uint8_t* data, size_t sz) {
+    int fd = ::openat(dir_fd, rel_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < sz) {
+        ssize_t w = ::write(fd, data + done, sz - done);
+        if (w <= 0) {
+            ::close(fd);
+            return false;
+        }
+        done += (size_t)w;
+    }
+    ::close(fd);
+    return true;
+}
+
+std::string make_fast_link_tmp_dir() {
+    static std::atomic<uint64_t> link_seq{0};
+    std::string suffix = "gpucc_link_" + std::to_string(::getpid()) + "_" +
+                         std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
+    struct stat st{};
+    if (::stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode) && ::access("/dev/shm", W_OK | X_OK) == 0) {
+        return "/dev/shm/" + suffix;
+    }
+    return "/tmp/" + suffix;
+}
+
+bool load_external_into_cold_arena(
+    const std::string& path,
+    VramLinkArena& arena,
+    const ArchiveExcludeMatcher& matcher,
+    bool whole_archive,
+    ResolvedLinkInput& out,
+    std::string* err_out)
+{
+    std::vector<uint8_t> raw;
+    if (!host_elf::read_whole_file(path, raw)) {
+        if (err_out) *err_out = "cannot read external link input '" + path + "'";
+        return false;
+    }
+
+    if (host_elf::is_gnu_archive_magic(raw.data(), raw.size())) {
+        host_elf::ParsedArchive parsed;
+        if (!host_elf::parse_gnu_archive(raw.data(), raw.size(), path, parsed, err_out)) {
+            return false;
+        }
+        out.is_archive      = true;
+        out.is_thin_archive = parsed.is_thin;
+
+        std::vector<int32_t> old_to_new(parsed.members.size(), -1);
+        std::vector<std::vector<uint8_t>> thin_bufs;
+        if (parsed.is_thin) thin_bufs.resize(parsed.members.size());
+
+        size_t total_packed = 0;
+        std::vector<size_t> kept_idx;
+        std::vector<size_t> kept_off;
+        std::vector<size_t> kept_sz;
+
+        for (size_t i = 0; i < parsed.members.size(); i++) {
+            const auto& pm = parsed.members[i];
+            if (matcher.is_excluded(pm.name)) continue;
+            size_t msz = pm.size;
+            if (parsed.is_thin) {
+                if (!host_elf::read_whole_file(pm.resolved_path, thin_bufs[i])) {
+                    if (err_out) *err_out = "cannot read thin archive member '" + pm.resolved_path + "'";
+                    return false;
+                }
+                msz = thin_bufs[i].size();
+            }
+            old_to_new[i] = (int32_t)kept_idx.size();
+            kept_idx.push_back(i);
+            kept_off.push_back(total_packed);
+            kept_sz.push_back(msz);
+            total_packed += align_up(msz, 16);
+        }
+
+        uint8_t* d_base = nullptr;
+        if (total_packed > 0) {
+            std::vector<uint8_t> packed(total_packed, 0);
+            for (size_t k = 0; k < kept_idx.size(); k++) {
+                size_t orig = kept_idx[k];
+                size_t sz   = kept_sz[k];
+                if (sz == 0) continue;
+                const uint8_t* src = parsed.is_thin
+                                         ? thin_bufs[orig].data()
+                                         : (raw.data() + parsed.members[orig].data_offset);
+                memcpy(packed.data() + kept_off[k], src, sz);
+            }
+            d_base = arena.append_h2d(packed.data(), packed.size(), 16);
+            arena.h2d_bytes += packed.size();
+        }
+
+        out.vram_objs.reserve(kept_idx.size());
+        for (size_t k = 0; k < kept_idx.size(); k++) {
+            const auto& pm = parsed.members[kept_idx[k]];
+            VramObjDesc d;
+            d.d_ptr         = (kept_sz[k] > 0 && d_base) ? (d_base + kept_off[k]) : nullptr;
+            d.size          = (uint32_t)kept_sz[k];
+            d.tu_index      = UINT32_MAX;
+            d.origin        = 4;
+            d.whole_archive = whole_archive;
+            d.name          = path + "(" + pm.name + ")";
+            d.obj_basename  = pm.basename;
+            out.vram_objs.push_back(std::move(d));
+        }
+
+        out.ar_symtab.reserve(parsed.symtab.size());
+        for (const auto& s : parsed.symtab) {
+            if (s.member_idx < old_to_new.size() && old_to_new[s.member_idx] >= 0) {
+                out.ar_symtab.push_back(ResolvedLinkInput::ArSym{s.name, (uint32_t)old_to_new[s.member_idx]});
+            }
+        }
+        return true;
+    }
+
+    // Standalone .o / .so
+    uint8_t* d_ptr = nullptr;
+    bool is_e64 = host_elf::is_elf64_magic(raw.data(), raw.size());
+    if (!raw.empty()) {
+        d_ptr = arena.append_h2d(raw.data(), raw.size(), 16);
+        arena.h2d_bytes += raw.size();
+    }
+    VramObjDesc d;
+    d.d_ptr         = d_ptr;
+    d.size          = (uint32_t)raw.size();
+    d.tu_index      = UINT32_MAX;
+    d.origin        = 3;
+    d.whole_archive = whole_archive;
+    d.is_elf64      = is_e64;
+    d.name          = path;
+    d.obj_basename  = basename_only(path);
+    out.vram_objs.push_back(std::move(d));
+    return true;
+}
+
+} // namespace
+
+// ============================================================================
+// VramLinkArena
+// ============================================================================
+
+void VramLinkArena::reset(size_t num_compiled_tus) {
+    for (auto& s : slabs) s.used = 0;
+    host_slabs.clear();
+    hybrid_owned_objs.clear();
+    compiled_tu_objs.assign(num_compiled_tus, VramObjDesc{});
+    pure_gpu_tus       = 0;
+    hybrid_tus         = 0;
+    pure_gpu_d2h_bytes = 0;
+    hybrid_d2h_bytes   = 0;
+    d2d_bytes          = 0;
+    h2d_bytes          = 0;
+    vram_d2d_ms        = 0.0;
+    hybrid_reup_ms     = 0.0;
+}
+
+void VramLinkArena::release_device_slabs() {
+    for (auto& s : slabs) {
+        if (s.d_base) {
+            cudaFree(s.d_base);
+            s.d_base = nullptr;
+        }
+    }
+    slabs.clear();
+}
+
+void VramLinkArena::release_all() {
+    release_device_slabs();
+    if (pinned_host_buf) {
+        cudaFreeHost(pinned_host_buf);
+        pinned_host_buf = nullptr;
+        pinned_host_cap = 0;
+    }
+    host_slabs.clear();
+    hybrid_owned_objs.clear();
+    compiled_tu_objs.clear();
+}
+
+uint8_t* VramLinkArena::ensure_pinned_host(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (pinned_host_buf && bytes <= pinned_host_cap) return pinned_host_buf;
+    if (pinned_host_buf) {
+        cudaFreeHost(pinned_host_buf);
+        pinned_host_buf = nullptr;
+        pinned_host_cap = 0;
+    }
+    size_t want = (bytes + (16ULL << 20)) & ~(size_t(4095));
+    if (cudaMallocHost(&pinned_host_buf, want) == cudaSuccess) {
+        pinned_host_cap = want;
+        return pinned_host_buf;
+    }
+    return nullptr;
+}
+
+uint8_t* VramLinkArena::alloc_device(size_t bytes, size_t align) {
+    if (bytes == 0) return nullptr;
+    for (auto& s : slabs) {
+        size_t off = align_up(s.used, align);
+        if (off + bytes <= s.cap) {
+            s.used = off + bytes;
+            return s.d_base + off;
+        }
+    }
+    size_t min_sz = align_up(bytes, align);
+    size_t cap    = (min_sz > default_slab_bytes) ? min_sz : default_slab_bytes;
+    uint8_t* base = nullptr;
+    CUDA_CHECK(cudaMalloc(&base, cap));
+    slabs.push_back(VramSlab{base, cap, bytes});
+    return base;
+}
+
+uint8_t* VramLinkArena::append_d2d(const uint8_t* d_src, size_t bytes, size_t align) {
+    if (bytes == 0 || !d_src) return nullptr;
+    uint8_t* dst = alloc_device(bytes, align);
+    CUDA_CHECK(cudaMemcpyAsync(dst, d_src, bytes, cudaMemcpyDeviceToDevice));
+    return dst;
+}
+
+uint8_t* VramLinkArena::append_h2d(const uint8_t* h_src, size_t bytes, size_t align) {
+    if (bytes == 0 || !h_src) return nullptr;
+    uint8_t* dst = alloc_device(bytes, align);
+    // Synchronous host-buffer transfer guarantees caller may free h_src immediately
+    CUDA_CHECK(cudaMemcpy(dst, h_src, bytes, cudaMemcpyHostToDevice));
+    return dst;
+}
+
+size_t VramLinkArena::total_allocated_bytes() const {
+    size_t sum = 0;
+    for (const auto& s : slabs) sum += s.cap;
+    return sum;
+}
+
+size_t VramLinkArena::total_used_bytes() const {
+    size_t sum = 0;
+    for (const auto& s : slabs) sum += s.used;
+    return sum;
+}
+
+// ============================================================================
+// ArchiveExcludeMatcher
+// ============================================================================
+
+void ArchiveExcludeMatcher::clear() {
+    exact_rel_paths.clear();
+    basenames.clear();
+    explicit_basenames.clear();
+}
+
+void ArchiveExcludeMatcher::add_source_or_obj(const std::string& path, bool is_explicit) {
+    if (path.empty()) return;
+    std::string norm = normalize_to_obj_path(path);
+    if (norm.empty()) return;
+    std::string base = basename_only(norm);
+    if (norm.find('/') != std::string::npos) {
+        exact_rel_paths.insert(norm);
+    } else if (is_explicit) {
+        explicit_basenames.insert(base);
+    }
+    basenames.insert(base);
+}
+
+void ArchiveExcludeMatcher::populate(const CliOpts& opt) {
+    clear();
+    if (opt.auto_dedup_archive_objs) {
+        for (const auto& inp : opt.inputs) {
+            add_source_or_obj(inp, false);
+        }
+    }
+    for (const auto& spec : opt.exclude_archive_objs) {
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            size_t comma = spec.find(',', pos);
+            std::string tok = (comma == std::string::npos)
+                                  ? spec.substr(pos)
+                                  : spec.substr(pos, comma - pos);
+            if (tok == "auto" || tok == "AutoCompiled") {
+                for (const auto& inp : opt.inputs) add_source_or_obj(inp, false);
+            } else if (tok.size() > 1 && tok[0] == '@') {
+                std::ifstream ifs(tok.substr(1));
+                std::string line;
+                while (std::getline(ifs, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                        line.pop_back();
+                    }
+                    if (!line.empty()) add_source_or_obj(line, true);
+                }
+            } else if (!tok.empty()) {
+                add_source_or_obj(tok, true);
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+}
+
+bool ArchiveExcludeMatcher::is_excluded(const std::string& member_name) const {
+    if (exact_rel_paths.empty() && basenames.empty() && explicit_basenames.empty()) return false;
+    std::string norm = normalize_to_obj_path(member_name);
+    if (norm.empty()) return false;
+
+    if (norm.find('/') == std::string::npos) {
+        return basenames.count(norm) > 0 || explicit_basenames.count(norm) > 0;
+    }
+
+    // Member has a directory component (e.g. thin archive "arch/x86/lib/cmdline.o")
+    if (exact_rel_paths.count(norm) > 0) return true;
+    std::string base = basename_only(norm);
+    if (explicit_basenames.count(base) > 0) return true;
+
+    // Check suffix match against compiled paths (e.g. "/abs/linux/arch/x86/lib/cmdline.o" vs "arch/x86/lib/cmdline.o")
+    for (const auto& p : exact_rel_paths) {
+        if (p.size() > norm.size() &&
+            p.compare(p.size() - norm.size(), norm.size(), norm) == 0 &&
+            p[p.size() - norm.size() - 1] == '/') {
+            return true;
+        }
+        if (norm.size() > p.size() &&
+            norm.compare(norm.size() - p.size(), p.size(), p) == 0 &&
+            norm[norm.size() - p.size() - 1] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Bridge Helpers & Invocation Spec Builder
+// ============================================================================
+
+std::string infer_linux_tree_from_opts(const CliOpts& opt) {
+    if (!opt.linux_tree.empty()) return opt.linux_tree;
+    if (opt.linker_script.empty()) return "";
+    const std::string marker = "/arch/x86/kernel/vmlinux.lds";
+    size_t pos = opt.linker_script.find(marker);
+    if (pos != std::string::npos) {
+        return (pos == 0) ? "/" : opt.linker_script.substr(0, pos);
+    }
+    if (opt.linker_script == "arch/x86/kernel/vmlinux.lds") return ".";
+    return "";
+}
+
+bool should_use_gpu_linker(const CliOpts& opt) {
+    if (opt.force_host_ld || !opt.use_gpu_ld) return false;
+    if (opt.is_shared) return false;
+    if (opt.ld_emulation == "elf_i386" || opt.ld_emulation == "i386") return false;
+    if (const char* env = getenv("GPUCC_FORCE_HOST_LD")) {
+        if (env[0] && strcmp(env, "0") != 0) return false;
+    }
+    return true;
+}
+
+bool build_link_invocation_spec(
+    const CliOpts& opt,
+    VramLinkArena& arena,
+    DaemonLinkCache* link_cache,
+    bool resolve_external_to_vram,
+    LinkInvocationSpec& out_spec,
+    LinkProfile& prof)
+{
+    auto t0 = Clock::now();
+    out_spec = LinkInvocationSpec{};
+    out_spec.opt                  = &opt;
+    out_spec.arena                = &arena;
+    out_spec.link_cache           = link_cache;
+    out_spec.output_path          = opt.out_file.empty() ? "a.out" : opt.out_file;
+    out_spec.linker_script        = opt.linker_script;
+    out_spec.entry_symbol         = opt.entry_symbol;
+    out_spec.emit_bzimage         = opt.emit_bzimage;
+    out_spec.linux_tree           = infer_linux_tree_from_opts(opt);
+    out_spec.build_id             = opt.build_id;
+    out_spec.orphan_handling      = opt.orphan_handling;
+    out_spec.ld_emulation         = opt.ld_emulation;
+    out_spec.gpu_kallsyms         = opt.gpu_kallsyms;
+    out_spec.gpu_sorttable        = opt.gpu_sorttable;
+    out_spec.nostdlib             = opt.nostdlib;
+    out_spec.nolibc               = opt.nolibc;
+    out_spec.nodefaultlibs        = opt.nodefaultlibs;
+    out_spec.is_static            = opt.is_static;
+    out_spec.no_pie               = opt.no_pie;
+    out_spec.is_pie               = opt.is_pie;
+    out_spec.is_shared            = opt.is_shared;
+    out_spec.is_relocatable       = opt.is_relocatable;
+    out_spec.is_rdynamic          = opt.is_rdynamic;
+    out_spec.is_pthread           = opt.is_pthread;
+    out_spec.no_dynamic_linker    = opt.no_dynamic_linker;
+    out_spec.no_warn_rwx_segments = opt.no_warn_rwx_segments;
+    out_spec.force_host_ld        = opt.force_host_ld;
+    out_spec.lib_dirs             = opt.lib_dirs;
+    out_spec.z_options            = opt.z_options;
+    out_spec.extra_wl_flags       = opt.extra_wl_flags;
+    out_spec.exclude_matcher.populate(opt);
+
+    out_spec.resolved_inputs.reserve(opt.link_items.size());
+    for (const auto& item : opt.link_items) {
+        ResolvedLinkInput r;
+        r.kind          = item.kind;
+        r.path          = item.value;
+        r.tu_index      = item.tu_index;
+        r.whole_archive = item.whole_archive;
+        r.in_group      = item.in_group;
+
+        if (item.kind == LinkInputKind::CompiledTu) {
+            if (item.tu_index < arena.compiled_tu_objs.size()) {
+                VramObjDesc d = arena.compiled_tu_objs[item.tu_index];
+                d.whole_archive = item.whole_archive;
+                r.vram_objs.push_back(std::move(d));
+            }
+        } else if (resolve_external_to_vram &&
+                   (item.kind == LinkInputKind::ObjectFile ||
+                    item.kind == LinkInputKind::ArchiveFile)) {
+            std::string err;
+            if (link_cache) {
+                bool hit = false;
+                const CachedLinkInput* cached = link_cache->get_or_load(item.value, hit, &err);
+                if (!cached) {
+                    fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                    return false;
+                }
+                r.from_cache      = hit;
+                r.is_archive      = cached->is_archive;
+                r.is_thin_archive = cached->is_thin_archive;
+                if (hit) prof.cache_hits++;
+                else prof.cache_misses++;
+
+                if (cached->is_archive) {
+                    std::vector<int32_t> old_to_new(cached->members.size(), -1);
+                    r.vram_objs.reserve(cached->members.size());
+                    for (size_t m = 0; m < cached->members.size(); m++) {
+                        const auto& cm = cached->members[m];
+                        if (out_spec.exclude_matcher.is_excluded(cm.name)) continue;
+                        old_to_new[m] = (int32_t)r.vram_objs.size();
+                        VramObjDesc d;
+                        d.d_ptr         = cm.d_ptr;
+                        d.h_ptr         = cm.h_ptr;
+                        d.size          = cm.size;
+                        d.tu_index      = UINT32_MAX;
+                        d.origin        = 4;
+                        d.whole_archive = item.whole_archive;
+                        d.is_elf64      = cm.is_elf64;
+                        d.name          = item.value + "(" + cm.name + ")";
+                        d.obj_basename  = cm.basename;
+                        r.vram_objs.push_back(std::move(d));
+                    }
+                    r.ar_symtab.reserve(cached->ar_symtab.size());
+                    for (const auto& s : cached->ar_symtab) {
+                        if (s.member_idx < old_to_new.size() && old_to_new[s.member_idx] >= 0) {
+                            r.ar_symtab.push_back(ResolvedLinkInput::ArSym{s.name, (uint32_t)old_to_new[s.member_idx]});
+                        }
+                    }
+                } else if (!cached->members.empty()) {
+                    const auto& cm = cached->members[0];
+                    VramObjDesc d;
+                    d.d_ptr         = cm.d_ptr;
+                    d.h_ptr         = cm.h_ptr;
+                    d.size          = cm.size;
+                    d.tu_index      = UINT32_MAX;
+                    d.origin        = 3;
+                    d.whole_archive = item.whole_archive;
+                    d.is_elf64      = cm.is_elf64;
+                    d.name          = item.value;
+                    d.obj_basename  = cm.basename;
+                    r.vram_objs.push_back(std::move(d));
+                }
+            } else {
+                prof.cache_misses++;
+                if (!load_external_into_cold_arena(item.value, arena, out_spec.exclude_matcher,
+                                                   item.whole_archive, r, &err)) {
+                    fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                    return false;
+                }
+            }
+        }
+        out_spec.resolved_inputs.push_back(std::move(r));
+    }
+
+    // Copy arena telemetry into LinkProfile
+    prof.vram_d2d_ms        = arena.vram_d2d_ms;
+    prof.hybrid_reup_ms     = arena.hybrid_reup_ms;
+    prof.pure_gpu_tus       = arena.pure_gpu_tus;
+    prof.hybrid_tus         = arena.hybrid_tus;
+    prof.pure_gpu_d2h_bytes = arena.pure_gpu_d2h_bytes;
+    prof.hybrid_d2h_bytes   = arena.hybrid_d2h_bytes;
+    prof.d2d_bytes          = arena.d2d_bytes;
+    prof.h2d_bytes          = arena.h2d_bytes;
+    prof.cache_load_ms      = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return true;
+}
+
+// ============================================================================
+// Host Linker Execution & Pluggable GPU Linker Bridge
+// ============================================================================
+
+int run_host_linker_argv(const std::vector<std::string>& args) {
+    if (args.empty()) return 1;
+    std::vector<std::string> copy = args;
+    std::vector<char*> argv_c;
+    argv_c.reserve(copy.size() + 1);
+    for (auto& s : copy) argv_c.push_back(&s[0]);
+    argv_c.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::execvp(argv_c[0], argv_c.data());
+        perror("gpucc: failed to invoke linker (cc)");
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
+    perror("gpucc: fork failed");
+    return 1;
+}
 
 int run_host_linker(
     const std::vector<std::string>& objs,
@@ -16,23 +580,511 @@ int run_host_linker(
     args.push_back("-o");
     args.push_back(exe_out);
     for (const auto& lf : link_flags) args.push_back(lf);
+    return run_host_linker_argv(args);
+}
 
-    std::vector<char*> argv_c;
-    argv_c.reserve(args.size() + 1);
-    for (auto& s : args) argv_c.push_back(&s[0]);
-    argv_c.push_back(nullptr);
+#if GPUCC_HAS_GPU_LINKER
 
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        ::execvp("cc", argv_c.data());
-        perror("gpucc: failed to invoke linker (cc)");
-        _exit(127);
+namespace {
+
+bool write_output_file_0755(const std::string& path, const uint8_t* data, size_t len, std::string& err) {
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) {
+        err = "cannot open output file '" + path + "'";
+        return false;
     }
-    if (pid > 0) {
-        int status = 0;
-        ::waitpid(pid, &status, 0);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = ::write(fd, data + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            err = "write failed for '" + path + "'";
+            return false;
+        }
+        done += (size_t)n;
     }
-    perror("gpucc: fork failed");
-    return 1;
+    ::close(fd);
+    return true;
+}
+
+// Persistent pinned host buffer for single-DMA bulk staging when kernel linker runs
+struct PinnedArenaMirror {
+    uint8_t* ptr = nullptr;
+    size_t   cap = 0;
+    ~PinnedArenaMirror() {
+        if (ptr) cudaFreeHost(ptr);
+    }
+    uint8_t* ensure(size_t need) {
+        if (need <= cap) return ptr;
+        if (ptr) { cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+        size_t alloc_sz = (need + (4ULL << 20) - 1) & ~((4ULL << 20) - 1);
+        if (cudaMallocHost(&ptr, alloc_sz) == cudaSuccess) {
+            cap = alloc_sz;
+            return ptr;
+        }
+        return nullptr;
+    }
+};
+
+int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/) {
+    using namespace gpu_linker;
+    GpuLinkRequest req;
+    req.output_path   = spec.output_path;
+    if (!spec.entry_symbol.empty()) req.entry_symbol = spec.entry_symbol;
+    req.library_paths = spec.lib_dirs;
+    req.is_static     = spec.is_static;
+    req.nostdlib      = spec.nostdlib || spec.nolibc;
+    req.nodefaultlibs = spec.nodefaultlibs;
+    req.relocatable   = spec.is_relocatable;
+
+    auto add_vram_obj = [&](const VramObjDesc& d) {
+        uint32_t idx = (uint32_t)req.in_mem_objs.size();
+        GpuLinkInputObj mo;
+        mo.name        = d.name;
+        mo.d_elf_bytes = d.d_ptr;
+        mo.h_elf_bytes = nullptr;
+        mo.size        = d.size;
+        req.in_mem_objs.push_back(std::move(mo));
+
+        GpuLinkArg arg;
+        arg.kind        = GpuLinkArg::OBJ_MEM;
+        arg.mem_obj_idx = idx;
+        req.args.push_back(std::move(arg));
+    };
+
+    for (const auto& item : spec.resolved_inputs) {
+        switch (item.kind) {
+            case LinkInputKind::CompiledTu:
+                for (const auto& d : item.vram_objs) {
+                    if (d.d_ptr && d.size > 0) add_vram_obj(d);
+                }
+                break;
+            case LinkInputKind::ObjectFile:
+                if (!item.vram_objs.empty() &&
+                    item.vram_objs[0].d_ptr != nullptr &&
+                    item.vram_objs[0].size >= sizeof(elf64::Ehdr) &&
+                    item.vram_objs[0].is_elf64) {
+                    add_vram_obj(item.vram_objs[0]);
+                } else {
+                    req.args.push_back(GpuLinkArg{GpuLinkArg::FILE_PATH, item.path, 0});
+                }
+                break;
+            case LinkInputKind::ArchiveFile:
+                if (item.whole_archive && !item.vram_objs.empty()) {
+                    for (const auto& d : item.vram_objs) {
+                        if (d.d_ptr && d.size > 0 && d.is_elf64) add_vram_obj(d);
+                    }
+                } else {
+                    req.args.push_back(GpuLinkArg{GpuLinkArg::FILE_PATH, item.path, 0});
+                }
+                break;
+            case LinkInputKind::SharedLib:
+                req.args.push_back(GpuLinkArg{GpuLinkArg::FILE_PATH, item.path, 0});
+                break;
+            case LinkInputKind::LibraryFlag:
+                req.args.push_back(GpuLinkArg{GpuLinkArg::LIB_NAME, item.path, 0});
+                break;
+            case LinkInputKind::WholeArchive:
+                req.args.push_back(GpuLinkArg{GpuLinkArg::WHOLE_ARCHIVE_ON, "", 0});
+                break;
+            case LinkInputKind::NoWholeArchive:
+                req.args.push_back(GpuLinkArg{GpuLinkArg::WHOLE_ARCHIVE_OFF, "", 0});
+                break;
+            case LinkInputKind::StartGroup:
+                req.args.push_back(GpuLinkArg{GpuLinkArg::START_GROUP, "", 0});
+                break;
+            case LinkInputKind::EndGroup:
+                req.args.push_back(GpuLinkArg{GpuLinkArg::END_GROUP, "", 0});
+                break;
+        }
+    }
+
+    if (spec.is_pthread && !req.nostdlib && !req.nodefaultlibs) {
+        req.args.push_back(GpuLinkArg{GpuLinkArg::LIB_NAME, "pthread", 0});
+    }
+
+    GpuLinkResult res;
+    bool ok = gpu_link_elf64(req, res);
+    for (const auto& dg : res.diagnostics) {
+        if (dg.level == GpuLinkDiag::ERROR || dg.level == GpuLinkDiag::WARNING) {
+            fprintf(stderr, "gpucc: link %s: %s\n",
+                    dg.level == GpuLinkDiag::ERROR ? "error" : "warning",
+                    dg.message.c_str());
+        }
+    }
+    return ok ? 0 : 1;
+}
+
+int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
+    using namespace gpucc::klink;
+    static PinnedArenaMirror s_pin_mirror;
+
+    KernelLinkOptions opts;
+    opts.lds_path        = spec.linker_script;
+    opts.is_pie          = spec.is_pie;
+    opts.build_id_sha1   = (!spec.build_id.empty() && spec.build_id != "none");
+    opts.enable_kallsyms = spec.gpu_kallsyms;
+    opts.enable_sorttable = spec.gpu_sorttable;
+    bool is_linux_vmlinux = spec.gpu_kallsyms || !spec.emit_bzimage.empty() ||
+                            (spec.linker_script.find("vmlinux.lds") != std::string::npos);
+    opts.max_page_size   = is_linux_vmlinux ? 0x200000ULL : 0x1000ULL;
+    opts.emit_symtab     = !is_linux_vmlinux;
+    opts.reuse_pinned_out = true;
+
+    for (const auto& z : spec.z_options) {
+        if (z.rfind("max-page-size=", 0) == 0) {
+            uint64_t mps = strtoull(z.c_str() + 14, nullptr, 0);
+            if (mps > 0 && (mps & (mps - 1)) == 0) opts.max_page_size = mps;
+        }
+    }
+
+    auto tk0 = Clock::now();
+    // Bulk DMA any active VramLinkArena slabs once into persistent pinned host buffer
+    struct SlabMap {
+        uintptr_t d_base = 0;
+        size_t    used   = 0;
+        uint8_t*  h_base = nullptr;
+    };
+    std::vector<SlabMap> slab_maps;
+    std::vector<std::vector<uint8_t>> fallback_host_slabs;
+    if (spec.arena && !spec.arena->slabs.empty()) {
+        size_t tot_used = 0;
+        for (const auto& s : spec.arena->slabs) tot_used += align_up(s.used, 16);
+        uint8_t* pin_base = (tot_used > 0) ? s_pin_mirror.ensure(tot_used) : nullptr;
+        size_t cur_off = 0;
+        slab_maps.reserve(spec.arena->slabs.size());
+        for (const auto& s : spec.arena->slabs) {
+            if (s.used == 0 || !s.d_base) continue;
+            uint8_t* h_dst = nullptr;
+            if (pin_base) {
+                h_dst = pin_base + cur_off;
+                cur_off += align_up(s.used, 16);
+            } else {
+                fallback_host_slabs.emplace_back(s.used);
+                h_dst = fallback_host_slabs.back().data();
+            }
+            CUDA_CHECK(cudaMemcpy(h_dst, s.d_base, s.used, cudaMemcpyDeviceToHost));
+            slab_maps.push_back(SlabMap{reinterpret_cast<uintptr_t>(s.d_base), s.used, h_dst});
+        }
+    }
+
+    std::vector<std::vector<uint8_t>> extra_owned;
+    auto resolve_host_ptr = [&](const VramObjDesc& d) -> const uint8_t* {
+        if (d.h_ptr) return d.h_ptr;
+        if (!d.d_ptr || d.size == 0) return nullptr;
+        uintptr_t p = reinterpret_cast<uintptr_t>(d.d_ptr);
+        for (const auto& sm : slab_maps) {
+            if (p >= sm.d_base && (p - sm.d_base) + d.size <= sm.used) {
+                return sm.h_base + (p - sm.d_base);
+            }
+        }
+        extra_owned.emplace_back(d.size);
+        CUDA_CHECK(cudaMemcpy(extra_owned.back().data(), d.d_ptr, d.size, cudaMemcpyDeviceToHost));
+        return extra_owned.back().data();
+    };
+
+    int cur_group = -1;
+    int next_group = 0;
+    for (const auto& item : spec.resolved_inputs) {
+        switch (item.kind) {
+            case LinkInputKind::StartGroup:
+                cur_group = next_group++;
+                break;
+            case LinkInputKind::EndGroup:
+                cur_group = -1;
+                break;
+            case LinkInputKind::CompiledTu:
+            case LinkInputKind::ObjectFile:
+                for (const auto& d : item.vram_objs) {
+                    const uint8_t* hp = resolve_host_ptr(d);
+                    if (hp && d.size > 0) {
+                        // Standalone .c/.o inputs are always unconditionally included in GNU ld
+                        opts.memory_objects.push_back(MemoryObject{d.name, hp, d.size, true, -1});
+                    }
+                }
+                break;
+            case LinkInputKind::ArchiveFile:
+                for (const auto& d : item.vram_objs) {
+                    const uint8_t* hp = resolve_host_ptr(d);
+                    if (hp && d.size > 0) {
+                        opts.memory_objects.push_back(MemoryObject{
+                            d.name, hp, d.size, item.whole_archive, item.in_group ? cur_group : -1
+                        });
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    auto tk1 = Clock::now();
+    KernelLinkResult res;
+    std::string err;
+    if (!gpu_kernel_link(opts, res, err)) {
+        fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+        return 1;
+    }
+    auto tk2 = Clock::now();
+
+    std::thread vmlinux_write_thr;
+    bool vmlinux_write_ok = true;
+    std::string vmlinux_write_err;
+    if (!spec.output_path.empty() && !spec.emit_bzimage.empty()) {
+        // Overlap 42 MB vmlinux disk write with in-memory bzImage build + write!
+        const uint8_t* eptr = res.elf_ptr;
+        size_t esz = res.elf_size;
+        std::string opath = spec.output_path;
+        vmlinux_write_thr = std::thread([eptr, esz, opath, &vmlinux_write_ok, &vmlinux_write_err]() {
+            vmlinux_write_ok = write_output_file_0755(opath, eptr, esz, vmlinux_write_err);
+        });
+    } else if (!spec.output_path.empty()) {
+        if (!write_output_file_0755(spec.output_path, res.elf_ptr, res.elf_size, err)) {
+            fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+            return 1;
+        }
+    }
+
+    if (!spec.emit_bzimage.empty()) {
+        if (spec.linux_tree.empty()) {
+            if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
+            fprintf(stderr, "gpucc: link error: --emit-bzimage requires --linux-tree <dir> or -T <tree>/arch/x86/kernel/vmlinux.lds\n");
+            return 1;
+        }
+        BzImageVmlinuxInfo vo;
+        auto get_sym = [&](const char* nm) -> uint64_t {
+            auto it = res.symbols.find(nm);
+            return (it != res.symbols.end()) ? it->second : 0;
+        };
+        vo.vo_text         = get_sym("_text");
+        vo.vo_start_rodata = get_sym("__start_rodata");
+        vo.vo_bss_start    = get_sym("__bss_start");
+        vo.vo_end          = get_sym("_end");
+
+        BzImageTimings bzt{};
+        if (!build_linux_bzimage(res.elf_ptr, res.elf_size, vo, spec.linux_tree,
+                                 spec.emit_bzimage, &bzt, err)) {
+            if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
+            fprintf(stderr, "gpucc: bzImage error: %s\n", err.c_str());
+            return 1;
+        }
+        prof.bzimage_ms = bzt.total_ms;
+    }
+
+    if (vmlinux_write_thr.joinable()) {
+        vmlinux_write_thr.join();
+        if (!vmlinux_write_ok) {
+            fprintf(stderr, "gpucc: link error: %s\n", vmlinux_write_err.c_str());
+            return 1;
+        }
+    }
+    auto tk3 = Clock::now();
+    if (getenv("GPUCC_TRACE")) {
+        double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
+        double kld_ms  = std::chrono::duration<double, std::milli>(tk2 - tk1).count();
+        double out_ms  = std::chrono::duration<double, std::milli>(tk3 - tk2).count();
+        fprintf(stderr, "[TRACE-KLINK] prep=%.2fms | klink=%.2fms(parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f) | write+bz=%.2fms(bz=%.2fms)\n",
+                prep_ms, kld_ms,
+                res.timings.parse_ms, res.timings.layout_ms,
+                res.timings.stage_h2d_ms, res.timings.gpu_reloc_ms,
+                res.timings.gpu_kallsyms_ms, res.timings.gpu_sorttable_ms,
+                out_ms, prof.bzimage_ms);
+        fflush(stderr);
+    }
+    return 0;
+}
+
+} // namespace
+
+#endif // GPUCC_HAS_GPU_LINKER
+
+int run_gpu_or_fallback_link(LinkInvocationSpec& spec, LinkProfile& prof) {
+    auto t0 = Clock::now();
+    const bool want_gpu = spec.opt && should_use_gpu_linker(*spec.opt);
+
+#if GPUCC_HAS_GPU_LINKER
+    if (want_gpu) {
+        prof.used_gpu_linker = true;
+        int rc = 0;
+        if (!spec.linker_script.empty() || spec.gpu_kallsyms || spec.gpu_sorttable || !spec.emit_bzimage.empty()) {
+            rc = run_gpu_kernel_link_impl(spec, prof);
+        } else {
+            rc = run_gpu_userspace_link_impl(spec, prof);
+        }
+        auto t1 = Clock::now();
+        prof.gpu_link_ms   = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        prof.total_link_ms = prof.vram_d2d_ms + prof.hybrid_reup_ms + prof.cache_load_ms + prof.gpu_link_ms;
+        return rc;
+    }
+#else
+    (void)want_gpu;
+#endif
+
+    // Host fallback path (also live-exercises VramLinkArena end-to-end when GPUCC_HAS_GPU_LINKER == 0):
+    // Materialize compiled TUs from VramLinkArena in ONE bulk D2H per slab into fast /dev/shm tmpfs.
+    prof.used_gpu_linker = false;
+    std::string tmp_dir;
+    std::vector<std::string> mat_tu_paths;
+
+    const size_t n_compiled = spec.arena ? spec.arena->compiled_tu_objs.size() : 0;
+    if (n_compiled > 0) {
+        tmp_dir = make_fast_link_tmp_dir();
+        std::error_code ec;
+        std::filesystem::create_directories(tmp_dir, ec);
+        int dir_fd = ::open(tmp_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd < 0) {
+            fprintf(stderr, "gpucc: error: cannot create link staging directory '%s'\n", tmp_dir.c_str());
+            return 1;
+        }
+
+        // Bulk D2H each active VRAM slab once (avoids N small cudaMemcpy calls!)
+        const auto& slabs = spec.arena->slabs;
+        std::vector<std::vector<uint8_t>> host_slabs(slabs.size());
+        for (size_t s = 0; s < slabs.size(); s++) {
+            if (slabs[s].used > 0 && slabs[s].d_base) {
+                host_slabs[s].resize(slabs[s].used);
+                CUDA_CHECK(cudaMemcpy(host_slabs[s].data(), slabs[s].d_base, slabs[s].used, cudaMemcpyDeviceToHost));
+            }
+        }
+
+        auto locate_in_host_slabs = [&](const uint8_t* d_ptr, uint32_t sz) -> const uint8_t* {
+            if (!d_ptr || sz == 0) return nullptr;
+            uintptr_t p = reinterpret_cast<uintptr_t>(d_ptr);
+            for (size_t s = 0; s < slabs.size(); s++) {
+                uintptr_t base = reinterpret_cast<uintptr_t>(slabs[s].d_base);
+                if (p >= base && (p - base) + sz <= host_slabs[s].size()) {
+                    return host_slabs[s].data() + (p - base);
+                }
+            }
+            return nullptr;
+        };
+
+        std::unordered_map<std::string, int> stem_counts;
+        for (const auto& d : spec.arena->compiled_tu_objs) {
+            stem_counts[fast_stem(d.name)]++;
+        }
+
+        mat_tu_paths.resize(n_compiled);
+        std::vector<std::string> rel_names(n_compiled);
+        for (uint32_t i = 0; i < (uint32_t)n_compiled; i++) {
+            const auto& d = spec.arena->compiled_tu_objs[i];
+            std::string src = d.name.empty() ? ("tu_" + std::to_string(i) + ".c") : d.name;
+            bool dup = stem_counts[fast_stem(src)] > 1;
+            make_obj_names(src, tmp_dir, i, dup, mat_tu_paths[i], rel_names[i]);
+        }
+
+        std::atomic<bool> write_ok{true};
+        auto write_one = [&](size_t i) {
+            const auto& d = spec.arena->compiled_tu_objs[i];
+            const uint8_t* hptr = locate_in_host_slabs(d.d_ptr, d.size);
+            if (!hptr && d.size > 0 && d.d_ptr) {
+                std::vector<uint8_t> tmp(d.size);
+                CUDA_CHECK(cudaMemcpy(tmp.data(), d.d_ptr, d.size, cudaMemcpyDeviceToHost));
+                if (!write_bytes_fd(dir_fd, rel_names[i], tmp.data(), tmp.size())) write_ok = false;
+                return;
+            }
+            if (!write_bytes_fd(dir_fd, rel_names[i], hptr, d.size)) write_ok = false;
+        };
+
+        if (n_compiled >= 16) {
+            unsigned nthr = std::thread::hardware_concurrency();
+            if (nthr < 4) nthr = 4;
+            if (nthr > 16) nthr = 16;
+            if (nthr > n_compiled) nthr = (unsigned)n_compiled;
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> ths;
+            ths.reserve(nthr);
+            for (unsigned th = 0; th < nthr; th++) {
+                ths.emplace_back([&]() {
+                    while (true) {
+                        size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= n_compiled) break;
+                        write_one(idx);
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+        } else {
+            for (size_t i = 0; i < n_compiled; i++) write_one(i);
+        }
+        ::close(dir_fd);
+
+        if (!write_ok.load()) {
+            std::filesystem::remove_all(tmp_dir, ec);
+            fprintf(stderr, "gpucc: error: failed writing staged objects to '%s'\n", tmp_dir.c_str());
+            return 1;
+        }
+    }
+
+    // Build position-preserving cc command line
+    std::vector<std::string> cc_args;
+    cc_args.reserve(spec.resolved_inputs.size() + spec.lib_dirs.size() + 32);
+    cc_args.push_back("cc");
+
+    if (spec.nostdlib)       cc_args.push_back("-nostdlib");
+    if (spec.nolibc)         cc_args.push_back("-nolibc");
+    if (spec.nodefaultlibs)  cc_args.push_back("-nodefaultlibs");
+    if (spec.is_static)      cc_args.push_back("-static");
+    if (spec.no_pie)         cc_args.push_back("-no-pie");
+    if (spec.is_pie)         cc_args.push_back("-pie");
+    if (spec.is_shared)      cc_args.push_back("-shared");
+    if (spec.is_relocatable) cc_args.push_back("-r");
+    if (spec.is_rdynamic)    cc_args.push_back("-rdynamic");
+    if (spec.is_pthread)     cc_args.push_back("-pthread");
+
+    for (const auto& dir : spec.lib_dirs) cc_args.push_back("-L" + dir);
+    if (!spec.linker_script.empty())   cc_args.push_back("-Wl,-T," + spec.linker_script);
+    if (!spec.entry_symbol.empty())    cc_args.push_back("-Wl,-e," + spec.entry_symbol);
+    if (!spec.build_id.empty())        cc_args.push_back("-Wl,--build-id=" + spec.build_id);
+    if (!spec.orphan_handling.empty()) cc_args.push_back("-Wl,--orphan-handling=" + spec.orphan_handling);
+    if (spec.no_warn_rwx_segments)     cc_args.push_back("-Wl,--no-warn-rwx-segments");
+    if (spec.no_dynamic_linker)        cc_args.push_back("-Wl,--no-dynamic-linker");
+    if (!spec.ld_emulation.empty())    cc_args.push_back("-Wl,-m," + spec.ld_emulation);
+    for (const auto& z : spec.z_options)       cc_args.push_back("-Wl,-z," + z);
+    for (const auto& w : spec.extra_wl_flags)  cc_args.push_back("-Wl," + w);
+
+    // Emit positional inputs, archive modifiers, groups, and -l libraries in EXACT CLI order!
+    for (const auto& item : spec.resolved_inputs) {
+        switch (item.kind) {
+            case LinkInputKind::CompiledTu:
+                if (item.tu_index < mat_tu_paths.size()) cc_args.push_back(mat_tu_paths[item.tu_index]);
+                break;
+            case LinkInputKind::ObjectFile:
+            case LinkInputKind::ArchiveFile:
+            case LinkInputKind::SharedLib:
+                cc_args.push_back(item.path);
+                break;
+            case LinkInputKind::LibraryFlag:
+                cc_args.push_back("-l" + item.path);
+                break;
+            case LinkInputKind::WholeArchive:
+                cc_args.push_back("-Wl,--whole-archive");
+                break;
+            case LinkInputKind::NoWholeArchive:
+                cc_args.push_back("-Wl,--no-whole-archive");
+                break;
+            case LinkInputKind::StartGroup:
+                cc_args.push_back("-Wl,--start-group");
+                break;
+            case LinkInputKind::EndGroup:
+                cc_args.push_back("-Wl,--end-group");
+                break;
+        }
+    }
+
+    cc_args.push_back("-o");
+    cc_args.push_back(spec.output_path);
+
+    int rc = run_host_linker_argv(cc_args);
+
+    if (!tmp_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    auto t1 = Clock::now();
+    prof.gpu_link_ms   = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    prof.total_link_ms = prof.vram_d2d_ms + prof.hybrid_reup_ms + prof.cache_load_ms + prof.gpu_link_ms;
+    return rc;
 }

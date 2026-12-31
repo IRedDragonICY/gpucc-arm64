@@ -384,9 +384,11 @@ __device__ inline bool ty_c99_types_compatible(
             return a.size == b.size && a.is_unsigned == b.is_unsigned;
         case TY_STRUCT:
         case TY_UNION:
-        case TY_ENUM:
-            if (a.is_atomic && b.is_atomic && a.array_len == b.array_len && a.array_len < env.max_types) return true;
-            return t1 == t2;
+        case TY_ENUM: {
+            uint32_t ca = (a.array_len != 0u && a.array_len < env.max_types) ? a.array_len : t1;
+            uint32_t cb = (b.array_len != 0u && b.array_len < env.max_types) ? b.array_len : t2;
+            return ca == cb;
+        }
         case TY_PTR:
             return ty_c99_types_compatible(env, a.base, b.base, depth + 1);
         case TY_ARRAY:

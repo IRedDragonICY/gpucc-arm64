@@ -1,4 +1,5 @@
 #include "core/compiler_api.hpp"
+#include "driver/gpu_link_bridge.hpp"
 #include "core/gpu_primitives.hpp"
 #include "backend/arch_d/arch_d_pool.hpp"
 #include "backend/arch_d/hybrid_finalize.hpp"
@@ -23,8 +24,58 @@ namespace arch_d {
 ArchDPool g_arch_d_pool;
 } // namespace arch_d
 
+namespace {
+static uint8_t* s_wide_pinned[2]     = {nullptr, nullptr};
+static size_t   s_wide_pinned_cap[2] = {0, 0};
+static uint32_t s_wide_pinned_slot   = 0;
+static uint8_t* s_mini_pinned        = nullptr;
+static size_t   s_mini_pinned_cap    = 0;
+static std::shared_ptr<std::vector<char>> s_cached_pch_src;
+static const char*                        s_cached_pch_dptr = nullptr;
+static uint32_t                           s_cached_pch_sz   = 0;
+
+static void ad_init_cuda_mempool() {
+    static bool inited = false;
+    if (inited) return;
+    inited = true;
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool) {
+        uint64_t thresh = UINT64_MAX;
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
+    }
+}
+
+template <typename T>
+static T* ad_ensure_pooled(DevBuf& b, size_t count) {
+    ad_init_cuda_mempool();
+    size_t bytes = count * sizeof(T);
+    if (bytes == 0) bytes = 16;
+    if (bytes > b.cap) {
+        if (b.ptr) CUDA_CHECK(cudaFreeAsync(b.ptr, 0));
+        CUDA_CHECK(cudaMallocAsync(&b.ptr, bytes, 0));
+        b.cap = bytes;
+    }
+    return (T*)b.ptr;
+}
+
+static void ad_release_pooled(DevBuf& b) {
+    if (b.ptr) {
+        cudaFreeAsync(b.ptr, 0);
+        b.ptr = nullptr;
+        b.cap = 0;
+    }
+}
+} // namespace
+
 void gpu_arch_d_release_pool() {
     arch_d::g_arch_d_pool.release_all();
+    for (int i = 0; i < 2; i++) {
+        if (s_wide_pinned[i]) { cudaFreeHost(s_wide_pinned[i]); s_wide_pinned[i] = nullptr; s_wide_pinned_cap[i] = 0; }
+    }
+    if (s_mini_pinned) { cudaFreeHost(s_mini_pinned); s_mini_pinned = nullptr; s_mini_pinned_cap = 0; }
+    s_cached_pch_src.reset();
+    s_cached_pch_dptr = nullptr;
+    s_cached_pch_sz   = 0;
 }
 
 namespace {
@@ -162,25 +213,26 @@ static void init_tu_envs(ArchDWaveState& S) {
                     (S.num_tus <= 8 && S.ts.total_tokens > 200000);
     bool single_giant = (S.num_tus <= 8 && S.ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (S.num_tus >= 200);
+    bool ultra_wide = heavy_tu && (S.num_tus >= 650);
 
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
-    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
-    const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
-    const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
+    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (ultra_wide ? 24576 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (ultra_wide ? 18432 : (wide_heavy ? 32768 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (ultra_wide ? 31744 : (wide_heavy ? 40960 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (ultra_wide ? 31744 : (wide_heavy ? 36864 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (ultra_wide ? (96 * 1024) : (wide_heavy ? (128 * 1024) : (256 * 1024)));
+    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (ultra_wide ? (480 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
+    const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (ultra_wide ? 3072 : (wide_heavy ? 8192 : (heavy_tu ? 16384 : 4096)));
+    const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (ultra_wide ? (32 * 1024) : (wide_heavy ? (32 * 1024) : (64 * 1024)));
     const uint32_t MAX_ASM_TXT_TU = (S.compile_flags & CF_KERNEL_MODEL)
-                                    ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
-    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
+                                    ? (ultra_wide ? (192 * 1024) : (wide_heavy ? (256 * 1024) : (512 * 1024))) : (16 * 1024);
+    const uint32_t MAX_JOBS_TU    = ultra_wide ? 13312 : (wide_heavy ? 16384 : (heavy_tu ? 28672 : 4096));
 
     S.max_syms_tu = MAX_SYMS_TU;
     S.max_jobs_tu = MAX_JOBS_TU;
 
     TypeRec*        d_all_types   = S.P.types.ensure<TypeRec>((size_t)S.num_tus * MAX_TYPES_TU);
-    FieldRec*       d_all_fields  = S.P.fields.ensure<FieldRec>((size_t)S.num_tus * MAX_FIELDS_TU);
-    FuncParamRec*   d_all_params  = S.P.params.ensure<FuncParamRec>((size_t)S.num_tus * MAX_PARAMS_TU);
+    FieldRec*       d_all_fields  = ad_ensure_pooled<FieldRec>(S.P.fields, (size_t)S.num_tus * MAX_FIELDS_TU);
+    FuncParamRec*   d_all_params  = ad_ensure_pooled<FuncParamRec>(S.P.params, (size_t)S.num_tus * MAX_PARAMS_TU);
     SymRec*         d_all_syms    = S.P.syms.ensure<SymRec>((size_t)S.num_tus * MAX_SYMS_TU);
     int32_t*        d_all_shash   = S.P.shash.ensure<int32_t>((size_t)S.num_tus * TU_SYM_HASH_CAP);
     int32_t*        d_all_thash   = S.P.thash.ensure<int32_t>((size_t)S.num_tus * TU_SYM_HASH_CAP);
@@ -189,8 +241,9 @@ static void init_tu_envs(ArchDWaveState& S) {
     RelocRec*       d_all_drelocs = S.P.drelocs.ensure<RelocRec>((size_t)S.num_tus * MAX_DRELOC_TU);
     char*           d_all_synth   = S.P.synth.ensure<char>((size_t)S.num_tus * MAX_SYNTH_TU);
     CustomSecRec*   d_all_csecs   = S.P.csecs.ensure<CustomSecRec>((size_t)S.num_tus * MAX_CUSTOM_SECS_TU);
-    CustomDataItem* d_all_cdata   = S.P.cdata.ensure<CustomDataItem>((size_t)S.num_tus * MAX_CDATA_ITEMS_TU);
-    char*           d_all_asm_txt = S.P.asm_text.ensure<char>((size_t)S.num_tus * MAX_ASM_TXT_TU);
+    const uint32_t MAX_CDATA_TU   = 1536u;
+    CustomDataItem* d_all_cdata   = S.P.cdata.ensure<CustomDataItem>((size_t)S.num_tus * MAX_CDATA_TU);
+    char*           d_all_asm_txt = ad_ensure_pooled<char>(S.P.asm_text, (size_t)S.num_tus * MAX_ASM_TXT_TU);
     S.d_envs                      = S.P.envs.ensure<TuEnv>(S.num_tus);
 
     CUDA_CHECK(cudaMemsetAsync(d_all_rodata, 0x00, (size_t)S.num_tus * MAX_RODATA_TU));
@@ -218,7 +271,7 @@ static void init_tu_envs(ArchDWaveState& S) {
         e.single_threaded = 1u;
         e.compile_flags   = S.compile_flags;
         e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_TU; e.max_cdata_items = MAX_CDATA_TU;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = S.ts.d_src;
         e.pch_src         = S.pch_ts.d_src;
@@ -232,7 +285,7 @@ static void init_tu_envs(ArchDWaveState& S) {
 
 static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledObjResult& out) {
     auto be_t0 = std::chrono::high_resolution_clock::now();
-    S.d_raw_jobs = S.P.raw_jobs.ensure<FuncJob>((size_t)S.num_tus * S.max_jobs_tu);
+    S.d_raw_jobs = ad_ensure_pooled<FuncJob>(S.P.raw_jobs, (size_t)S.num_tus * S.max_jobs_tu);
     S.d_fcnt     = S.P.fcnt.ensure<uint32_t>(S.num_tus + 1);
     S.d_foff     = S.P.foff.ensure<uint32_t>(S.num_tus + 1);
 
@@ -241,24 +294,24 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
     if (decl_workers < 1) decl_workers = 1;
     uint32_t struct_workers = S.sm_cnt * 16u;
     uint32_t scr_cnt = (decl_workers > struct_workers) ? decl_workers : struct_workers;
-    DeclScratch* d_decl_scratches = S.P.decl_scratches.ensure<DeclScratch>(scr_cnt);
+    DeclScratch* d_decl_scratches = ad_ensure_pooled<DeclScratch>(S.P.decl_scratches, scr_cnt);
 
     uint32_t max_deferred = (S.ts.total_tokens / 12u) + S.num_tus * 32u + 8192u;
     if (max_deferred > 4000000u) max_deferred = 4000000u;
-    S.d_deferred = S.P.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
+    S.d_deferred = ad_ensure_pooled<DeferredFuncDecl>(S.P.deferred_decls, max_deferred);
 
     uint32_t max_def_structs = (S.ts.total_tokens / 16u) + S.num_tus * 16u + 4096u;
     if (max_def_structs > 1000000u) max_def_structs = 1000000u;
-    DeferredStructDef* d_def_structs = S.P.deferred_structs.ensure<DeferredStructDef>(max_def_structs);
+    DeferredStructDef* d_def_structs = ad_ensure_pooled<DeferredStructDef>(S.P.deferred_structs, max_def_structs);
 
     uint32_t max_def_inits = S.num_tus * 64u + 16384u;
     if (max_def_inits > 262144u) max_def_inits = 262144u;
     DeferredGlobalInit* d_def_inits = S.P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
 
     S.d_bumps = S.P.bumps.ensure<uint32_t>(48);
-    uint32_t* d_slow_structs = S.P.slow_structs.ensure<uint32_t>(max_def_structs);
-    uint32_t* d_pend_a       = S.P.pend_a.ensure<uint32_t>(max_def_structs);
-    uint32_t* d_pend_b       = S.P.pend_b.ensure<uint32_t>(max_def_structs);
+    uint32_t* d_slow_structs = ad_ensure_pooled<uint32_t>(S.P.slow_structs, max_def_structs);
+    uint32_t* d_pend_a       = ad_ensure_pooled<uint32_t>(S.P.pend_a, max_def_structs);
+    uint32_t* d_pend_b       = ad_ensure_pooled<uint32_t>(S.P.pend_b, max_def_structs);
     CUDA_CHECK(cudaMemsetAsync(S.d_fcnt, 0, (S.num_tus + 1) * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 8, 0, sizeof(uint32_t) * 32));
 
@@ -424,6 +477,32 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
     S.raw_total = S.total_funcs;
 
     if (S.tr) {
+        size_t mfree = 0, mtotal = 0;
+        cudaMemGetInfo(&mfree, &mtotal);
+        std::vector<TuEnv> h_post(S.num_tus);
+        CUDA_CHECK(cudaMemcpy(h_post.data(), S.d_envs, sizeof(TuEnv) * S.num_tus, cudaMemcpyDeviceToHost));
+        uint32_t mx_ty=0, mx_fi=0, mx_pa=0, mx_sy=0, mx_ro=0, mx_da=0, mx_dr=0, mx_sn=0, mx_as=0;
+        for (uint32_t t = 0; t < S.num_tus; t++) {
+            mx_ty = std::max(mx_ty, h_post[t].num_types);
+            mx_fi = std::max(mx_fi, h_post[t].num_fields);
+            mx_pa = std::max(mx_pa, h_post[t].num_params);
+            mx_sy = std::max(mx_sy, h_post[t].num_syms);
+            mx_ro = std::max(mx_ro, h_post[t].rodata_size);
+            mx_da = std::max(mx_da, h_post[t].data_size);
+            mx_dr = std::max(mx_dr, h_post[t].num_data_relocs);
+            mx_sn = std::max(mx_sn, h_post[t].synth_used);
+            mx_as = std::max(mx_as, h_post[t].asm_text_used);
+        }
+        fprintf(stderr, "[TRACE-PEAK] tus=%u vram_free=%.0f/%.0fMB | ty=%u/%u fi=%u/%u pa=%u/%u sy=%u/%u ro=%uK/%uK da=%uK/%uK dr=%u/%u sn=%uK/%uK as=%uK/%uK\n",
+                S.num_tus, mfree / 1048576.0, mtotal / 1048576.0,
+                mx_ty, S.h_envs[0].max_types, mx_fi, S.h_envs[0].max_fields, mx_pa, S.h_envs[0].max_params,
+                mx_sy, S.h_envs[0].max_syms, mx_ro>>10, S.h_envs[0].rodata_cap>>10,
+                mx_da>>10, S.h_envs[0].data_cap>>10, mx_dr, S.h_envs[0].max_data_relocs,
+                mx_sn>>10, S.h_envs[0].synth_cap>>10, mx_as>>10, S.h_envs[0].asm_text_cap>>10);
+        fflush(stderr);
+    }
+
+    if (S.tr) {
         uint32_t dt[6] = {};
         CUDA_CHECK(cudaMemcpy(dt, S.d_bumps + 24, sizeof(uint32_t) * 6, cudaMemcpyDeviceToHost));
         uint32_t it[7] = {};
@@ -454,7 +533,7 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
 
 static void run_d0_bfs_classify_sort(ArchDWaveState& S, CompileProfile& prof) {
     uint32_t raw_alloc = S.raw_total ? S.raw_total : 1;
-    S.d_flat_raw = S.P.raw_flat_jobs.ensure<FuncJob>(raw_alloc);
+    S.d_flat_raw = ad_ensure_pooled<FuncJob>(S.P.raw_flat_jobs, raw_alloc);
     S.d_keys_in  = S.P.keys_in.ensure<uint32_t>(raw_alloc);
     S.d_keys_out = S.P.keys_out.ensure<uint32_t>(raw_alloc);
     S.d_vals_in  = S.P.vals_in.ensure<uint32_t>(raw_alloc);
@@ -664,10 +743,28 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         gpu_prim::reduce_sum(S.P.cub_tmp, S.d_keys_in, d_sum_toks, S.total_funcs);
         uint32_t sum_toks = 0;
         CUDA_CHECK(cudaMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)S.total_funcs * 1536ULL + 8ULL * 1024 * 1024;
+        exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)S.total_funcs * 680ULL + 12ULL * 1024 * 1024;
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)S.total_funcs * 64ULL  + 4096ULL;
     }
-    uint64_t max_ir_cap = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (256ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
+    uint64_t max_ir_cap = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (224ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
+    {
+        size_t mfree = 0, mtotal = 0;
+        if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
+            size_t pool_free = 0;
+            cudaMemPool_t pool = nullptr;
+            if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool) {
+                uint64_t res = 0, used = 0;
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &res);
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used);
+                if (res > used) pool_free = (size_t)(res - used);
+            }
+            size_t avail = mfree + pool_free + S.P.ir_arena.cap;
+            if (avail > (768ULL << 20)) {
+                uint64_t safe_ops = (avail - (768ULL << 20)) / sizeof(IrOp);
+                if (safe_ops < max_ir_cap && safe_ops >= (16ULL << 20)) max_ir_cap = safe_ops;
+            }
+        }
+    }
     S.ir_arena_cap    = (exact_ir_need  < 4ULL * 1024 * 1024) ? (4u * 1024u * 1024u) :
                         ((exact_ir_need  > max_ir_cap) ? (uint32_t)max_ir_cap : (uint32_t)exact_ir_need);
     uint64_t est_code = (uint64_t)S.total_funcs * 4096ULL + 16ULL * 1024 * 1024;
@@ -676,7 +773,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     S.reloc_arena_cap = (exact_rel_need < 2ULL * 1024 * 1024) ? (2u * 1024u * 1024u) :
                         ((exact_rel_need > 16ULL * 1024 * 1024) ? (16u * 1024u * 1024u) : (uint32_t)exact_rel_need);
 
-    S.d_ir_arena = S.P.ir_arena.ensure<IrOp>(S.ir_arena_cap);
+    S.d_ir_arena = ad_ensure_pooled<IrOp>(S.P.ir_arena, S.ir_arena_cap);
     S.d_meta     = S.P.meta.ensure<IrFuncMeta>(job_alloc);
     CUDA_CHECK(cudaMemsetAsync(S.d_meta, 0, sizeof(IrFuncMeta) * job_alloc));
     CUDA_CHECK(cudaMemsetAsync(S.d_bumps, 0, sizeof(uint32_t) * 6));
@@ -704,7 +801,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     if (num_workers < 1) num_workers = 1;
     uint32_t scratch_cnt = (num_workers < PAR_MAX_FUNCS) ? PAR_MAX_FUNCS : num_workers;
     if (scratch_cnt & 1u) scratch_cnt++;
-    FuncScratch* d_scratches = S.P.scratches.ensure<FuncScratch>(scratch_cnt * parse_lpw);
+    FuncScratch* d_scratches = ad_ensure_pooled<FuncScratch>(S.P.scratches, scratch_cnt * parse_lpw);
     uint32_t* d_sm_heavy = S.P.sm_heavy.ensure<uint32_t>(264);
     CUDA_CHECK(cudaMemsetAsync(d_sm_heavy, 0, sizeof(uint32_t) * 264));
     uint32_t* d_heavy_armed = d_sm_heavy + 128;
@@ -732,8 +829,8 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         d_par_fallback = S.P.par_fallback.ensure<uint32_t>(fb_words + ds_words);
         d_def_static   = reinterpret_cast<DeferredLocalStaticInit*>(d_par_fallback + fb_words);
         if (enable_par_split) {
-            d_par_funcs  = S.P.par_funcs.ensure<ParFuncDesc>(PAR_MAX_FUNCS);
-            d_par_chunks = S.P.par_chunks.ensure<ParChunkResult>(max_par_chunks);
+            d_par_funcs  = ad_ensure_pooled<ParFuncDesc>(S.P.par_funcs, PAR_MAX_FUNCS);
+            d_par_chunks = ad_ensure_pooled<ParChunkResult>(S.P.par_chunks, max_par_chunks);
             d_solo_ids   = d_par_fallback + PAR_MAX_FUNCS;
             d_solo_toks  = d_par_fallback + PAR_MAX_FUNCS + SOLO_MAX_ITEMS;
         }
@@ -750,7 +847,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     uint32_t*   d_icf_fb      = nullptr;
     uint32_t*   d_icf_stats   = nullptr;
     if (S.enable_icf) {
-        d_icf_ht      = S.P.icf_ht.ensure<IcfHtEntry>(ICF_HT_CAP);
+        d_icf_ht      = ad_ensure_pooled<IcfHtEntry>(S.P.icf_ht, ICF_HT_CAP);
         d_icf_keys    = S.P.icf_keys.ensure<uint64_t>(job_alloc * 2u);
         S.d_icf_canon = S.P.icf_canon.ensure<uint32_t>(job_alloc);
         d_icf_has_dup = S.P.icf_has_dup.ensure<uint8_t>(job_alloc);
@@ -839,6 +936,14 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         if (enable_par_split) {
             uint32_t par_min_toks   = (S.total_funcs > 4000u) ? 4000u : 1000u;
             uint32_t par_min_region = (S.total_funcs > 4000u) ? 1200u : 650u;
+            if (const char* pmt = getenv("GPUCC_PAR_MIN_TOKS")) {
+                int v = atoi(pmt);
+                if (v >= 500 && v <= 16000) par_min_toks = (uint32_t)v;
+            }
+            if (const char* pmr = getenv("GPUCC_PAR_MIN_REGION")) {
+                int v = atoi(pmr);
+                if (v >= 200 && v <= 8000) par_min_region = (uint32_t)v;
+            }
             arch_d::launch_par_plan_splits(
                 S.ts, S.pch_ts, S.d_jobs, S.d_vals_out, cand_n, par_min_toks, par_min_region,
                 d_par_funcs, d_par_chunks, max_par_chunks, d_job_par_id, d_solo_ids, d_solo_toks,
@@ -878,7 +983,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         uint32_t main_blocks = (main_workers + 1u) >> 1;
         uint32_t need_sc = main_blocks * 2u * parse_lpw;
         if (need_sc > scratch_cnt * parse_lpw) {
-            d_scratches = S.P.scratches.ensure<FuncScratch>(need_sc);
+            d_scratches = ad_ensure_pooled<FuncScratch>(S.P.scratches, need_sc);
         }
         uint32_t max_solo_sms = (S.sm_cnt > 16u) ? 16u : (S.sm_cnt / 2u);
         if (const char* ss_env = getenv("GPUCC_SOLO_SMS")) {
@@ -1056,7 +1161,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     }
 }
 
-static void run_d2_d3_opt_and_lower(ArchDWaveState& S, CompileProfile& prof) {
+static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
     OptTraceRec* d_otr = S.tr ? S.P.opt_trace.ensure<OptTraceRec>(1) : nullptr;
     if (S.tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
 
@@ -1079,16 +1184,18 @@ static void run_d2_d3_opt_and_lower(ArchDWaveState& S, CompileProfile& prof) {
                 ot.s0_kclk, ot.s1_kclk, ot.s2_setjmp_kclk, ot.s2_cand_kclk, ot.s2_lea_kclk, ot.s2_rew_kclk, ot.s3_kclk);
         fflush(stderr);
     }
+}
 
+static void run_d3_lower_x86(ArchDWaveState& S, CompileProfile& prof) {
     uint32_t ir_used = 0;
     CUDA_CHECK(cudaMemcpy(&ir_used, S.d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (ir_used > S.ir_arena_cap) {
         fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, S.ir_arena_cap);
         ir_used = S.ir_arena_cap;
     }
-    uint32_t* d_ir_to_byte = S.P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
-    S.d_code_arena         = S.P.code_arena.ensure<uint8_t>(S.code_arena_cap);
-    S.d_reloc_arena        = S.P.reloc_arena.ensure<RelocRec>(S.reloc_arena_cap);
+    uint32_t* d_ir_to_byte = ad_ensure_pooled<uint32_t>(S.P.ir_to_byte, ir_used + 16);
+    S.d_code_arena         = ad_ensure_pooled<uint8_t>(S.P.code_arena, S.code_arena_cap);
+    S.d_reloc_arena        = ad_ensure_pooled<RelocRec>(S.P.reloc_arena, S.reloc_arena_cap);
 
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.total_funcs > 0) {
@@ -1106,6 +1213,7 @@ static void run_d2_d3_opt_and_lower(ArchDWaveState& S, CompileProfile& prof) {
     }
     CUDA_CHECK(cudaEventRecord(S.P.ev1));
     CUDA_CHECK(cudaEventSynchronize(S.P.ev1));
+    float fms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
     prof.gpu_x86_lower_ms = fms;
     {
@@ -1178,17 +1286,52 @@ static void collect_asm_fallback_packs(
                 S.ts.d_src, S.d_tus, S.d_envs, S.d_jobs, S.d_ir_arena, S.d_meta, S.num_tus,
                 d_mo, d_mf, d_ma, d_mp, d_ms, d_mm);
 
-            mini_pack.funcs.resize(tot.n_funcs);
-            mini_pack.aliases.resize(tot.n_aliases);
-            mini_pack.ops.resize(tot.n_ops);
-            mini_pack.strs.resize(tot.n_str_bytes);
-            mini_pack.asms.resize(tot.n_asm_bytes);
-            if (tot.n_funcs)     CUDA_CHECK(cudaMemcpyAsync(mini_pack.funcs.data(), d_mf, sizeof(host_asm::MiniFuncDesc) * tot.n_funcs, cudaMemcpyDeviceToHost));
-            if (tot.n_aliases)   CUDA_CHECK(cudaMemcpyAsync(mini_pack.aliases.data(), d_ma, sizeof(host_asm::MiniAliasDesc) * tot.n_aliases, cudaMemcpyDeviceToHost));
-            if (tot.n_ops)       CUDA_CHECK(cudaMemcpyAsync(mini_pack.ops.data(), d_mp, sizeof(IrOp) * tot.n_ops, cudaMemcpyDeviceToHost));
-            if (tot.n_str_bytes) CUDA_CHECK(cudaMemcpyAsync(mini_pack.strs.data(), d_ms, tot.n_str_bytes, cudaMemcpyDeviceToHost));
-            if (tot.n_asm_bytes) CUDA_CHECK(cudaMemcpyAsync(mini_pack.asms.data(), d_mm, tot.n_asm_bytes, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaStreamSynchronize(0));
+            size_t b_fn = sizeof(host_asm::MiniFuncDesc) * tot.n_funcs;
+            size_t b_al = sizeof(host_asm::MiniAliasDesc) * tot.n_aliases;
+            size_t b_op = sizeof(IrOp) * tot.n_ops;
+            size_t b_st = tot.n_str_bytes;
+            size_t b_as = tot.n_asm_bytes;
+            size_t b_tot = b_fn + b_al + b_op + b_st + b_as;
+            if (b_tot > s_mini_pinned_cap) {
+                if (s_mini_pinned) { cudaFreeHost(s_mini_pinned); s_mini_pinned = nullptr; s_mini_pinned_cap = 0; }
+                size_t want = (b_tot + (4ULL << 20)) & ~(size_t(4095));
+                if (cudaMallocHost(&s_mini_pinned, want) == cudaSuccess) s_mini_pinned_cap = want;
+            }
+            if (s_mini_pinned && b_tot <= s_mini_pinned_cap) {
+                uint8_t* p_fn = s_mini_pinned;
+                uint8_t* p_al = p_fn + b_fn;
+                uint8_t* p_op = p_al + b_al;
+                uint8_t* p_st = p_op + b_op;
+                uint8_t* p_as = p_st + b_st;
+                if (b_fn) CUDA_CHECK(cudaMemcpyAsync(p_fn, d_mf, b_fn, cudaMemcpyDeviceToHost));
+                if (b_al) CUDA_CHECK(cudaMemcpyAsync(p_al, d_ma, b_al, cudaMemcpyDeviceToHost));
+                if (b_op) CUDA_CHECK(cudaMemcpyAsync(p_op, d_mp, b_op, cudaMemcpyDeviceToHost));
+                if (b_st) CUDA_CHECK(cudaMemcpyAsync(p_st, d_ms, b_st, cudaMemcpyDeviceToHost));
+                if (b_as) CUDA_CHECK(cudaMemcpyAsync(p_as, d_mm, b_as, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaStreamSynchronize(0));
+                mini_pack.funcs.assign(reinterpret_cast<const host_asm::MiniFuncDesc*>(p_fn),
+                                       reinterpret_cast<const host_asm::MiniFuncDesc*>(p_fn) + tot.n_funcs);
+                mini_pack.aliases.assign(reinterpret_cast<const host_asm::MiniAliasDesc*>(p_al),
+                                         reinterpret_cast<const host_asm::MiniAliasDesc*>(p_al) + tot.n_aliases);
+                mini_pack.ops.assign(reinterpret_cast<const IrOp*>(p_op),
+                                     reinterpret_cast<const IrOp*>(p_op) + tot.n_ops);
+                mini_pack.strs.assign(reinterpret_cast<const char*>(p_st),
+                                      reinterpret_cast<const char*>(p_st) + tot.n_str_bytes);
+                mini_pack.asms.assign(reinterpret_cast<const char*>(p_as),
+                                      reinterpret_cast<const char*>(p_as) + tot.n_asm_bytes);
+            } else {
+                mini_pack.funcs.resize(tot.n_funcs);
+                mini_pack.aliases.resize(tot.n_aliases);
+                mini_pack.ops.resize(tot.n_ops);
+                mini_pack.strs.resize(tot.n_str_bytes);
+                mini_pack.asms.resize(tot.n_asm_bytes);
+                if (b_fn) CUDA_CHECK(cudaMemcpyAsync(mini_pack.funcs.data(), d_mf, b_fn, cudaMemcpyDeviceToHost));
+                if (b_al) CUDA_CHECK(cudaMemcpyAsync(mini_pack.aliases.data(), d_ma, b_al, cudaMemcpyDeviceToHost));
+                if (b_op) CUDA_CHECK(cudaMemcpyAsync(mini_pack.ops.data(), d_mp, b_op, cudaMemcpyDeviceToHost));
+                if (b_st) CUDA_CHECK(cudaMemcpyAsync(mini_pack.strs.data(), d_ms, b_st, cudaMemcpyDeviceToHost));
+                if (b_as) CUDA_CHECK(cudaMemcpyAsync(mini_pack.asms.data(), d_mm, b_as, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaStreamSynchronize(0));
+            }
         }
     }
     if (S.tr && (!mini_tus.empty() || !full_asm_tus.empty())) {
@@ -1199,8 +1342,16 @@ static void collect_asm_fallback_packs(
 
     if (!full_asm_tus.empty()) {
         if (S.pch && S.pch->pch_ts.src_size > 0 && S.pch->pch_ts.d_src) {
-            lazy_pch_src = std::make_shared<std::vector<char>>(S.pch->pch_ts.src_size + 16);
-            CUDA_CHECK(cudaMemcpy(lazy_pch_src->data(), S.pch->pch_ts.d_src, S.pch->pch_ts.src_size, cudaMemcpyDeviceToHost));
+            if (s_cached_pch_src && s_cached_pch_dptr == S.pch->pch_ts.d_src &&
+                s_cached_pch_sz == S.pch->pch_ts.src_size) {
+                lazy_pch_src = s_cached_pch_src;
+            } else {
+                lazy_pch_src = std::make_shared<std::vector<char>>(S.pch->pch_ts.src_size + 16);
+                CUDA_CHECK(cudaMemcpy(lazy_pch_src->data(), S.pch->pch_ts.d_src, S.pch->pch_ts.src_size, cudaMemcpyDeviceToHost));
+                s_cached_pch_src  = lazy_pch_src;
+                s_cached_pch_dptr = S.pch->pch_ts.d_src;
+                s_cached_pch_sz   = S.pch->pch_ts.src_size;
+            }
         }
         std::vector<TuDesc> h_tus_post(S.num_tus);
         CUDA_CHECK(cudaMemcpy(h_tus_post.data(), S.d_tus, sizeof(TuDesc) * S.num_tus, cudaMemcpyDeviceToHost));
@@ -1275,7 +1426,9 @@ static void run_d4_emit_elf_and_d2h(
     CompiledObjResult& out,
     host_asm::MiniGasWavePack& mini_pack,
     std::vector<host_asm::TuAsmInput>& full_asm_inputs,
-    std::shared_ptr<std::vector<char>>& lazy_pch_src)
+    std::shared_ptr<std::vector<char>>& lazy_pch_src,
+    std::shared_ptr<arch_d::PreAssembledMiniWave> pre_asm,
+    BackendOpts* bopt)
 {
     ElfOutputDesc* d_elf_out  = S.P.elf_out.ensure<ElfOutputDesc>(S.num_tus);
     uint32_t*      d_elf_szs  = S.P.elf_szs.ensure<uint32_t>(S.num_tus + 1);
@@ -1289,12 +1442,12 @@ static void run_d4_emit_elf_and_d2h(
     }
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.tr) CUDA_CHECK(cudaEventRecord(ee_0));
-    arch_d::launch_elf_layout_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.total_funcs, S.ts.d_src, d_elf_out, d_elf_szs);
+    arch_d::launch_elf_layout_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.total_funcs, S.d_reloc_arena, S.ts.d_src, d_elf_out, d_elf_szs);
     if (S.tr) CUDA_CHECK(cudaEventRecord(ee_1));
     gpu_prim::exclusive_sum(S.P.cub_tmp, d_elf_szs, d_elf_offs, S.num_tus + 1);
     uint32_t total_elf_bytes = 0;
     CUDA_CHECK(cudaMemcpy(&total_elf_bytes, d_elf_offs + S.num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    uint8_t* d_elf_buf = S.P.elf_buf.ensure<uint8_t>(total_elf_bytes + 64);
+    uint8_t* d_elf_buf = ad_ensure_pooled<uint8_t>(S.P.elf_buf, total_elf_bytes + 64);
     if (total_elf_bytes > 0u) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     if (S.tr) CUDA_CHECK(cudaEventRecord(ee_2));
     arch_d::launch_elf_emit_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.d_code_arena, S.d_reloc_arena,
@@ -1322,13 +1475,207 @@ static void run_d4_emit_elf_and_d2h(
     }
 
     auto td0 = std::chrono::high_resolution_clock::now();
-    if (out.ensure_pinned_ready) out.ensure_pinned_ready(out.pinned_buf, out.pinned_cap);
     std::vector<ElfOutputDesc> h_elf_out(S.num_tus);
     out.tu_off.resize(S.num_tus);
     out.tu_size.resize(S.num_tus);
     out.tu_text_size.resize(S.num_tus);
     out.total_bytes = total_elf_bytes;
     CUDA_CHECK(cudaMemcpy(h_elf_out.data(), d_elf_out, sizeof(ElfOutputDesc) * S.num_tus, cudaMemcpyDeviceToHost));
+
+    uint64_t code_sum = 0;
+    for (uint32_t i = 0; i < S.num_tus; i++) {
+        out.tu_off[i] = h_elf_out[i].out_off;
+        out.tu_size[i] = h_elf_out[i].out_size;
+        out.tu_text_size[i] = h_elf_out[i].text_size;
+        code_sum += h_elf_out[i].text_size;
+    }
+    prof.total_code_bytes = code_sum;
+
+    // Zero-D2H In-VRAM Compile->Link fast path:
+    // Pure-GPU TUs NEVER get copied D2H! Copy their d_elf_buf slice D2D into VramLinkArena,
+    // and D2H ONLY the Mini-GAS TU slices (into reusable pinned host memory) for parallel RAM finalization.
+    if (bopt && bopt->vram_link_arena) {
+        VramLinkArena* arena = bopt->vram_link_arena;
+        const auto& mp_ref = pre_asm ? arch_d::get_preassembled_mini_pack(*pre_asm) : mini_pack;
+        std::vector<uint8_t> tu_mode(S.num_tus, 0u);
+        for (const auto& sl : mp_ref.tus) tu_mode[sl.tu_id] = 1u;
+        for (const auto& fi : full_asm_inputs) tu_mode[fi.tu_id] = 2u;
+
+        // Direct single-DMA pinned host mirror fast path for single-wave kernel links:
+        // Eliminates 64 MB VRAM slab cudaFree/cudaMalloc, D2D copy, 900+ scattered Mini-GAS
+        // cudaMemcpyAsync calls, and the second D2H copy in run_gpu_kernel_link_impl.
+        const bool single_wave_klink = arena->skip_hybrid_h2d &&
+                                       bopt->input_names &&
+                                       (S.num_tus == bopt->input_names->size());
+        if (single_wave_klink) {
+            uint8_t* pin_all = nullptr;
+            std::vector<uint8_t> fallback_all;
+            if (total_elf_bytes > 0u) {
+                pin_all = arena->ensure_pinned_host(total_elf_bytes);
+                if (pin_all) {
+                    CUDA_CHECK(cudaMemcpy(pin_all, d_elf_buf, total_elf_bytes, cudaMemcpyDeviceToHost));
+                } else {
+                    fallback_all.resize(total_elf_bytes);
+                    CUDA_CHECK(cudaMemcpy(fallback_all.data(), d_elf_buf, total_elf_bytes, cudaMemcpyDeviceToHost));
+                }
+            }
+            const uint8_t* host_base = pin_all ? pin_all : (fallback_all.empty() ? nullptr : fallback_all.data());
+            uint32_t n_pure = 0u;
+            for (uint32_t i = 0; i < S.num_tus; i++) {
+                if (tu_mode[i] != 0u) continue;
+                n_pure++;
+                uint32_t orig_idx = bopt->wave_orig_indices ? bopt->wave_orig_indices[i] : i;
+                if (orig_idx >= arena->compiled_tu_objs.size()) {
+                    arena->compiled_tu_objs.resize(orig_idx + 1);
+                }
+                VramObjDesc& desc = arena->compiled_tu_objs[orig_idx];
+                desc.tu_index = orig_idx;
+                desc.origin   = 0u;
+                desc.size     = h_elf_out[i].out_size;
+                desc.d_ptr    = nullptr;
+                desc.h_ptr    = (desc.size > 0u && host_base) ? (host_base + h_elf_out[i].out_off) : nullptr;
+                if (orig_idx < bopt->input_names->size()) {
+                    desc.name = (*bopt->input_names)[orig_idx];
+                    desc.obj_basename = fast_stem(desc.name) + ".o";
+                }
+            }
+            arena->pure_gpu_tus += n_pure;
+            if (!pin_all && !fallback_all.empty()) {
+                arena->host_slabs.push_back(std::move(fallback_all));
+            }
+            if (!mp_ref.tus.empty() || !full_asm_inputs.empty()) {
+                size_t mini_bytes = 0;
+                for (const auto& sl : mp_ref.tus) mini_bytes += h_elf_out[sl.tu_id].out_size;
+                arena->hybrid_d2h_bytes += mini_bytes;
+                std::vector<uint8_t> empty_mini_buf;
+                std::vector<uint32_t> tu_off_copy = out.tu_off;
+                arch_d::attach_hybrid_ram_finalizer(
+                    out, S.num_tus,
+                    host_base, std::move(empty_mini_buf), std::move(tu_off_copy), out.tu_size,
+                    bopt->wave_orig_indices,
+                    std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src),
+                    std::move(pre_asm));
+            }
+            auto td1 = std::chrono::high_resolution_clock::now();
+            prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+            return;
+        }
+
+        // 1) Pure-GPU TUs: single contiguous Device-to-Device copy into VramLinkArena (0 bytes D2H!)
+        uint32_t min_pure_off = UINT32_MAX;
+        uint32_t max_pure_end = 0u;
+        uint32_t n_pure = 0u;
+        for (uint32_t i = 0; i < S.num_tus; i++) {
+            if (tu_mode[i] != 0u) continue;
+            n_pure++;
+            uint32_t sz = h_elf_out[i].out_size;
+            if (sz > 0u) {
+                if (h_elf_out[i].out_off < min_pure_off) min_pure_off = h_elf_out[i].out_off;
+                uint32_t end = h_elf_out[i].out_off + sz;
+                if (end > max_pure_end) max_pure_end = end;
+            }
+        }
+
+        uint8_t* d_pure_dst = nullptr;
+        size_t pure_span = 0;
+        if (n_pure > 0u && max_pure_end > min_pure_off) {
+            auto td2d0 = std::chrono::high_resolution_clock::now();
+            pure_span = (size_t)(max_pure_end - min_pure_off);
+            d_pure_dst = arena->append_d2d(d_elf_buf + min_pure_off, pure_span, 16);
+            auto td2d1 = std::chrono::high_resolution_clock::now();
+            arena->vram_d2d_ms += std::chrono::duration<double, std::milli>(td2d1 - td2d0).count();
+            arena->d2d_bytes += pure_span;
+        }
+        arena->pure_gpu_tus += n_pure;
+
+        for (uint32_t i = 0; i < S.num_tus; i++) {
+            if (tu_mode[i] != 0u) continue;
+            uint32_t orig_idx = bopt->wave_orig_indices ? bopt->wave_orig_indices[i] : i;
+            if (orig_idx >= arena->compiled_tu_objs.size()) {
+                arena->compiled_tu_objs.resize(orig_idx + 1);
+            }
+            VramObjDesc& desc = arena->compiled_tu_objs[orig_idx];
+            desc.tu_index = orig_idx;
+            desc.origin   = 0u;
+            desc.size     = h_elf_out[i].out_size;
+            desc.d_ptr    = (desc.size > 0u && d_pure_dst)
+                                ? (d_pure_dst + (h_elf_out[i].out_off - min_pure_off))
+                                : nullptr;
+            if (bopt->input_names && orig_idx < bopt->input_names->size()) {
+                desc.name = (*bopt->input_names)[orig_idx];
+                desc.obj_basename = fast_stem(desc.name) + ".o";
+            }
+        }
+
+        // 2) Hybrid Mini-GAS / Full-GAS TUs: selective D2H ONLY for Mini-GAS slices into pinned memory!
+        if (!mp_ref.tus.empty() || !full_asm_inputs.empty()) {
+            size_t mini_d2h_bytes = 0;
+            std::vector<uint32_t> mini_local_off(S.num_tus, 0u);
+            for (const auto& sl : mp_ref.tus) {
+                mini_local_off[sl.tu_id] = (uint32_t)mini_d2h_bytes;
+                mini_d2h_bytes += h_elf_out[sl.tu_id].out_size;
+            }
+            uint8_t* pin_mini = nullptr;
+            std::vector<uint8_t> mini_base_buf;
+            if (mini_d2h_bytes > 0) {
+                uint32_t sl_idx = (S.num_tus >= 1000u) ? 0u : ((s_wide_pinned_slot++) & 1u);
+                if (mini_d2h_bytes > s_wide_pinned_cap[sl_idx]) {
+                    if (s_wide_pinned[sl_idx]) {
+                        cudaFreeHost(s_wide_pinned[sl_idx]);
+                        s_wide_pinned[sl_idx] = nullptr;
+                        s_wide_pinned_cap[sl_idx] = 0;
+                    }
+                    size_t want = (mini_d2h_bytes + (8ULL << 20)) & ~(size_t(4095));
+                    if (cudaMallocHost(&s_wide_pinned[sl_idx], want) == cudaSuccess) {
+                        s_wide_pinned_cap[sl_idx] = want;
+                    }
+                }
+                if (s_wide_pinned[sl_idx] && mini_d2h_bytes <= s_wide_pinned_cap[sl_idx]) {
+                    pin_mini = s_wide_pinned[sl_idx];
+                } else {
+                    mini_base_buf.resize(mini_d2h_bytes);
+                }
+                uint8_t* dst_base = pin_mini ? pin_mini : mini_base_buf.data();
+                for (const auto& sl : mp_ref.tus) {
+                    uint32_t sz = h_elf_out[sl.tu_id].out_size;
+                    if (sz > 0u) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            dst_base + mini_local_off[sl.tu_id],
+                            d_elf_buf + h_elf_out[sl.tu_id].out_off,
+                            sz, cudaMemcpyDeviceToHost));
+                    }
+                }
+                CUDA_CHECK(cudaStreamSynchronize(0));
+            }
+            arena->hybrid_d2h_bytes += mini_d2h_bytes;
+            arch_d::attach_hybrid_ram_finalizer(
+                out, S.num_tus,
+                pin_mini, std::move(mini_base_buf), std::move(mini_local_off), out.tu_size,
+                bopt->wave_orig_indices,
+                std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src),
+                std::move(pre_asm));
+        }
+
+        auto td1 = std::chrono::high_resolution_clock::now();
+        prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        return;
+    }
+
+    if (out.ensure_pinned_ready) out.ensure_pinned_ready(out.pinned_buf, out.pinned_cap);
+    if (out.pinned_buf && total_elf_bytes > out.pinned_cap) {
+        uint32_t sl = (S.num_tus >= 1000u) ? 0u : ((s_wide_pinned_slot++) & 1u);
+        if (total_elf_bytes > s_wide_pinned_cap[sl]) {
+            if (s_wide_pinned[sl]) { cudaFreeHost(s_wide_pinned[sl]); s_wide_pinned[sl] = nullptr; s_wide_pinned_cap[sl] = 0; }
+            size_t want = ((size_t)total_elf_bytes + (16ULL << 20)) & ~(size_t(4095));
+            if (cudaMallocHost(&s_wide_pinned[sl], want) == cudaSuccess) {
+                s_wide_pinned_cap[sl] = want;
+            }
+        }
+        if (s_wide_pinned[sl] && total_elf_bytes <= s_wide_pinned_cap[sl]) {
+            out.pinned_buf = s_wide_pinned[sl];
+            out.pinned_cap = s_wide_pinned_cap[sl];
+        }
+    }
     bool used_pinned = (out.pinned_buf && total_elf_bytes > 0 && total_elf_bytes <= out.pinned_cap);
     if (total_elf_bytes > 0) {
         if (used_pinned) {
@@ -1341,19 +1688,11 @@ static void run_d4_emit_elf_and_d2h(
     auto td1 = std::chrono::high_resolution_clock::now();
     prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 
-    uint64_t code_sum = 0;
-    for (uint32_t i = 0; i < S.num_tus; i++) {
-        out.tu_off[i] = h_elf_out[i].out_off;
-        out.tu_size[i] = h_elf_out[i].out_size;
-        out.tu_text_size[i] = h_elf_out[i].text_size;
-        code_sum += h_elf_out[i].text_size;
-    }
-    if (!mini_pack.tus.empty() || !full_asm_inputs.empty()) {
+    if (pre_asm || !mini_pack.tus.empty() || !full_asm_inputs.empty()) {
         arch_d::attach_hybrid_finalizer(
             out, S.num_tus, used_pinned,
-            std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src));
+            std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src), std::move(pre_asm));
     }
-    prof.total_code_bytes = code_sum;
 }
 
 } // namespace
@@ -1383,6 +1722,15 @@ void gpu_run_backend_arch_d(
     init_tu_envs(S);
     run_d0_decl_pass(S, prof, out);
     run_d0_bfs_classify_sort(S, prof);
+    if (S.num_tus >= 650u) {
+        ad_release_pooled(S.P.raw_jobs);
+        ad_release_pooled(S.P.deferred_decls);
+        ad_release_pooled(S.P.deferred_structs);
+        ad_release_pooled(S.P.slow_structs);
+        ad_release_pooled(S.P.pend_a);
+        ad_release_pooled(S.P.pend_b);
+        ad_release_pooled(S.P.decl_scratches);
+    }
     run_d1_parse_to_ir(S, prof);
 
     if (bopt && bopt->diag.d_cnt) {
@@ -1408,17 +1756,49 @@ void gpu_run_backend_arch_d(
         return;
     }
 
-    run_d2_d3_opt_and_lower(S, prof);
+    if (S.num_tus >= 650u) {
+        ad_release_pooled(S.P.fields);
+        ad_release_pooled(S.P.params);
+        ad_release_pooled(S.P.scratches);
+        ad_release_pooled(S.P.raw_flat_jobs);
+        ad_release_pooled(S.P.par_funcs);
+        ad_release_pooled(S.P.par_chunks);
+        ad_release_pooled(S.P.icf_ht);
+    }
+    run_d2_opt_regalloc(S, prof);
 
     if (bopt && (bopt->dump_ir || bopt->verify_ir)) {
+        run_d3_lower_x86(S, prof);
         run_ir_dump_and_verify(S, *bopt);
         if (bopt->verify_failed || bopt->skip_elf) return;
+        host_asm::MiniGasWavePack mini_pack;
+        std::vector<host_asm::TuAsmInput> full_asm_inputs;
+        std::shared_ptr<std::vector<char>> lazy_pch_src;
+        collect_asm_fallback_packs(S, mini_pack, full_asm_inputs, lazy_pch_src);
+        run_d4_emit_elf_and_d2h(S, prof, out, mini_pack, full_asm_inputs, lazy_pch_src, nullptr, bopt);
+    } else {
+        // Pack inline-asm functions RIGHT AFTER OptRA and launch host assembly workers CONCURRENTLY
+        // with GPU x86 Lowering + ELF Emission + D2H (~22ms overlapped for free!).
+        host_asm::MiniGasWavePack mini_pack;
+        std::vector<host_asm::TuAsmInput> full_asm_inputs;
+        std::shared_ptr<std::vector<char>> lazy_pch_src;
+        collect_asm_fallback_packs(S, mini_pack, full_asm_inputs, lazy_pch_src);
+        if (S.num_tus >= 650u) ad_release_pooled(S.P.asm_text);
+        std::shared_ptr<arch_d::PreAssembledMiniWave> pre_asm;
+        if (!mini_pack.tus.empty()) {
+            pre_asm = arch_d::start_preassemble_mini_pack(std::move(mini_pack));
+        }
+        run_d3_lower_x86(S, prof);
+        run_d4_emit_elf_and_d2h(S, prof, out, mini_pack, full_asm_inputs, lazy_pch_src, std::move(pre_asm), bopt);
     }
 
-    host_asm::MiniGasWavePack mini_pack;
-    std::vector<host_asm::TuAsmInput> full_asm_inputs;
-    std::shared_ptr<std::vector<char>> lazy_pch_src;
-    collect_asm_fallback_packs(S, mini_pack, full_asm_inputs, lazy_pch_src);
-
-    run_d4_emit_elf_and_d2h(S, prof, out, mini_pack, full_asm_inputs, lazy_pch_src);
+    // On wide single/dual waves (>= 650 TUs), release large ephemeral codegen/ELF arenas after D2H
+    // so the next warm-daemon wave's PP transient scratch fits cleanly without OOM on 24 GB GPUs.
+    if (S.num_tus >= 650u) {
+        ad_release_pooled(S.P.ir_arena);
+        ad_release_pooled(S.P.ir_to_byte);
+        ad_release_pooled(S.P.code_arena);
+        ad_release_pooled(S.P.reloc_arena);
+        ad_release_pooled(S.P.elf_buf);
+    }
 }

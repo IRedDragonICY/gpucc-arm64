@@ -1,0 +1,33 @@
+{
+  "description": "Cross-compiler linking of gcc -c -fPIC -fno-plt (GOTPCRELX/REX_GOTPCRELX) with target -c object",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "gcc",
+      "src": "gcc_got.c",
+      "out": "gcc_got.o",
+      "flags": [
+        "-fPIC",
+        "-fno-plt"
+      ]
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "target_tu.c",
+      "out": "target_tu.o",
+      "flags": []
+    }
+  ],
+  "link": {
+    "args": [
+      "gcc_got.o",
+      "target_tu.o",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/07_gotpcrel_cross_compiler",
+  "category": "relocs",
+  "kind": "positive"
+}

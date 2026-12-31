@@ -1,0 +1,14 @@
+{
+  "description": "R_X86_64_64 pointer relocations with positive (+20/+36) and negative (-8/-4) addends",
+  "link": {
+    "args": [
+      "arr.c",
+      "ptrs.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/04_abs64_addends",
+  "category": "relocs",
+  "kind": "positive"
+}

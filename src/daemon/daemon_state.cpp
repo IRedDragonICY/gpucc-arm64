@@ -10,6 +10,8 @@ void DaemonState::invalidate_vram_caches() {
         cached_pch_sig_lo = 0;
         cached_pch_sig_hi = 0;
     }
+    link_arena.release_all();
+    link_cache.release_all();
 }
 
 void DaemonState::init_once() {
@@ -20,6 +22,8 @@ void DaemonState::init_once() {
     h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
     CUDA_CHECK(cudaMallocHost(&h_pinned[0], h_pinned_cap));
     CUDA_CHECK(cudaMallocHost(&h_pinned[1], h_pinned_cap));
+    // Pre-size default VramLinkArena slab for multi-wave daemon builds (lazy allocated on first link)
+    link_arena.default_slab_bytes = high_vram ? (128ULL * 1024 * 1024) : (32ULL * 1024 * 1024);
     // Pre-allocate pinned host upload buffer (64MB) for 24 GB/s VFS H2D
     vfs_cache.ensure_pinned_upload(64ULL * 1024 * 1024);
     // Pre-warm host VFS thread pool

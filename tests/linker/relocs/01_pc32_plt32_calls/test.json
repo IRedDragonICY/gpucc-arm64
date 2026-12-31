@@ -1,0 +1,15 @@
+{
+  "description": "Cross-TU R_X86_64_PC32 and PLT32 function calls and RIP-relative global accesses",
+  "link": {
+    "args": [
+      "a.c",
+      "b.c",
+      "c.c",
+      "main.c"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "relocs/01_pc32_plt32_calls",
+  "category": "relocs",
+  "kind": "positive"
+}

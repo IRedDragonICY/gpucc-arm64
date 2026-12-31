@@ -1,0 +1,36 @@
+{
+  "description": "/DISCARD/ eliminates matching input sections, verified absent via readelf -S",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "tu.c",
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true,
+    "section_absent": [
+      ".discard_me",
+      ".discard_me.extra"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "scripts/06_discard_sections",
+  "category": "scripts",
+  "kind": "positive"
+}

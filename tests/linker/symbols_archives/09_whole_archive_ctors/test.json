@@ -1,0 +1,44 @@
+{
+  "description": "--whole-archive / --no-whole-archive forces inclusion of unreferenced archive constructor members",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "reg1.c",
+      "out": "reg1.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "reg2.c",
+      "out": "reg2.o",
+      "flags": []
+    },
+    {
+      "op": "archive",
+      "out": "libreg.a",
+      "members": [
+        "reg1.o",
+        "reg2.o"
+      ],
+      "thin": false
+    }
+  ],
+  "link": {
+    "args": [
+      "main.c",
+      {
+        "flag": "whole-archive"
+      },
+      "libreg.a",
+      {
+        "flag": "no-whole-archive"
+      }
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/09_whole_archive_ctors",
+  "category": "symbols_archives",
+  "kind": "positive"
+}

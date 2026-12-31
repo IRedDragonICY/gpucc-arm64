@@ -1,0 +1,31 @@
+{
+  "description": "Linker script expression evaluator (+, *, &, |, <<, ALIGN(x,a), DEFINED(), ternary)",
+  "cflags": [
+    "-fno-pie",
+    "-ffreestanding",
+    "-fno-stack-protector"
+  ],
+  "link": {
+    "args": [
+      {
+        "flag": "nostdlib"
+      },
+      {
+        "flag": "no-pie"
+      },
+      {
+        "script": "script.lds"
+      },
+      "entry.c"
+    ]
+  },
+  "elf_checks": {
+    "require_et_exec": true,
+    "require_no_interp": true,
+    "forbid_static_rela": true
+  },
+  "expected_exit": 0,
+  "name": "scripts/08_script_expr_arithmetic",
+  "category": "scripts",
+  "kind": "positive"
+}

@@ -29,6 +29,8 @@ __device__ inline void skip_c23_attrs_only(
                     flags |= SF_USED;
                 } else if (h == H_WEAK || h == H_PWEAK) {
                     flags |= SF_WEAK;
+                } else if (attr && (h == H_TRANSP_UNION || h == H_PTRANSP_UNION)) {
+                    attr->is_transparent_union = 1;
                 } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
                            i + 2 < end_a && cur.ts->d_kind[i + 1] == TK_LPAREN) {
                     if (cur.ts->d_kind[i + 2] == TK_INT && i + 3 < end_a && cur.ts->d_kind[i + 3] == TK_RPAREN) {
@@ -343,57 +345,67 @@ __device__ inline void check_struct_fields_diag_dev(
     bool is_union, bool check_incomplete)
 {
     if (!env.diags || !fields || nf == 0u) return;
+    uint64_t seen_bloom = 0ULL;
+    bool any_anon = false;
     for (uint32_t i = 0u; i < nf; i++) {
         const FieldRec& fi = fields[i];
         // 1. Duplicate named field check (including names promoted from earlier anonymous structs/unions)
         if (!fi.is_anon && fi.name_len > 0u) {
-            const char* nmi = tu_str_ptr(env, src, fi.name_off);
-            bool dup = false;
-            for (uint32_t j = 0u; j < i; j++) {
-                const FieldRec& fj = fields[j];
-                if (!fj.is_anon && fj.name_hash == fi.name_hash && fj.name_len == fi.name_len &&
-                    dev_streq(tu_str_ptr(env, src, fj.name_off), fj.name_len, nmi, fi.name_len)) {
-                    dup = true; break;
-                }
-                if (fj.is_anon && fj.type_id < env.max_types &&
-                    (env.types[fj.type_id].kind == TY_STRUCT || env.types[fj.type_id].kind == TY_UNION)) {
-                    FieldRec tmp_f{}; uint32_t tmp_ex = 0u;
-                    if (tu_find_field(env, src, fj.type_id, fi.name_hash, nmi, fi.name_len, tmp_f, tmp_ex)) {
+            uint64_t bm = (1ULL << (fi.name_hash & 63u)) | (1ULL << ((fi.name_hash >> 6) & 63u));
+            if (any_anon || (seen_bloom & bm) == bm) {
+                const char* nmi = tu_str_ptr(env, src, fi.name_off);
+                bool dup = false;
+                for (uint32_t j = 0u; j < i; j++) {
+                    const FieldRec& fj = fields[j];
+                    if (!fj.is_anon && fj.name_hash == fi.name_hash && fj.name_len == fi.name_len &&
+                        dev_streq(tu_str_ptr(env, src, fj.name_off), fj.name_len, nmi, fi.name_len)) {
                         dup = true; break;
                     }
+                    if (fj.is_anon && fj.type_id < env.max_types &&
+                        (env.types[fj.type_id].kind == TY_STRUCT || env.types[fj.type_id].kind == TY_UNION)) {
+                        FieldRec tmp_f{}; uint32_t tmp_ex = 0u;
+                        if (tu_find_field(env, src, fj.type_id, fi.name_hash, nmi, fi.name_len, tmp_f, tmp_ex)) {
+                            dup = true; break;
+                        }
+                    }
+                }
+                if (dup) {
+                    tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, fi.name_off, fi.name_len,
+                                       "duplicate member '", nmi, fi.name_len, "'");
                 }
             }
-            if (dup) {
-                tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, fi.name_off, fi.name_len,
-                                   "duplicate member '", nmi, fi.name_len, "'");
-            }
+            seen_bloom |= bm;
         } else if (fi.is_anon && fi.type_id < env.max_types &&
                    (env.types[fi.type_id].kind == TY_STRUCT || env.types[fi.type_id].kind == TY_UNION)) {
             const TypeRec& at = env.types[fi.type_id];
             for (uint32_t k = 0u; k < at.members_count && at.members_start + k < env.max_fields; k++) {
                 const FieldRec& af = env.fields[at.members_start + k];
                 if (af.is_anon || af.name_len == 0u) continue;
-                const char* anm = tu_str_ptr(env, src, af.name_off);
-                bool dup = false;
-                for (uint32_t j = 0u; j < i; j++) {
-                    const FieldRec& fj = fields[j];
-                    if (!fj.is_anon && fj.name_hash == af.name_hash && fj.name_len == af.name_len &&
-                        dev_streq(tu_str_ptr(env, src, fj.name_off), fj.name_len, anm, af.name_len)) {
-                        dup = true; break;
-                    }
-                    if (fj.is_anon && fj.type_id < env.max_types &&
-                        (env.types[fj.type_id].kind == TY_STRUCT || env.types[fj.type_id].kind == TY_UNION)) {
-                        FieldRec tmp_f{}; uint32_t tmp_ex = 0u;
-                        if (tu_find_field(env, src, fj.type_id, af.name_hash, anm, af.name_len, tmp_f, tmp_ex)) {
+                uint64_t abm = (1ULL << (af.name_hash & 63u)) | (1ULL << ((af.name_hash >> 6) & 63u));
+                if (any_anon || (seen_bloom & abm) == abm) {
+                    const char* anm = tu_str_ptr(env, src, af.name_off);
+                    bool dup = false;
+                    for (uint32_t j = 0u; j < i; j++) {
+                        const FieldRec& fj = fields[j];
+                        if (!fj.is_anon && fj.name_hash == af.name_hash && fj.name_len == af.name_len &&
+                            dev_streq(tu_str_ptr(env, src, fj.name_off), fj.name_len, anm, af.name_len)) {
                             dup = true; break;
                         }
+                        if (fj.is_anon && fj.type_id < env.max_types &&
+                            (env.types[fj.type_id].kind == TY_STRUCT || env.types[fj.type_id].kind == TY_UNION)) {
+                            FieldRec tmp_f{}; uint32_t tmp_ex = 0u;
+                            if (tu_find_field(env, src, fj.type_id, af.name_hash, anm, af.name_len, tmp_f, tmp_ex)) {
+                                dup = true; break;
+                            }
+                        }
+                    }
+                    if (dup) {
+                        tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, af.name_off, af.name_len,
+                                           "duplicate member '", anm, af.name_len, "'");
                     }
                 }
-                if (dup) {
-                    tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, af.name_off, af.name_len,
-                                       "duplicate member '", anm, af.name_len, "'");
-                }
             }
+            any_anon = true;
         }
 
         // 2. Incomplete member type check (C99 §6.7.2.1)
@@ -1189,16 +1201,8 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                     uint32_t ttid = 0;
                     if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) {
                         if (ro_tags) return false;
-                        TypeRec tr{};
-                        tr.kind = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
-                        tr.is_complete = (pk == TK_ENUM) ? 1 : 0;
-                        tr.align = (pk == TK_ENUM) ? 4 : 1;
-                        tr.size  = (pk == TK_ENUM) ? 4 : 0;
-                        ttid = tu_alloc_type(env, tr);
-                        SymRec sr{};
-                        sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
-                        sr.type_id = ttid; sr.kind = SYM_TAG; sr.is_defined = (pk == TK_ENUM) ? 1 : 0;
-                        tu_add_sym(env, env.tag_hash, sr);
+                        uint8_t tk_k = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
+                        ttid = tu_get_or_add_tag_tid(env, src, th, to, tl, tk_k);
                     }
                     ctid = ttid;
                     p += 2u;
@@ -1625,31 +1629,26 @@ __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint3
     return false;
 }
 
-static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth) {
+static __device__ __noinline__ uint32_t parse_struct_or_union(
+    TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth,
+    const LocalTypedefTable* ltabs = nullptr) {
     cur.pos++; // consume 'struct' or 'union'
     uint16_t sflags = outer_flags, salign = 0;
+    DeclAttrInfo sattr{};
     {
         uint8_t ak = cur.kind();
         if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM || is_c23_attr(cur)) {
-            skip_all_attrs(cur, env, sflags, salign);
+            skip_all_attrs(cur, env, sflags, salign, nullptr, nullptr, &sattr);
         }
     }
 
+    uint32_t pch_tag = (cur.src == env.pch_src && env.pch_src != env.wave_src) ? 0x40000000u : 0u;
     uint32_t tid = 0;
     if (cur.kind() == TK_IDENT) {
         uint64_t h = cur.tok_val();
         uint32_t off = cur.tok_off(), len = cur.tok_len();
         cur.pos++;
-        if (!tu_lookup_tag_tid(env, cur.src, h, cur.src + off, len, tid)) {
-            TypeRec tr{};
-            tr.kind = is_union ? TY_UNION : TY_STRUCT;
-            tr.is_complete = 0; tr.align = 1; tr.size = 0;
-            tid = tu_alloc_type(env, tr);
-            SymRec sr{};
-            sr.name_hash = h; sr.name_off = off; sr.name_len = len;
-            sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = 0;
-            tu_add_sym(env, env.tag_hash, sr);
-        }
+        tid = tu_get_or_add_tag_tid(env, cur.src, h, off, len, is_union ? TY_UNION : TY_STRUCT);
     } else {
         TypeRec tr{};
         tr.kind = is_union ? TY_UNION : TY_STRUCT;
@@ -1661,7 +1660,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
 
     // Defer top-level struct/union definitions (including anonymous nested structs/unions & builtin sizeof!) to parallel Phase 3B-Struct!
     DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
-    if (depth <= 1 && env.single_threaded && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
+    if (depth <= 1 && !sattr.is_transparent_union && env.single_threaded && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
         !env.types[tid].is_complete && env.types[tid].base == 0) {
         uint32_t lb = cur.pos;
         uint32_t rb = (cur.ts->d_match && cur.ts->d_match[lb] != UINT32_MAX && cur.ts->d_match[lb] < cur.end)
@@ -1696,8 +1695,9 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     cur.pos = rb + 1u;
                     uint8_t ak = cur.kind();
                     if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM || is_c23_attr(cur)) {
-                        skip_all_attrs(cur, env, sflags, salign);
+                        skip_all_attrs(cur, env, sflags, salign, nullptr, nullptr, &sattr);
                     }
+                    if (is_union && sattr.is_transparent_union) env.types[tid].is_variadic = 1;
                     ds->deferred_structs[ds_idx] = {
                         ds->cur_tu_id, tid, lb, rb, sflags, salign,
                         is_union ? (uint8_t)1 : (uint8_t)0, 0, 0, env.pack_align
@@ -1881,7 +1881,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
         }
         uint16_t ff = 0, fa = 0;
         uint32_t spec_s = cur.pos;
-        uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, depth + 1);
+        uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, depth + 1, ltabs);
         uint8_t spec_cm = (uint8_t)(scan_spec_base_td_cm(*cur.ts, env, spec_s, cur.pos) | ((ff & SF_CONST) ? 1u : 0u));
         if (cur.match(TK_SEMI)) {
             // Anonymous struct/union member!
@@ -1938,7 +1938,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 if (fast_ok) break;
             }
             if (cur.kind() != TK_COLON) {
-                ftid = parse_declarator(cur, env, base_tid, name_tok, true, depth + 1, nullptr, &dff, &dfa);
+                ftid = parse_declarator(cur, env, base_tid, name_tok, true, depth + 1, ltabs, &dff, &dfa);
             }
             uint8_t fcm = compute_decl_const_mask(cur.kinds, d_before, (name_tok != UINT32_MAX) ? name_tok : cur.pos, spec_cm);
             uint8_t bw = 0;
@@ -1946,7 +1946,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
             if (cur.kind() == TK_COLON) {
                 uint32_t col_tok = cur.pos++;
                 is_bf = true;
-                int64_t w = parse_const_expr(cur, env, depth + 1);
+                int64_t w = eval_const_expr_lt(cur, env, ltabs, depth + 1);
                 uint32_t noff = (name_tok != UINT32_MAX) ? cur.ts->d_off[name_tok] : 0u;
                 uint32_t nlen = (name_tok != UINT32_MAX) ? cur.ts->d_len[name_tok] : 0u;
                 validate_bitfield_diag_dev(env, cur.src, ftid, w, noff, nlen, cur.ts->d_off[col_tok], cur.ts->d_len[col_tok]);
@@ -1995,7 +1995,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
     {
         uint8_t ak = cur.kind();
         if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM || is_c23_attr(cur)) {
-            skip_all_attrs(cur, env, sflags, salign);
+            skip_all_attrs(cur, env, sflags, salign, nullptr, nullptr, &sattr);
         }
     }
 
@@ -2015,12 +2015,16 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 }
             }
         }
+        if (pch_tag != 0u && lfields[i].name_len > 0u && !(lfields[i].name_off & 0x80000000u)) {
+            lfields[i].name_off |= pch_tag;
+        }
         if (fstart + (uint32_t)i < env.max_fields) env.fields[fstart + (uint32_t)i] = lfields[i];
     }
     uint32_t stored_nf = (fstart < env.max_fields) ? ((fstart + (uint32_t)nf <= env.max_fields) ? (uint32_t)nf : (env.max_fields - fstart)) : 0;
     TypeRec& st = env.types[tid];
     st.members_start = (stored_nf > 0) ? fstart : 0;
     st.members_count = stored_nf;
+    if (is_union && sattr.is_transparent_union) st.is_variadic = 1;
     if (env.single_threaded) {
         layout_struct_fields_dev(env, tid, is_union, packed, salign, true, env.pack_align);
     } else {
@@ -2158,24 +2162,13 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                         uint64_t h   = __ldg(cur.vals + pos + 1);
                         uint32_t off = __ldg(cur.offs + pos + 1);
                         uint32_t len = __ldg(cur.lens + pos + 1);
-                        uint32_t tid = 0;
-                        if (!tu_lookup_tag_tid(env, cur.src, h, cur.src + off, len, tid)) {
-                            TypeRec tr{};
-                            tr.kind = (k == TK_UNION) ? TY_UNION : TY_STRUCT;
-                            tr.is_complete = 0; tr.align = 1; tr.size = 0;
-                            tid = tu_alloc_type(env, tr);
-                            SymRec sr{};
-                            sr.name_hash = h; sr.name_off = off; sr.name_len = len;
-                            sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = 0;
-                            tu_add_sym(env, env.tag_hash, sr);
-                        }
-                        custom_tid = tid;
+                        custom_tid = tu_get_or_add_tag_tid(env, cur.src, h, off, len, (k == TK_UNION) ? TY_UNION : TY_STRUCT);
                         pos += 2;
                         continue;
                     }
                 }
                 cur.pos = pos;
-                custom_tid = parse_struct_or_union(cur, env, k == TK_UNION, fl, depth + 1);
+                custom_tid = parse_struct_or_union(cur, env, k == TK_UNION, fl, depth, ltabs);
                 pos = cur.pos;
                 continue;
             }
@@ -2186,17 +2179,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                         uint64_t h   = __ldg(cur.vals + pos + 1);
                         uint32_t off = __ldg(cur.offs + pos + 1);
                         uint32_t len = __ldg(cur.lens + pos + 1);
-                        uint32_t tid = 0;
-                        if (!tu_lookup_tag_tid(env, cur.src, h, cur.src + off, len, tid)) {
-                            TypeRec tr{};
-                            tr.kind = TY_ENUM; tr.is_complete = 1; tr.size = 4; tr.align = 4;
-                            tid = tu_alloc_type(env, tr);
-                            SymRec sr{};
-                            sr.name_hash = h; sr.name_off = off; sr.name_len = len;
-                            sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = 1;
-                            tu_add_sym(env, env.tag_hash, sr);
-                        }
-                        custom_tid = tid;
+                        custom_tid = tu_get_or_add_tag_tid(env, cur.src, h, off, len, TY_ENUM);
                         pos += 2;
                         continue;
                     }
@@ -2319,7 +2302,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     const LocalTypedefTable* ltabs,
     uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
 {
-    if (depth > 24) return base_tid;
+    if (depth > 20) return base_tid;
     uint16_t df = 0, da = 0;
     uint16_t& rf = io_flags ? *io_flags : df;
     uint16_t& ra = io_align ? *io_align : da;

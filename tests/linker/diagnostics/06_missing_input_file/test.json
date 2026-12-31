@@ -1,0 +1,15 @@
+{
+  "kind": "negative",
+  "description": "Missing .o input file rejected cleanly without crash or hang",
+  "link": {
+    "args": [
+      "main.c",
+      "does_not_exist_12345.o"
+    ]
+  },
+  "expected_error_regex": [
+    "no such file|cannot find|cannot open|not found|does_not_exist_12345"
+  ],
+  "name": "diagnostics/06_missing_input_file",
+  "category": "diagnostics"
+}

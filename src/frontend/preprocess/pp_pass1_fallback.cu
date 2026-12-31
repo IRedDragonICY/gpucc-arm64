@@ -150,8 +150,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     auto emit_active_gap = [&](const PpIncFrame& fr, uint32_t rel_s, uint32_t rel_e, uint32_t line_s, uint8_t gflags, uint32_t cur_did) {
         if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
         uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
-        bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-        if (is_hdr && fr.vfile_id < 0 && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+        if (!is_template_build && fr.file_id >= 0 && fr.vfile_id < 0 && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
         int32_t chunk_fid = (fr.vfile_id >= 0) ? -(fr.vfile_id + 2) : fr.file_id;
         emit_chunk(chunk_fid, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
     };
@@ -215,7 +214,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                 rel_s += close_rel;
                 cur_did = UINT32_MAX;
-                gflags = 0;
+                gflags = before_cond_dir ? GAP_UNBAL_OPEN_PAREN : 0;
                 if (rel_s >= rel_e) return;
                 // Fall through to emit remainder normally (and check if it opens a new unbalanced paren!)
             } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
@@ -581,7 +580,33 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     bool quoted = (inc_s[0] == '"');
                     char close = quoted ? '"' : '>';
                     uint32_t e = 1; while (e < inc_l && inc_s[e] != close) e++;
-                    if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
+                    if (e > 1) {
+                        target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
+                        if (target < 0) {
+                            // C99 §6.10.2p4: macro-expanded computed `#include` (e.g. Linux `TRACE_INCLUDE(TRACE_INCLUDE_FILE)`
+                            // -> `<trace/events/ initcall .h>` or `"../../arch/x86/include/asm/trace / msr .h"`) may contain
+                            // token-separator spaces around `/` or `.` inserted by macro substitution -> compact and retry!
+                            char compact[384];
+                            uint32_t clen = 0u;
+                            for (uint32_t q = 1u; q < e && clen < 383u; q++) {
+                                char ch = inc_s[q];
+                                if (ch == ' ' || ch == '\t') continue;
+                                compact[clen++] = ch;
+                            }
+                            if (clen > 0u && clen != e - 1u) {
+                                target = vfs_resolve_include(vfs, fr.file_id, compact, clen, quoted, dk == DIR_INCLUDE_NEXT);
+                            }
+                            // Quoted computed include (e.g. Linux `define_trace.h` `#define TRACE_INCLUDE_PATH .`):
+                            // fallback to parent includer's directory when per-file `-I` was not passed in a single-batch build.
+                            if (target < 0 && quoted && dk == DIR_INCLUDE && inc_sp >= 2) {
+                                int32_t pfid = inc_stk[inc_sp - 2].file_id;
+                                target = vfs_resolve_include(vfs, pfid, inc_s + 1, e - 1, true, false);
+                                if (target < 0 && clen > 0u && clen != e - 1u) {
+                                    target = vfs_resolve_include(vfs, pfid, compact, clen, true, false);
+                                }
+                            }
+                        }
+                    }
                 }
                 scr.restore(sm);
             }

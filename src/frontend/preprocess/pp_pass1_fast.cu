@@ -90,7 +90,7 @@ __global__ void k_pp_save_pch_states(
 // Returns true and sets out_target if resolved soundly, else false (cleanly aborts to k_pp_skeleton).
 __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
     const GpuVfs& vfs, const PpVfsShared& sh, const PpTuState& st,
-    int32_t cur_fid, const VfsDirEntry& dir, uint32_t f_data_off, uint32_t f_len,
+    int32_t cur_fid, int32_t parent_fid, const VfsDirEntry& dir, uint32_t f_data_off, uint32_t f_len,
     bool is_next, int32_t& out_target)
 {
     const char* s = vfs.d_data + f_data_off;
@@ -186,9 +186,7 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
                     return false;
                 }
             }
-            // Exact match to pp_expand_buffer: object-like TRACE_INCLUDE_PATH emits trailing ' ' before '/'
             for (uint32_t q = 0; q < pl; q++) path[plen++] = ps[q];
-            path[plen++] = ' ';
             path[plen++] = '/';
             for (uint32_t q = 0; q < sys_l; q++) path[plen++] = sys_s[q];
             path[plen++] = '.'; path[plen++] = 'h';
@@ -197,6 +195,9 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
             return false;
         }
         out_target = vfs_resolve_include(vfs, cur_fid, path, plen, quoted, is_next);
+        if (out_target < 0 && quoted && !is_next && parent_fid >= 0) {
+            out_target = vfs_resolve_include(vfs, parent_fid, path, plen, true, false);
+        }
         return true;
     }
 
@@ -216,6 +217,9 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
                 if (bl >= 3u && ((b[0] == '"' && b[bl - 1] == '"') || (b[0] == '<' && b[bl - 1] == '>'))) {
                     bool quoted = (b[0] == '"');
                     out_target = vfs_resolve_include(vfs, cur_fid, b + 1, bl - 2u, quoted, is_next);
+                    if (out_target < 0 && quoted && !is_next && parent_fid >= 0) {
+                        out_target = vfs_resolve_include(vfs, parent_fid, b + 1, bl - 2u, true, false);
+                    }
                     return true;
                 }
                 if (dm.extra_flags & VMDX_SINGLE_IDENT) {
@@ -595,7 +599,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0;
                     for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                     rel_s += close_rel;
-                    cur_did = UINT32_MAX; gflags = 0;
+                    cur_did = UINT32_MAX; gflags = before_cond_dir ? GAP_UNBAL_OPEN_PAREN : 0;
                     if (rel_s >= rel_e) return;
                 } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, CHK_CONT_PREV, UINT32_MAX);
@@ -610,8 +614,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             uint32_t prev_nc = nchunks;
             {
                 uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
-                bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-                if (is_hdr && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+                if (fr.file_id >= 0 && fr.vfile_id < 0 && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
             }
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
@@ -1110,7 +1113,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         int32_t target = dir.resolved_fid;
                         if (target == -2) {
                             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
-                            if (!pp_try_resolve_computed_inc_fast(vfs, sh, lst, fr.file_id, dir, fr.data_off, fr.len, dk == DIR_INCLUDE_NEXT, target)) {
+                            int32_t parent_fid = (inc_sp >= 2) ? inc_stk[inc_sp - 2].file_id : -1;
+                            if (!pp_try_resolve_computed_inc_fast(vfs, sh, lst, fr.file_id, parent_fid, dir, fr.data_off, fr.len, dk == DIR_INCLUDE_NEXT, target)) {
                                 // Rare complex computed `#include MACRO` -> cleanly abort TU to k_pp_skeleton slow path!
                                 abort_fb = true; fb_reason = 1u; fb_dir = cur_did; fb_st = 0u;
                                 break;

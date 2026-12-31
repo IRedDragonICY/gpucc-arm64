@@ -86,7 +86,7 @@ check_prereqs() {
 GPUCC_LINUX_FLAGS=(
     --arch=D
     --profile
-    --batch-size 600
+    --batch-size 1500
     -mcmodel=kernel
     -mno-sse
     -mno-red-zone
@@ -110,6 +110,7 @@ GPUCC_LINUX_FLAGS=(
     -D__GNUC__=13
     -D__GNUC_MINOR__=3
     -D__GNUC_PATCHLEVEL__=0
+    -DBUILDING_ACPICA
     -DKBUILD_MODFILE=__GPUCC_STEM__
     -DKBUILD_BASENAME=__GPUCC_STEM__
     -DKBUILD_MODNAME=__GPUCC_STEM__

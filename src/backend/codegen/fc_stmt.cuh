@@ -103,7 +103,20 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 uint8_t tk = cur.kinds[p];
                 if (tk == TK_LBRACE) { bdep++; p++; continue; }
                 if (tk == TK_RBRACE) { if (bdep > 0) bdep--; p++; continue; }
-                if (tk == TK_SWITCH) { has_nested_case = true; break; }
+                if (tk == TK_SWITCH) {
+                    TokCursor swc{cur.ts, p + 1u, body_rbrace, cur.dscr};
+                    if (swc.kind() == TK_LPAREN) {
+                        swc.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        if (swc.kind() == TK_LBRACE &&
+                            cur.ts->d_match[swc.pos] != UINT32_MAX &&
+                            cur.ts->d_match[swc.pos] < body_rbrace) {
+                            p = cur.ts->d_match[swc.pos] + 1u;
+                            continue;
+                        }
+                    }
+                    has_nested_case = true;
+                    break;
+                }
                 if (bdep > 0 && (tk == TK_CASE || tk == TK_DEFAULT)) {
                     // Duff's device or `if (0) { case ...: }` nested inside block/loop!
                     // Must use full runtime switch dispatch, never constant-switch slice!
@@ -402,9 +415,10 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint64_t lh = cur.tok_val();
             uint32_t lo_raw = cur.tok_off(), ll = cur.tok_len();
             uint32_t lo = tag_cur_off(lo_raw);
+            uint32_t lbl_sid = resolve_label_scope_id(lh, cur.src + lo_raw, ll);
             bool dup_lbl = false;
             for (uint32_t li = 0; li < num_labels; li++) {
-                if (sc->labels[li].inline_id == cur_inline_id && sc->labels[li].hash == lh && sc->labels[li].len == ll &&
+                if (sc->labels[li].inline_id == lbl_sid && sc->labels[li].hash == lh && sc->labels[li].len == ll &&
                     dev_streq(tu_str_ptr(*env, cur.src, sc->labels[li].off), sc->labels[li].len, cur.src + lo_raw, ll)) {
                     dup_lbl = true; break;
                 }
@@ -414,9 +428,9 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             }
             if (num_labels < FC_MAX_LABELS) {
                 sc->label_vla_cnt[num_labels] = num_vla_sp;
-                sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
+                sc->labels[num_labels++] = {lh, lo, ll, a.pos, lbl_sid};
             }
-            if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
+            if (!dup_lbl) a.clabel(lo, ll, lbl_sid);
             // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
             invalidate_mutated_locals(cur.pos, cur.end);
             cur.pos += 2;
@@ -1019,6 +1033,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     if (k == TK_IDENT && cur.tok_len() == 9u && dev_streq_cstr(cur.tok_str(), 9u, "__label__")) {
         cur.pos++;
         while (cur.pos < cur.end && cur.kind() == TK_IDENT) {
+            declare_local_label(cur.tok_val(), cur.tok_off(), cur.tok_len());
             cur.pos++;
             if (!cur.match(TK_COMMA)) break;
         }
@@ -1103,11 +1118,12 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         } else if (cur.kind() == TK_IDENT) {
             uint64_t gh = cur.tok_val();
             uint32_t go_raw = cur.tok_off(), gl = cur.tok_len();
+            uint32_t lbl_sid = resolve_label_scope_id(gh, cur.src + go_raw, gl);
             // If jumping backward to an already-seen label that precedes active VLAs, restore RSP!
             if (num_vla_sp > 0) {
                 for (uint32_t li = 0; li < num_labels; li++) {
                     const LabelRec& lr = sc->labels[li];
-                    if (lr.inline_id == cur_inline_id && lr.hash == gh && lr.len == gl &&
+                    if (lr.inline_id == lbl_sid && lr.hash == gh && lr.len == gl &&
                         dev_streq(tu_str_ptr(*env, cur.src, lr.off), lr.len, cur.src + go_raw, gl)) {
                         uint32_t tv = sc->label_vla_cnt[li];
                         if (num_vla_sp > tv) a.mov_rm64(RSP, RBP, sc->vla_sp_slots[tv]);
@@ -1116,7 +1132,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 }
             }
             uint32_t jp = a.jmp_rel32();
-            if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {gh, tag_cur_off(go_raw), gl, jp, cur_inline_id};
+            if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {gh, tag_cur_off(go_raw), gl, jp, lbl_sid};
             cur.pos++;
         } else {
             emit_err_at(cur.pos, "expected label identifier after 'goto'");
@@ -1168,7 +1184,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     num_locals = num_ltypedefs = num_ltags = scope_depth = num_breaks = num_conts = num_cases = 0;
     sc->bin_sp = 0;
     sc->call_arg_sp = 0;
-    switch_depth = loop_depth = num_labels = num_gotos = num_rets = num_vla_sp = 0;
+    switch_depth = loop_depth = num_labels = num_gotos = num_rets = num_vla_sp = num_local_labels = next_local_lbl_id = 0;
     sret_rbp_off = rsa_rbp_off = 0;
     va_gp_start = va_fp_start = 0;
     va_overflow_off = 16;
@@ -1576,7 +1592,8 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     sc->bin_sp            = 0;
     sc->call_arg_sp       = 0;
     scope_depth           = pd.snap_scope_depth;
-    num_breaks = num_conts = num_cases = num_labels = num_gotos = num_rets = num_vla_sp = 0;
+    num_breaks = num_conts = num_cases = num_labels = num_gotos = num_rets = num_vla_sp = num_local_labels = 0;
+    next_local_lbl_id     = (res.chunk_idx + 1u) * 10000u;
     switch_depth = loop_depth = 0;
     static_seq            = (res.chunk_idx + 1u) * 10000u;
     asm_seq               = (res.chunk_idx + 1u) * 10000u;

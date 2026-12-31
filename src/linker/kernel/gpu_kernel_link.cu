@@ -1,0 +1,2267 @@
+#include "linker/kernel/gpu_kernel_link.hpp"
+#include "linker/kernel/gpu_klink_pool.hpp"
+#include "linker/kernel/lds_parser.hpp"
+#include "linker/kernel/gpu_kallsyms.hpp"
+#include "linker/kernel/gpu_sorttable.hpp"
+#include "core/elf_format.hpp"
+
+#include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace gpucc::klink {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+static double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+static inline uint64_t align_up(uint64_t v, uint64_t a) {
+    if (a <= 1) return v;
+    return (v + a - 1) & ~(a - 1);
+}
+
+// ============================================================
+// Fast Open-Addressing String-View Hash Map (Zero Per-Node Heap Alloc)
+// ============================================================
+static inline uint64_t fnv1a_sv(std::string_view sv) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(sv.data());
+    size_t n = sv.size();
+    while (n >= 8) {
+        uint64_t w;
+        std::memcpy(&w, p, 8);
+        h ^= w;
+        h *= 1099511628211ULL;
+        p += 8; n -= 8;
+    }
+    while (n--) {
+        h ^= *p++;
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    return h ? h : 1ULL;
+}
+
+class FlatSymMap {
+public:
+    static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
+
+    void init(size_t expected) {
+        size_t cap = 64;
+        while (cap < expected * 2) cap <<= 1;
+        slots_.assign(cap, Slot{});
+        mask_ = cap - 1;
+        size_ = 0;
+    }
+
+    uint32_t find(std::string_view k) const {
+        if (slots_.empty()) return kEmpty;
+        uint64_t h = fnv1a_sv(k);
+        size_t idx = (size_t)h & mask_;
+        while (true) {
+            const Slot& s = slots_[idx];
+            if (s.val == kEmpty) return kEmpty;
+            if (s.hash == h && s.key == k) return s.val;
+            idx = (idx + 1) & mask_;
+        }
+    }
+
+    // Returns pointer to value slot; if inserted new, *slot == kEmpty
+    uint32_t* insert_or_get(std::string_view k) {
+        if ((size_ + 1) * 2 >= slots_.size()) rehash(slots_.empty() ? 1024 : slots_.size() * 2);
+        uint64_t h = fnv1a_sv(k);
+        size_t idx = (size_t)h & mask_;
+        while (true) {
+            Slot& s = slots_[idx];
+            if (s.val == kEmpty) {
+                s.hash = h;
+                s.key = k;
+                ++size_;
+                return &s.val;
+            }
+            if (s.hash == h && s.key == k) return &s.val;
+            idx = (idx + 1) & mask_;
+        }
+    }
+
+private:
+    struct Slot {
+        uint64_t hash = 0;
+        std::string_view key;
+        uint32_t val = kEmpty;
+    };
+    std::vector<Slot> slots_;
+    size_t mask_ = 0;
+    size_t size_ = 0;
+
+    void rehash(size_t new_cap) {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(new_cap, Slot{});
+        mask_ = new_cap - 1;
+        for (const auto& s : old) {
+            if (s.val == kEmpty) continue;
+            size_t idx = (size_t)s.hash & mask_;
+            while (slots_[idx].val != kEmpty) idx = (idx + 1) & mask_;
+            slots_[idx] = s;
+        }
+    }
+};
+
+// ============================================================
+// ELF64 Program Header & Relocation Constants
+// ============================================================
+#pragma pack(push, 1)
+struct Elf64Phdr {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+};
+#pragma pack(pop)
+
+static constexpr uint32_t SHT_NOTE_VAL = 7;
+static constexpr uint16_t SHN_ABS_VAL = 0xfff1;
+static constexpr uint16_t SHN_COMMON_VAL = 0xfff2;
+static constexpr uint8_t  STT_FILE_VAL = 4;
+
+static constexpr uint32_t R_X86_64_NONE_V  = 0;
+static constexpr uint32_t R_X86_64_64_V    = 1;
+static constexpr uint32_t R_X86_64_PC32_V  = 2;
+static constexpr uint32_t R_X86_64_PLT32_V = 4;
+static constexpr uint32_t R_X86_64_32_V    = 10;
+static constexpr uint32_t R_X86_64_32S_V   = 11;
+static constexpr uint32_t R_X86_64_16_V    = 12;
+static constexpr uint32_t R_X86_64_PC16_V  = 13;
+static constexpr uint32_t R_X86_64_8_V     = 14;
+static constexpr uint32_t R_X86_64_PC8_V   = 15;
+static constexpr uint32_t R_X86_64_PC64_V  = 24;
+
+// ============================================================
+// RAII Mmap File Helper
+// ============================================================
+struct MappedFile {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    bool is_mmap = false;
+
+    MappedFile() = default;
+    ~MappedFile() {
+        if (is_mmap && data && size > 0) munmap(const_cast<uint8_t*>(data), size);
+    }
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    MappedFile(MappedFile&& o) noexcept : data(o.data), size(o.size), is_mmap(o.is_mmap) {
+        o.data = nullptr; o.size = 0; o.is_mmap = false;
+    }
+
+    bool open_ro(const std::string& path, std::string& err) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) { err = "Failed to open: " + path; return false; }
+        struct stat st{};
+        if (fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed: " + path; return false; }
+        size = (size_t)st.st_size;
+        if (size == 0) { ::close(fd); return true; }
+        void* p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) { err = "mmap failed: " + path; return false; }
+        data = static_cast<const uint8_t*>(p);
+        is_mmap = true;
+        return true;
+    }
+};
+
+template <typename Fn>
+static void parallel_for(size_t count, int max_threads, Fn&& fn) {
+    FastThreadPool::instance().parallel_for(count, max_threads, std::forward<Fn>(fn));
+}
+
+// ============================================================
+// Parsed Object & Input Section Structures
+// ============================================================
+struct ObjDefSym {
+    std::string_view name;
+    uint32_t sym_idx = 0;
+    uint16_t shndx = 0;
+    uint8_t  bind = 0;
+    uint8_t  type = 0;
+    uint64_t value = 0;
+    uint64_t size = 0;
+};
+
+struct ObjKsymCand {
+    std::string_view name;
+    uint16_t shndx = 0;
+    uint8_t  bind = 0;
+    uint8_t  type = 0;
+    uint64_t value = 0;
+};
+
+struct ObjRela {
+    uint32_t target_sec = 0;
+    uint32_t sym_idx = 0;
+    uint32_t r_type = 0;
+    uint64_t r_offset = 0;
+    int64_t  r_addend = 0;
+};
+
+struct ParsedObj {
+    std::string name;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    bool included = false;
+    int archive_group = -1;
+
+    const elf64::Shdr* shdrs = nullptr;
+    uint32_t shnum = 0;
+    const char* shstrtab = nullptr;
+    size_t shstrtab_sz = 0;
+    const elf64::Sym* syms = nullptr;
+    uint32_t nsyms = 0;
+    uint32_t sym_sh_info = 0;
+    const char* strtab = nullptr;
+    size_t strtab_sz = 0;
+
+    std::vector<ObjDefSym> global_defs;
+    std::vector<ObjKsymCand> ksym_cands;
+    std::vector<ObjRela> relas;
+    std::vector<uint32_t> ref_global_sym_indices;
+    std::vector<int32_t> sec_to_insec;
+};
+
+static bool parse_elf_object(ParsedObj& o, bool collect_ksym, std::string& err) {
+    if (o.size < sizeof(elf64::Ehdr)) { err = "Truncated ELF: " + o.name; return false; }
+    const auto* eh = reinterpret_cast<const elf64::Ehdr*>(o.data);
+    if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' || eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') {
+        err = "Not an ELF file: " + o.name;
+        return false;
+    }
+    if (eh->e_shoff == 0 || eh->e_shoff >= o.size) return true;
+    o.shdrs = reinterpret_cast<const elf64::Shdr*>(o.data + eh->e_shoff);
+    o.shnum = eh->e_shnum ? eh->e_shnum : (uint32_t)o.shdrs[0].sh_size;
+    uint32_t shstrndx = (eh->e_shstrndx == 0xffffu) ? o.shdrs[0].sh_link : eh->e_shstrndx;
+    if (shstrndx < o.shnum) {
+        o.shstrtab = reinterpret_cast<const char*>(o.data + o.shdrs[shstrndx].sh_offset);
+        o.shstrtab_sz = o.shdrs[shstrndx].sh_size;
+    }
+
+    for (uint32_t i = 0; i < o.shnum; ++i) {
+        if (o.shdrs[i].sh_type == elf64::SHT_SYMTAB) {
+            o.syms = reinterpret_cast<const elf64::Sym*>(o.data + o.shdrs[i].sh_offset);
+            o.nsyms = (uint32_t)(o.shdrs[i].sh_size / sizeof(elf64::Sym));
+            o.sym_sh_info = o.shdrs[i].sh_info;
+            uint32_t lk = o.shdrs[i].sh_link;
+            if (lk < o.shnum) {
+                o.strtab = reinterpret_cast<const char*>(o.data + o.shdrs[lk].sh_offset);
+                o.strtab_sz = o.shdrs[lk].sh_size;
+            }
+            break;
+        }
+    }
+
+    if (o.syms && o.strtab) {
+        const elf64::Sym* syms = o.syms;
+        const uint32_t n = o.nsyms;
+        o.global_defs.reserve(32);
+        // Tight loop: 99.7% of entries have st_shndx == 0 (SHN_UNDEF) and skip immediately!
+        for (uint32_t j = o.sym_sh_info; j < n; ++j) {
+            uint16_t shndx = syms[j].st_shndx;
+            if (shndx == 0) continue;
+            uint32_t soff = syms[j].st_name;
+            if (soff == 0 || soff >= o.strtab_sz) continue;
+            const char* nm = o.strtab + soff;
+            size_t nlen = std::strlen(nm);
+            if (nlen == 0) continue;
+            uint8_t bind = syms[j].st_info >> 4;
+            uint8_t type = syms[j].st_info & 0xf;
+            o.global_defs.push_back({std::string_view(nm, nlen), j, shndx, bind, type, syms[j].st_value, syms[j].st_size});
+
+            if (collect_ksym && shndx < elf64::SHN_LORESERVE &&
+                type != elf64::STT_SECTION && type != STT_FILE_VAL &&
+                (o.shdrs[shndx].sh_flags & elf64::SHF_ALLOC) &&
+                !kallsyms_is_ignored_name(nm, nlen)) {
+                o.ksym_cands.push_back({std::string_view(nm, nlen), shndx, bind, type, syms[j].st_value});
+            }
+        }
+
+        if (collect_ksym) {
+            uint32_t loc_end = std::min(o.sym_sh_info, n);
+            o.ksym_cands.reserve(o.ksym_cands.size() + loc_end / 2);
+            for (uint32_t j = 1; j < loc_end; ++j) {
+                uint16_t shndx = syms[j].st_shndx;
+                if (shndx == 0 || shndx >= elf64::SHN_LORESERVE) continue;
+                uint8_t type = syms[j].st_info & 0xf;
+                if (type == elf64::STT_SECTION || type == STT_FILE_VAL) continue;
+                if (!(o.shdrs[shndx].sh_flags & elf64::SHF_ALLOC)) continue;
+                uint32_t soff = syms[j].st_name;
+                if (soff == 0 || soff >= o.strtab_sz) continue;
+                const char* nm = o.strtab + soff;
+                size_t nlen = std::strlen(nm);
+                if (nlen == 0 || kallsyms_is_ignored_name(nm, nlen)) continue;
+                o.ksym_cands.push_back({std::string_view(nm, nlen), shndx, (uint8_t)(syms[j].st_info >> 4), type, syms[j].st_value});
+            }
+        }
+    }
+
+    size_t total_r = 0;
+    for (uint32_t i = 0; i < o.shnum; ++i) {
+        if (o.shdrs[i].sh_type == elf64::SHT_RELA) {
+            uint32_t tsec = o.shdrs[i].sh_info;
+            if (tsec < o.shnum && (o.shdrs[tsec].sh_flags & elf64::SHF_ALLOC))
+                total_r += o.shdrs[i].sh_size / sizeof(elf64::Rela);
+        }
+    }
+    if (total_r > 0) {
+        o.relas.reserve(total_r);
+        std::vector<uint32_t> ref_g;
+        ref_g.reserve(total_r / 2 + 8);
+        for (uint32_t i = 0; i < o.shnum; ++i) {
+            if (o.shdrs[i].sh_type != elf64::SHT_RELA) continue;
+            uint32_t tsec = o.shdrs[i].sh_info;
+            if (tsec >= o.shnum || !(o.shdrs[tsec].sh_flags & elf64::SHF_ALLOC)) continue;
+            uint32_t nr = (uint32_t)(o.shdrs[i].sh_size / sizeof(elf64::Rela));
+            const auto* ra = reinterpret_cast<const elf64::Rela*>(o.data + o.shdrs[i].sh_offset);
+            for (uint32_t k = 0; k < nr; ++k) {
+                uint32_t rsym = (uint32_t)(ra[k].r_info >> 32);
+                uint32_t rtype = (uint32_t)(ra[k].r_info & 0xffffffffu);
+                if (rtype == R_X86_64_NONE_V) continue;
+                o.relas.push_back({tsec, rsym, rtype, ra[k].r_offset, ra[k].r_addend});
+                if (rsym >= o.sym_sh_info && rsym < o.nsyms) ref_g.push_back(rsym);
+            }
+        }
+        if (!ref_g.empty()) {
+            std::sort(ref_g.begin(), ref_g.end());
+            ref_g.erase(std::unique(ref_g.begin(), ref_g.end()), ref_g.end());
+            o.ref_global_sym_indices = std::move(ref_g);
+        }
+    }
+    return true;
+}
+
+// ============================================================
+// GNU Archive Loader (Supports !<thin>\n AND !<arch>\n)
+// ============================================================
+struct ArchiveMemberRef {
+    std::string path_or_name;
+    const uint8_t* inline_data = nullptr;
+    size_t inline_size = 0;
+};
+
+static std::string dirname_of(const std::string& p) {
+    auto slash = p.find_last_of('/');
+    return (slash == std::string::npos) ? "." : p.substr(0, slash);
+}
+
+static bool load_gnu_archive(
+    const MappedFile& ar_file,
+    const std::string& ar_path,
+    std::vector<ArchiveMemberRef>& out_members,
+    std::string& err)
+{
+    if (ar_file.size < 8) { err = "Truncated archive: " + ar_path; return false; }
+    bool is_thin = (std::memcmp(ar_file.data, "!<thin>\n", 8) == 0);
+    bool is_norm = (std::memcmp(ar_file.data, "!<arch>\n", 8) == 0);
+    if (!is_thin && !is_norm) { err = "Invalid archive magic: " + ar_path; return false; }
+
+    const uint8_t* p = ar_file.data + 8;
+    const uint8_t* end = ar_file.data + ar_file.size;
+    const char* ext_names = nullptr;
+    size_t ext_names_sz = 0;
+    std::string ar_dir = dirname_of(ar_path);
+
+    while (p + 60 <= end) {
+        char name_buf[17];
+        std::memcpy(name_buf, p, 16);
+        name_buf[16] = '\0';
+        char sz_buf[11];
+        std::memcpy(sz_buf, p + 48, 10);
+        sz_buf[10] = '\0';
+        size_t msize = (size_t)std::strtoull(sz_buf, nullptr, 10);
+        const uint8_t* body = p + 60;
+
+        bool is_symtab = (name_buf[0] == '/' && name_buf[1] == ' ') ||
+                         (std::strncmp(name_buf, "/SYM64/", 7) == 0);
+        bool is_strtab = (name_buf[0] == '/' && name_buf[1] == '/' && name_buf[2] == ' ');
+
+        if (is_symtab) { p = body + msize + (msize & 1u); continue; }
+        if (is_strtab) {
+            ext_names = reinterpret_cast<const char*>(body);
+            ext_names_sz = msize;
+            p = body + msize + (msize & 1u);
+            continue;
+        }
+
+        std::string mname;
+        if (name_buf[0] == '/' && std::isdigit((unsigned char)name_buf[1]) && ext_names) {
+            size_t off = (size_t)std::strtoull(name_buf + 1, nullptr, 10);
+            if (off < ext_names_sz) {
+                size_t k = off;
+                while (k < ext_names_sz && ext_names[k] != '\n' && ext_names[k] != '\0') ++k;
+                if (k > off && ext_names[k - 1] == '/') --k;
+                mname.assign(ext_names + off, k - off);
+            }
+        } else {
+            size_t k = 0;
+            while (k < 16 && name_buf[k] != '/' && name_buf[k] != '\0') ++k;
+            while (k > 0 && name_buf[k - 1] == ' ') --k;
+            mname.assign(name_buf, k);
+        }
+
+        if (is_thin) {
+            std::string full_path = (!mname.empty() && mname[0] == '/') ? mname : (ar_dir + "/" + mname);
+            out_members.push_back({std::move(full_path), nullptr, 0});
+            p = body;
+        } else {
+            if (body + msize > end) { err = "Truncated archive member in " + ar_path; return false; }
+            out_members.push_back({ar_path + "(" + mname + ")", body, msize});
+            p = body + msize + (msize & 1u);
+        }
+    }
+    return true;
+}
+
+// ============================================================
+// Input Section, Output Section, Symbol Table Structures
+// ============================================================
+struct InputSec {
+    int32_t obj_idx = -1;
+    uint32_t sec_idx = 0;
+    std::string_view name; // points into shstrtab or static literal (zero heap alloc!)
+    uint32_t sh_type = 0;
+    uint64_t sh_flags = 0;
+    uint64_t size = 0;
+    uint64_t align = 1;
+    const uint8_t* src_data = nullptr;
+
+    int32_t out_sec_idx = -1;
+    bool discarded = false;
+    uint64_t out_vma = 0;
+    uint64_t out_file_off = 0;
+    uint64_t payload_stage_off = 0;
+};
+
+struct GlobalSym {
+    std::string_view name; // points into .strtab or owned script_sym_names / static literal!
+    int32_t obj_idx = -1;
+    int32_t in_sec_idx = -1;
+    int32_t out_sec_idx = -1;
+    uint64_t sec_off = 0;
+    uint64_t size = 0;
+    uint8_t  bind = elf64::STB_GLOBAL;
+    uint8_t  type = elf64::STT_NOTYPE;
+    bool is_abs = false;
+    bool is_script = false;
+    bool is_common = false;
+    uint64_t final_vma = 0;
+};
+
+struct OutSec {
+    std::string name;
+    uint32_t sh_type = elf64::SHT_PROGBITS;
+    uint64_t sh_flags = 0;
+    uint64_t vma = 0;
+    uint64_t lma = 0;
+    uint64_t file_off = 0;
+    uint64_t size = 0;
+    uint64_t align = 1;
+    bool is_info = false;
+    bool is_noload = false;
+    bool has_fill = false;
+    uint64_t fill_val = 0;
+    bool has_progbits = false;
+    bool has_nobits = false;
+    bool has_note = false;
+    bool has_any_insec = false;
+    bool skipped_payload = false;
+    std::vector<std::string> phdrs;
+    uint32_t elf_shndx = 0;
+};
+
+// ============================================================
+// GPU Kernels (Vectorized Copy + Fill + Relocation)
+// ============================================================
+struct GpuFillDesc {
+    uint64_t out_off;
+    uint64_t size;
+    uint32_t fill_val;
+    uint32_t pad;
+};
+
+struct GpuCopyDesc {
+    uint64_t src_off;
+    uint64_t dst_off;
+    uint64_t size;
+};
+
+struct GpuRelaWork {
+    uint64_t target_file_off;
+    uint64_t P;
+    uint64_t S_plus_A;
+    uint32_t r_type;
+    uint32_t pad;
+};
+
+__global__ void k_fill_out_sections(
+    uint8_t* __restrict__ d_out,
+    const GpuFillDesc* __restrict__ fills,
+    uint32_t nfills)
+{
+    uint32_t fid = blockIdx.y;
+    if (fid >= nfills) return;
+    GpuFillDesc f = fills[fid];
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    uint8_t b0 = (uint8_t)(f.fill_val & 0xFFu);
+    uint8_t b1 = (uint8_t)((f.fill_val >> 8) & 0xFFu);
+    uint8_t b2 = (uint8_t)((f.fill_val >> 16) & 0xFFu);
+    uint8_t b3 = (uint8_t)((f.fill_val >> 24) & 0xFFu);
+    bool uniform_byte = (b0 == b1 && b0 == b2 && b0 == b3);
+
+    uint8_t* dst = d_out + f.out_off;
+    if (uniform_byte) {
+        uint64_t start4 = (f.out_off & 3u) ? (4u - (f.out_off & 3u)) : 0u;
+        if (tid < start4 && tid < f.size) dst[tid] = b0;
+        if (f.size > start4) {
+            uint64_t n4 = (f.size - start4) >> 2;
+            uint32_t* dst4 = reinterpret_cast<uint32_t*>(dst + start4);
+            for (uint64_t i = tid; i < n4; i += stride) dst4[i] = f.fill_val;
+            uint64_t tail = start4 + (n4 << 2);
+            for (uint64_t i = tail + tid; i < f.size; i += stride) dst[i] = b0;
+        }
+    } else {
+        uint8_t pat[4] = {b3, b2, b1, b0};
+        for (uint64_t i = tid; i < f.size; i += stride) dst[i] = pat[i & 3u];
+    }
+}
+
+__global__ void k_scatter_sections_small(
+    uint8_t* __restrict__ d_out,
+    const uint8_t* __restrict__ d_in,
+    const GpuCopyDesc* __restrict__ descs,
+    uint32_t n)
+{
+    uint32_t wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    if (wid >= n) return;
+    GpuCopyDesc c = descs[wid];
+    const uint8_t* src = d_in + c.src_off;
+    uint8_t* dst = d_out + c.dst_off;
+    if ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0u && c.size >= 16u) {
+        uint64_t n4 = c.size >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        for (uint64_t i = lane; i < n4; i += 32u) d4[i] = s4[i];
+        uint64_t tail = n4 << 2;
+        if (tail + lane < c.size) dst[tail + lane] = src[tail + lane];
+    } else {
+        for (uint64_t i = lane; i < c.size; i += 32u) dst[i] = src[i];
+    }
+}
+
+__global__ void k_scatter_sections_large(
+    uint8_t* __restrict__ d_out,
+    const uint8_t* __restrict__ d_in,
+    const GpuCopyDesc* __restrict__ descs,
+    uint32_t n)
+{
+    uint32_t id = blockIdx.y;
+    if (id >= n) return;
+    GpuCopyDesc c = descs[id];
+    const uint8_t* src = d_in + c.src_off;
+    uint8_t* dst = d_out + c.dst_off;
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    if ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0u) {
+        uint64_t n4 = c.size >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        for (uint64_t i = tid; i < n4; i += stride) d4[i] = s4[i];
+        uint64_t tail = n4 << 2;
+        for (uint64_t i = tail + tid; i < c.size; i += stride) dst[i] = src[i];
+    } else {
+        for (uint64_t i = tid; i < c.size; i += stride) dst[i] = src[i];
+    }
+}
+
+__device__ __forceinline__ void st_u16_ua(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+__device__ __forceinline__ void st_u32_ua(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+__device__ __forceinline__ void st_u64_ua(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+__global__ void k_apply_relocs(
+    uint8_t* __restrict__ d_out,
+    const GpuRelaWork* __restrict__ rels,
+    uint32_t nrels,
+    uint32_t* __restrict__ d_err_cnt,
+    uint32_t* __restrict__ d_err_idx)
+{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nrels) return;
+    GpuRelaWork r = rels[i];
+    uint8_t* loc = d_out + r.target_file_off;
+    uint64_t val = r.S_plus_A;
+
+    switch (r.r_type) {
+        case R_X86_64_64_V:
+            st_u64_ua(loc, val);
+            break;
+        case R_X86_64_PC32_V:
+        case R_X86_64_PLT32_V: {
+            int64_t diff = (int64_t)val - (int64_t)r.P;
+            if (diff < -2147483648LL || diff > 2147483647LL) {
+                if (atomicAdd(d_err_cnt, 1u) == 0u) *d_err_idx = i;
+            }
+            st_u32_ua(loc, (uint32_t)(int32_t)diff);
+            break;
+        }
+        case R_X86_64_32_V: {
+            if (val > 0xFFFFFFFFULL) {
+                if (atomicAdd(d_err_cnt, 1u) == 0u) *d_err_idx = i;
+            }
+            st_u32_ua(loc, (uint32_t)val);
+            break;
+        }
+        case R_X86_64_32S_V: {
+            int64_t sv = (int64_t)val;
+            if (sv < -2147483648LL || sv > 2147483647LL) {
+                if (atomicAdd(d_err_cnt, 1u) == 0u) *d_err_idx = i;
+            }
+            st_u32_ua(loc, (uint32_t)(int32_t)sv);
+            break;
+        }
+        case R_X86_64_16_V:
+            st_u16_ua(loc, (uint16_t)val);
+            break;
+        case R_X86_64_PC16_V:
+            st_u16_ua(loc, (uint16_t)(int16_t)((int64_t)val - (int64_t)r.P));
+            break;
+        case R_X86_64_8_V:
+            loc[0] = (uint8_t)val;
+            break;
+        case R_X86_64_PC8_V:
+            loc[0] = (uint8_t)(int8_t)((int64_t)val - (int64_t)r.P);
+            break;
+        case R_X86_64_PC64_V:
+            st_u64_ua(loc, (uint64_t)((int64_t)val - (int64_t)r.P));
+            break;
+        default:
+            if (atomicAdd(d_err_cnt, 1u) == 0u) *d_err_idx = i;
+            break;
+    }
+}
+
+static uint8_t nm_type_char(const OutSec& osec, uint8_t bind) {
+    if (bind == elf64::STB_WEAK) {
+        return (osec.sh_flags & elf64::SHF_EXECINSTR) ? 'W' : 'V';
+    }
+    bool glob = (bind == elf64::STB_GLOBAL);
+    if (osec.sh_flags & elf64::SHF_EXECINSTR) return glob ? 'T' : 't';
+    if (osec.sh_type == elf64::SHT_NOBITS)    return glob ? 'B' : 'b';
+    if (osec.sh_flags & elf64::SHF_WRITE)     return glob ? 'D' : 'd';
+    return glob ? 'R' : 'r';
+}
+
+static std::vector<uint8_t> make_build_id_note(size_t num_objs, size_t num_relas, uint64_t seed) {
+    std::vector<uint8_t> note(36, 0);
+    uint32_t hdr[3] = {4u, 20u, 3u};
+    std::memcpy(note.data(), hdr, 12);
+    note[12] = 'G'; note[13] = 'N'; note[14] = 'U'; note[15] = '\0';
+    uint64_t h1 = 0xcbf29ce484222325ULL ^ seed ^ (num_objs * 0x9e3779b97f4a7c15ULL);
+    uint64_t h2 = 0x84222325cbf29ce4ULL ^ (num_relas * 0xbf58476d1ce4e5b9ULL);
+    for (int i = 0; i < 20; ++i) {
+        h1 ^= (uint64_t)i * 0x100000001b3ULL;
+        h1 *= 0x100000001b3ULL;
+        h2 = (h2 ^ (h1 >> 32)) * 0x94d049bb133111ebULL;
+        note[16 + i] = (uint8_t)((h1 ^ h2) & 0xFFu);
+    }
+    return note;
+}
+
+} // namespace
+
+void gpu_kernel_link_warmup() {
+    (void)FastThreadPool::instance();
+    auto& pool = KernelLinkPool::instance();
+    pool.d_out_img.ensure<uint8_t>(48ull * 1024 * 1024);
+    pool.d_stage.ensure<uint8_t>(36ull * 1024 * 1024);
+    pool.d_relas.ensure<GpuRelaWork>(400000);
+    pool.d_err.ensure<uint32_t>(4);
+    pool.h_stage.ensure<uint8_t>(36ull * 1024 * 1024);
+    pool.h_relas.ensure<GpuRelaWork>(400000);
+    pool.h_out_img.ensure<uint8_t>(48ull * 1024 * 1024);
+    pool.h_ks_syms.ensure<KallsymsSymInput>(120000);
+    pool.h_ks_blob.ensure<char>(4ull * 1024 * 1024);
+    pool.ks_arena.reset(16ull * 1024 * 1024);
+    pool.st_arena.reset(2ull * 1024 * 1024);
+    cudaDeviceSynchronize();
+}
+
+bool expand_link_inputs_to_memory(
+    const std::vector<InputFileSpec>& files,
+    std::vector<std::vector<uint8_t>>& owned_bufs,
+    std::vector<MemoryObject>& out_objs,
+    std::string& err)
+{
+    std::vector<std::unique_ptr<MappedFile>> ars;
+    struct Pending {
+        std::string path;
+        bool whole;
+        int group_id;
+        const uint8_t* inline_data;
+        size_t inline_size;
+    };
+    std::vector<Pending> list;
+    for (const auto& f : files) {
+        auto mf = std::make_unique<MappedFile>();
+        if (!mf->open_ro(f.path, err)) return false;
+        bool is_ar = (mf->size >= 8) &&
+            (std::memcmp(mf->data, "!<arch>\n", 8) == 0 || std::memcmp(mf->data, "!<thin>\n", 8) == 0);
+        if (is_ar) {
+            std::vector<ArchiveMemberRef> mems;
+            if (!load_gnu_archive(*mf, f.path, mems, err)) return false;
+            for (auto& m : mems) {
+                list.push_back({std::move(m.path_or_name), f.whole_archive, f.whole_archive ? -1 : f.group_id, m.inline_data, m.inline_size});
+            }
+            ars.push_back(std::move(mf));
+        } else {
+            const uint8_t* d = mf->data;
+            size_t sz = mf->size;
+            ars.push_back(std::move(mf));
+            list.push_back({f.path, true, -1, d, sz});
+        }
+    }
+    owned_bufs.resize(list.size());
+    out_objs.resize(list.size());
+    std::atomic<bool> fail{false};
+    std::string ferr;
+    parallel_for(list.size(), 16, [&](size_t b, size_t e, int) {
+        for (size_t i = b; i < e; ++i) {
+            if (fail.load(std::memory_order_relaxed)) return;
+            const auto& p = list[i];
+            if (p.inline_data) {
+                owned_bufs[i].assign(p.inline_data, p.inline_data + p.inline_size);
+            } else {
+                int fd = ::open(p.path.c_str(), O_RDONLY);
+                if (fd < 0) { if (!fail.exchange(true)) ferr = "Failed to open: " + p.path; return; }
+                struct stat st{};
+                if (fstat(fd, &st) != 0) { ::close(fd); if (!fail.exchange(true)) ferr = "fstat failed: " + p.path; return; }
+                owned_bufs[i].resize((size_t)st.st_size);
+                size_t got = 0;
+                while (got < owned_bufs[i].size()) {
+                    ssize_t n = ::pread(fd, owned_bufs[i].data() + got, owned_bufs[i].size() - got, (off_t)got);
+                    if (n <= 0) break;
+                    got += (size_t)n;
+                }
+                ::close(fd);
+            }
+            out_objs[i] = {p.path, owned_bufs[i].data(), owned_bufs[i].size(), p.whole, p.group_id};
+        }
+    });
+    if (fail.load()) { err = ferr; return false; }
+    return true;
+}
+
+// ============================================================
+// Main Entry Point: gpu_kernel_link
+// ============================================================
+bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::string& err) {
+    auto t_total = Clock::now();
+    auto t0 = t_total;
+    auto& pool = KernelLinkPool::instance();
+
+    // 1. Parse linker script
+    LdsScript script;
+    if (!opts.lds_text.empty()) {
+        if (!parse_lds(opts.lds_text, script, err)) return false;
+    } else if (!opts.lds_path.empty()) {
+        if (!parse_lds_file(opts.lds_path, script, err)) return false;
+    } else {
+        err = "No linker script provided";
+        return false;
+    }
+
+    // 2. Open and expand all input files
+    std::vector<std::unique_ptr<MappedFile>> owned_files;
+    struct RawFileTask {
+        std::string path;
+        bool whole_archive = false;
+        int group_id = -1;
+        const uint8_t* inline_data = nullptr;
+        size_t inline_size = 0;
+    };
+    std::vector<RawFileTask> tasks;
+    tasks.reserve(opts.memory_objects.size() + opts.input_files.size() * 16);
+
+    for (const auto& mo : opts.memory_objects) {
+        tasks.push_back({mo.name, mo.whole_archive, mo.whole_archive ? -1 : mo.group_id, mo.data, mo.size});
+    }
+
+    for (const auto& inf : opts.input_files) {
+        auto mf = std::make_unique<MappedFile>();
+        if (!mf->open_ro(inf.path, err)) return false;
+        bool is_ar = (mf->size >= 8) &&
+            (std::memcmp(mf->data, "!<arch>\n", 8) == 0 || std::memcmp(mf->data, "!<thin>\n", 8) == 0);
+        if (is_ar) {
+            std::vector<ArchiveMemberRef> members;
+            if (!load_gnu_archive(*mf, inf.path, members, err)) return false;
+            for (auto& m : members) {
+                tasks.push_back({std::move(m.path_or_name), inf.whole_archive, inf.whole_archive ? -1 : inf.group_id, m.inline_data, m.inline_size});
+            }
+            owned_files.push_back(std::move(mf));
+        } else {
+            const uint8_t* d = mf->data;
+            size_t sz = mf->size;
+            owned_files.push_back(std::move(mf));
+            tasks.push_back({inf.path, true, -1, d, sz});
+        }
+    }
+
+    // Open+mmap thin-archive external files with low mmap_lock contention (2 threads), then parse on full thread pool!
+    std::vector<std::unique_ptr<MappedFile>> member_mmaps(tasks.size());
+    std::vector<ParsedObj> objs(tasks.size());
+    bool any_disk_mmap = false;
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        objs[i].name = tasks[i].path;
+        objs[i].included = tasks[i].whole_archive;
+        objs[i].archive_group = tasks[i].group_id;
+        if (tasks[i].inline_data) {
+            objs[i].data = tasks[i].inline_data;
+            objs[i].size = tasks[i].inline_size;
+        } else {
+            any_disk_mmap = true;
+        }
+    }
+    if (any_disk_mmap) {
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            if (tasks[i].inline_data) continue;
+            auto mf = std::make_unique<MappedFile>();
+            if (!mf->open_ro(tasks[i].path, err)) return false;
+            objs[i].data = mf->data;
+            objs[i].size = mf->size;
+            member_mmaps[i] = std::move(mf);
+        }
+    }
+    res.timings.mmap_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    std::atomic<bool> parse_failed{false};
+    std::string parse_err;
+    parallel_for(tasks.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+        for (size_t i = b; i < e; ++i) {
+            if (parse_failed.load(std::memory_order_relaxed)) return;
+            std::string lerr;
+            if (!parse_elf_object(objs[i], opts.enable_kallsyms, lerr)) {
+                if (!parse_failed.exchange(true)) parse_err = lerr;
+                return;
+            }
+        }
+    });
+    if (parse_failed.load()) { err = parse_err; return false; }
+
+    // 3. Build Global Symbol Table using FlatSymMap + Lazy Archive Extraction
+    FlatSymMap sym_map;
+    sym_map.init(32768);
+    std::vector<GlobalSym> gsyms;
+    gsyms.reserve(32768);
+
+    auto insert_obj_defs = [&](int32_t oi) {
+        const auto& o = objs[oi];
+        for (const auto& d : o.global_defs) {
+            uint32_t* slot = sym_map.insert_or_get(d.name);
+            if (*slot == FlatSymMap::kEmpty) {
+                uint32_t gid = (uint32_t)gsyms.size();
+                GlobalSym gs;
+                gs.name = d.name;
+                gs.obj_idx = oi;
+                gs.sec_off = d.value;
+                gs.size = d.size;
+                gs.bind = d.bind;
+                gs.type = d.type;
+                gs.is_abs = (d.shndx == SHN_ABS_VAL);
+                gs.is_common = (d.shndx == SHN_COMMON_VAL);
+                if (!gs.is_abs && !gs.is_common) gs.in_sec_idx = (int32_t)d.shndx;
+                gsyms.push_back(gs);
+                *slot = gid;
+            } else {
+                GlobalSym& ex = gsyms[*slot];
+                bool new_strong = (d.bind == elf64::STB_GLOBAL && d.shndx != SHN_COMMON_VAL);
+                bool old_weak_or_common = (ex.bind == elf64::STB_WEAK || ex.is_common);
+                if (new_strong && old_weak_or_common) {
+                    ex.obj_idx = oi;
+                    ex.sec_off = d.value;
+                    ex.size = d.size;
+                    ex.bind = d.bind;
+                    ex.type = d.type;
+                    ex.is_abs = (d.shndx == SHN_ABS_VAL);
+                    ex.is_common = (d.shndx == SHN_COMMON_VAL);
+                    ex.in_sec_idx = (!ex.is_abs && !ex.is_common) ? (int32_t)d.shndx : -1;
+                } else if (ex.is_common && d.shndx == SHN_COMMON_VAL) {
+                    if (d.size > ex.size) ex.size = d.size;
+                    if (d.value > ex.sec_off) ex.sec_off = d.value;
+                }
+            }
+        }
+    };
+
+    std::unordered_map<std::string_view, std::vector<int32_t>> ar_def_index;
+    bool has_lazy_archives = false;
+    for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
+        if (objs[oi].included) {
+            insert_obj_defs(oi);
+        } else {
+            has_lazy_archives = true;
+            for (const auto& d : objs[oi].global_defs) {
+                ar_def_index[d.name].push_back(oi);
+            }
+        }
+    }
+
+    if (has_lazy_archives) {
+        std::vector<std::string_view> undef_queue;
+        undef_queue.reserve(4096);
+        auto push_obj_undefs = [&](int32_t oi) {
+            const auto& o = objs[oi];
+            for (uint32_t rsym : o.ref_global_sym_indices) {
+                const auto& s = o.syms[rsym];
+                if (s.st_shndx != 0) continue;
+                uint32_t soff = s.st_name;
+                if (soff == 0 || soff >= o.strtab_sz) continue;
+                const char* nm = o.strtab + soff;
+                std::string_view sv(nm, std::strlen(nm));
+                if (sym_map.find(sv) == FlatSymMap::kEmpty) undef_queue.push_back(sv);
+            }
+        };
+        for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
+            if (objs[oi].included) push_obj_undefs(oi);
+        }
+        size_t qpos = 0;
+        while (qpos < undef_queue.size()) {
+            std::string_view u = undef_queue[qpos++];
+            if (sym_map.find(u) != FlatSymMap::kEmpty) continue;
+            auto it = ar_def_index.find(u);
+            if (it == ar_def_index.end()) continue;
+            for (int32_t cand_oi : it->second) {
+                if (!objs[cand_oi].included) {
+                    objs[cand_oi].included = true;
+                    insert_obj_defs(cand_oi);
+                    push_obj_undefs(cand_oi);
+                    break;
+                }
+            }
+        }
+    }
+
+    res.timings.parse_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    // 4. Collect all SHF_ALLOC input sections from included objects
+    std::vector<InputSec> in_secs;
+    in_secs.reserve(16384);
+    uint32_t included_obj_count = 0;
+
+    std::vector<uint8_t> build_id_bytes;
+    bool has_input_build_id = false;
+    size_t total_r_hint = 0;
+    for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
+        if (!objs[oi].included) continue;
+        ++included_obj_count;
+        total_r_hint += objs[oi].relas.size();
+        if (opts.build_id_sha1 && !has_input_build_id) {
+            for (uint32_t si = 1; si < objs[oi].shnum; ++si) {
+                const auto& sh = objs[oi].shdrs[si];
+                if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
+                if (std::strcmp(objs[oi].shstrtab + sh.sh_name, ".note.gnu.build-id") == 0) {
+                    has_input_build_id = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (opts.build_id_sha1 && !has_input_build_id) {
+        build_id_bytes = make_build_id_note(included_obj_count, total_r_hint, 0x6126ULL);
+        InputSec bs;
+        bs.obj_idx = -1;
+        bs.name = ".note.gnu.build-id";
+        bs.sh_type = SHT_NOTE_VAL;
+        bs.sh_flags = elf64::SHF_ALLOC;
+        bs.size = build_id_bytes.size();
+        bs.align = 4;
+        bs.src_data = build_id_bytes.data();
+        in_secs.push_back(bs);
+    }
+
+    for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
+        if (!objs[oi].included) continue;
+        auto& o = objs[oi];
+        o.sec_to_insec.assign(o.shnum, -1);
+        for (uint32_t si = 1; si < o.shnum; ++si) {
+            const auto& sh = o.shdrs[si];
+            if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
+            const char* sn = (o.shstrtab && sh.sh_name < o.shstrtab_sz) ? (o.shstrtab + sh.sh_name) : "";
+            int32_t idx = (int32_t)in_secs.size();
+            o.sec_to_insec[si] = idx;
+            InputSec is;
+            is.obj_idx = oi;
+            is.sec_idx = si;
+            is.name = std::string_view(sn);
+            is.sh_type = sh.sh_type;
+            is.sh_flags = sh.sh_flags;
+            is.size = sh.sh_size;
+            is.align = sh.sh_addralign ? sh.sh_addralign : 1;
+            is.src_data = (sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.data + sh.sh_offset) : nullptr;
+            in_secs.push_back(is);
+        }
+    }
+
+    // COMMON synthesis
+    uint64_t common_total = 0;
+    uint64_t common_max_align = 1;
+    int32_t common_insec_idx = -1;
+    for (auto& gs : gsyms) {
+        if (!gs.is_common) continue;
+        uint64_t al = gs.sec_off ? gs.sec_off : 1;
+        if (al > common_max_align) common_max_align = al;
+        common_total = align_up(common_total, al);
+        gs.sec_off = common_total;
+        common_total += gs.size;
+    }
+    if (common_total > 0) {
+        common_insec_idx = (int32_t)in_secs.size();
+        InputSec cs;
+        cs.obj_idx = -1;
+        cs.name = "COMMON";
+        cs.sh_type = elf64::SHT_NOBITS;
+        cs.sh_flags = elf64::SHF_ALLOC | elf64::SHF_WRITE;
+        cs.size = common_total;
+        cs.align = common_max_align;
+        in_secs.push_back(cs);
+    }
+
+    for (auto& gs : gsyms) {
+        if (gs.is_common) {
+            gs.in_sec_idx = common_insec_idx;
+        } else if (!gs.is_abs && !gs.is_script && gs.obj_idx >= 0 && gs.in_sec_idx >= 0) {
+            const auto& o = objs[gs.obj_idx];
+            gs.in_sec_idx = ((uint32_t)gs.in_sec_idx < o.sec_to_insec.size()) ? o.sec_to_insec[gs.in_sec_idx] : -1;
+        }
+    }
+
+    // 5. Match input sections against SECTIONS rules
+    struct SpecMatchSlot {
+        size_t stmt_idx;
+        size_t cmd_idx;
+        bool is_discard;
+        bool sort_by_name;
+        const std::vector<std::string>* pats;
+        std::vector<int32_t> matched_insecs;
+    };
+    std::vector<SpecMatchSlot> slots;
+    std::unordered_map<uint64_t, size_t> slot_lookup;
+
+    for (size_t si = 0; si < script.sec_stmts.size(); ++si) {
+        const auto& st = script.sec_stmts[si];
+        if (st.kind != SecStmtKind::OutSec) continue;
+        for (size_t ci = 0; ci < st.out_sec.cmds.size(); ++ci) {
+            const auto& cmd = st.out_sec.cmds[ci];
+            if (cmd.kind != OutSecCmdKind::InputSpec) continue;
+            size_t slot_id = slots.size();
+            slot_lookup[((uint64_t)si << 32) | (uint64_t)ci] = slot_id;
+            slots.push_back({si, ci, st.out_sec.is_discard, cmd.input.sort_by_name, &cmd.input.sec_pats, {}});
+        }
+    }
+
+    FlatSymMap name_to_slot;
+    name_to_slot.init(256);
+    auto find_matching_slot = [&](std::string_view sname) -> int32_t {
+        uint32_t* p = name_to_slot.insert_or_get(sname);
+        if (*p != FlatSymMap::kEmpty) return (int32_t)*p - 1;
+        int32_t found = -1;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            for (const auto& pat : *slots[k].pats) {
+                if (match_wildcard(pat.c_str(), sname.data())) {
+                    found = (int32_t)k;
+                    break;
+                }
+            }
+            if (found >= 0) break;
+        }
+        *p = (uint32_t)(found + 1);
+        return found;
+    };
+
+    std::vector<int32_t> orphan_insecs;
+    for (int32_t ii = 0; ii < (int32_t)in_secs.size(); ++ii) {
+        int32_t sl = find_matching_slot(in_secs[ii].name);
+        if (sl >= 0) {
+            if (slots[sl].is_discard) in_secs[ii].discarded = true;
+            else slots[sl].matched_insecs.push_back(ii);
+        } else {
+            orphan_insecs.push_back(ii);
+        }
+    }
+
+    for (auto& sl : slots) {
+        if (sl.sort_by_name && sl.matched_insecs.size() > 1) {
+            std::stable_sort(sl.matched_insecs.begin(), sl.matched_insecs.end(), [&](int32_t a, int32_t b) {
+                return in_secs[a].name < in_secs[b].name;
+            });
+        }
+    }
+
+    std::vector<std::string_view> insec_out_name(in_secs.size());
+    for (const auto& sl : slots) {
+        if (sl.is_discard) continue;
+        std::string_view oname = script.sec_stmts[sl.stmt_idx].out_sec.name;
+        for (int32_t ii : sl.matched_insecs) insec_out_name[ii] = oname;
+    }
+
+    // 6. Single-Pass Kallsyms Reservation (BEFORE final layout!)
+    bool do_kallsyms = opts.enable_kallsyms;
+    bool abs_percpu = false;
+    if (opts.kallsyms_absolute_percpu == TriState::On) {
+        abs_percpu = true;
+    } else if (opts.kallsyms_absolute_percpu == TriState::Auto) {
+        for (const auto& st : script.sec_stmts) {
+            if (st.kind == SecStmtKind::OutSec && st.out_sec.name == ".data..percpu" && st.out_sec.vma_expr) {
+                LdsEvalEnv dummy;
+                if (eval_lds_expr(st.out_sec.vma_expr.get(), dummy).val == 0) abs_percpu = true;
+            }
+        }
+    }
+
+    if (do_kallsyms) {
+        bool any_ksym_ref = false;
+        for (const auto& o : objs) {
+            if (!o.included) continue;
+            for (uint32_t rsym : o.ref_global_sym_indices) {
+                uint32_t soff = o.syms[rsym].st_name;
+                if (soff < o.strtab_sz && std::strncmp(o.strtab + soff, "kallsyms_", 9) == 0) {
+                    any_ksym_ref = true;
+                    break;
+                }
+            }
+            if (any_ksym_ref) break;
+        }
+        if (!any_ksym_ref) do_kallsyms = false;
+    }
+
+    KallsymsLayout ks_layout{};
+    int32_t ks_insec_idx = -1;
+    struct PendingObjKsym {
+        int32_t in_sec_idx;
+        uint64_t sec_off;
+        uint32_t name_off;
+        uint16_t name_len;
+        uint8_t  bind;
+        bool     is_provide;
+    };
+    std::vector<PendingObjKsym> pending_obj_ksyms;
+    char* ks_blob_ptr = nullptr;
+    size_t ks_blob_used = 0;
+    size_t ks_blob_cap = 0;
+
+    if (do_kallsyms) {
+        auto in_text_or_init = [](std::string_view oname) {
+            return oname == ".text" || oname == ".init.text";
+        };
+        auto is_start_stop = [](std::string_view nm) {
+            return (nm.size() >= 8 && std::memcmp(nm.data(), "__start_", 8) == 0) ||
+                   (nm.size() >= 7 && std::memcmp(nm.data(), "__stop_", 7) == 0);
+        };
+
+        std::vector<uint32_t> obj_kcnt(objs.size() + 1, 0);
+        std::vector<uint32_t> obj_bbytes(objs.size() + 1, 0);
+        std::vector<uint32_t> obj_ebytes(objs.size() + 1, 0);
+
+        parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+            for (size_t oi = b; oi < e; ++oi) {
+                if (!objs[oi].included) continue;
+                const auto& o = objs[oi];
+                uint32_t kc = 0, bb = 0, eb = 0;
+                for (const auto& c : o.ksym_cands) {
+                    int32_t ii = (c.shndx < o.sec_to_insec.size()) ? o.sec_to_insec[c.shndx] : -1;
+                    if (ii < 0 || in_secs[ii].discarded) continue;
+                    if (!opts.kallsyms_all_symbols && !in_text_or_init(insec_out_name[ii]) && !is_start_stop(c.name))
+                        continue;
+                    ++kc;
+                    bb += (uint32_t)c.name.size() + 1u;
+                    uint32_t L = (uint32_t)c.name.size() + 1u;
+                    eb += (L <= 0x7Fu ? 1u : 2u) + L;
+                }
+                obj_kcnt[oi + 1] = kc;
+                obj_bbytes[oi + 1] = bb;
+                obj_ebytes[oi + 1] = eb;
+            }
+        });
+        for (size_t i = 0; i < objs.size(); ++i) {
+            obj_kcnt[i + 1] += obj_kcnt[i];
+            obj_bbytes[i + 1] += obj_bbytes[i];
+            obj_ebytes[i + 1] += obj_ebytes[i];
+        }
+
+        uint32_t total_k = obj_kcnt.back();
+        uint32_t total_blob = obj_bbytes.back();
+        uint32_t total_enc_bytes = obj_ebytes.back();
+        uint32_t script_sym_headroom = 512;
+        uint32_t script_bytes_headroom = 512 * 48;
+
+        pending_obj_ksyms.resize(total_k);
+        ks_blob_cap = (size_t)total_blob + script_bytes_headroom + 4096;
+        ks_blob_ptr = pool.h_ks_blob.ensure<char>(ks_blob_cap);
+        ks_blob_used = total_blob;
+
+        parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+            for (size_t oi = b; oi < e; ++oi) {
+                if (!objs[oi].included || obj_kcnt[oi] == obj_kcnt[oi + 1]) continue;
+                const auto& o = objs[oi];
+                uint32_t kpos = obj_kcnt[oi];
+                uint32_t bpos = obj_bbytes[oi];
+                for (const auto& c : o.ksym_cands) {
+                    int32_t ii = (c.shndx < o.sec_to_insec.size()) ? o.sec_to_insec[c.shndx] : -1;
+                    if (ii < 0 || in_secs[ii].discarded) continue;
+                    if (!opts.kallsyms_all_symbols && !in_text_or_init(insec_out_name[ii]) && !is_start_stop(c.name))
+                        continue;
+                    std::memcpy(ks_blob_ptr + bpos, c.name.data(), c.name.size());
+                    ks_blob_ptr[bpos + c.name.size()] = '\0';
+                    pending_obj_ksyms[kpos++] = {
+                        ii, c.value, bpos, (uint16_t)c.name.size(), c.bind,
+                        kallsyms_may_be_provide_symbol(c.name.data(), c.name.size())
+                    };
+                    bpos += (uint32_t)c.name.size() + 1u;
+                }
+            }
+        });
+
+        ks_layout = compute_kallsyms_layout(total_k + script_sym_headroom, total_enc_bytes + script_bytes_headroom);
+
+        ks_insec_idx = (int32_t)in_secs.size();
+        InputSec ks_sec;
+        ks_sec.obj_idx = -1;
+        ks_sec.name = ".rodata.kallsyms";
+        ks_sec.sh_type = elf64::SHT_PROGBITS;
+        ks_sec.sh_flags = elf64::SHF_ALLOC;
+        ks_sec.size = ks_layout.total_size;
+        ks_sec.align = 8;
+        ks_sec.src_data = nullptr;
+        in_secs.push_back(ks_sec);
+
+        int32_t ks_slot = find_matching_slot(".rodata.kallsyms");
+        if (ks_slot >= 0 && !slots[ks_slot].is_discard) slots[ks_slot].matched_insecs.push_back(ks_insec_idx);
+        else orphan_insecs.push_back(ks_insec_idx);
+
+        auto add_ksym_global = [&](const char* nm, uint32_t off, uint64_t sz) {
+            std::string_view sv(nm);
+            uint32_t* slot = sym_map.insert_or_get(sv);
+            uint32_t gid;
+            if (*slot != FlatSymMap::kEmpty) {
+                gid = *slot;
+            } else {
+                gid = (uint32_t)gsyms.size();
+                gsyms.push_back({});
+                gsyms[gid].name = sv;
+                *slot = gid;
+            }
+            GlobalSym& g = gsyms[gid];
+            g.obj_idx = -1; g.in_sec_idx = ks_insec_idx; g.sec_off = off; g.size = sz;
+            g.bind = elf64::STB_GLOBAL; g.type = elf64::STT_OBJECT;
+            g.is_abs = false; g.is_common = false; g.is_script = false;
+        };
+        add_ksym_global("kallsyms_num_syms",      ks_layout.off_num_syms,      4);
+        add_ksym_global("kallsyms_names",         ks_layout.off_names,         ks_layout.reserved_names_bytes);
+        add_ksym_global("kallsyms_markers",       ks_layout.off_markers,       ((ks_layout.reserved_num_syms + 255) / 256) * 4);
+        add_ksym_global("kallsyms_token_table",   ks_layout.off_token_table,   511);
+        add_ksym_global("kallsyms_token_index",   ks_layout.off_token_index,   512);
+        add_ksym_global("kallsyms_offsets",       ks_layout.off_offsets,       ks_layout.reserved_num_syms * 4);
+        add_ksym_global("kallsyms_relative_base", ks_layout.off_relative_base, 8);
+        add_ksym_global("kallsyms_seqs_of_names", ks_layout.off_seqs_of_names, ks_layout.reserved_num_syms * 3);
+    }
+
+    // 7. Phase A Layout Walk over SECTIONS
+    std::vector<OutSec> out_secs;
+    out_secs.reserve(script.sec_stmts.size() + 16);
+    std::unordered_map<std::string, int32_t> outsec_by_name;
+
+    struct ScriptSymVal {
+        uint64_t val = 0;
+        bool is_abs = false;
+        int32_t out_sec_idx = -1;
+        bool is_provide = false;
+    };
+    std::unordered_map<std::string, ScriptSymVal> script_syms;
+
+    struct DeferredAssign {
+        const LdsAssign* assign;
+        uint64_t saved_dot;
+        int32_t saved_out_sec;
+    };
+    std::vector<DeferredAssign> deferred_assigns;
+    std::vector<const LdsExpr*> deferred_asserts;
+
+    for (const auto& a : script.pre_assigns) deferred_assigns.push_back({&a, 0, -1});
+
+    LdsEvalEnv env;
+    env.dot = 0;
+    env.max_page_size = opts.max_page_size;
+    env.common_page_size = 0x1000;
+    env.lookup_sym = [&](const std::string& nm, uint64_t& val, bool& is_abs, int32_t& sidx) -> bool {
+        auto it = script_syms.find(nm);
+        if (it != script_syms.end()) {
+            val = it->second.val; is_abs = it->second.is_abs; sidx = it->second.out_sec_idx;
+            return true;
+        }
+        return false;
+    };
+    env.is_defined = [&](const std::string& nm) -> bool {
+        return script_syms.find(nm) != script_syms.end() || sym_map.find(nm) != FlatSymMap::kEmpty;
+    };
+    env.lookup_sec = [&](const std::string& nm, uint64_t& vma, uint64_t& lma, uint64_t& sz) -> bool {
+        auto it = outsec_by_name.find(nm);
+        if (it == outsec_by_name.end()) return false;
+        const OutSec& os = out_secs[it->second];
+        vma = os.vma; lma = os.lma; sz = os.size;
+        return true;
+    };
+
+    std::vector<std::string> active_phdrs;
+    uint64_t last_lma_delta = 0;
+
+    auto apply_assign = [&](const LdsAssign& a, int32_t cur_osec) {
+        if (a.name == ".") {
+            EvalVal ev = eval_lds_expr(a.expr.get(), env);
+            if (ev.ok) {
+                if (a.kind == AssignKind::Normal) env.dot = ev.val;
+                else if (a.kind == AssignKind::AddEq) env.dot += ev.val;
+                else if (a.kind == AssignKind::SubEq) env.dot -= ev.val;
+            }
+            return;
+        }
+        if (a.kind == AssignKind::Provide || a.kind == AssignKind::ProvideHidden) {
+            if (sym_map.find(a.name) != FlatSymMap::kEmpty) return;
+        }
+        EvalVal ev = eval_lds_expr(a.expr.get(), env);
+        if (!ev.ok) {
+            deferred_assigns.push_back({&a, env.dot, cur_osec});
+        } else {
+            int32_t sec_owner = ev.is_abs ? -1 : (ev.sec_idx >= 0 ? ev.sec_idx : cur_osec);
+            script_syms[a.name] = {ev.val, ev.is_abs, sec_owner,
+                                   a.kind == AssignKind::Provide || a.kind == AssignKind::ProvideHidden};
+        }
+    };
+
+    for (size_t si = 0; si < script.sec_stmts.size(); ++si) {
+        const auto& st = script.sec_stmts[si];
+        if (st.kind == SecStmtKind::Assign) { env.current_out_sec = -1; apply_assign(st.assign, -1); continue; }
+        if (st.kind == SecStmtKind::Assert) {
+            EvalVal ev = eval_lds_expr(st.assert_expr.get(), env);
+            if (!ev.ok) deferred_asserts.push_back(st.assert_expr.get());
+            continue;
+        }
+
+        const LdsOutSec& lsec = st.out_sec;
+        if (lsec.is_discard) continue;
+
+        uint64_t sec_align = 1, subalign = 1;
+        if (lsec.align_expr) {
+            EvalVal av = eval_lds_expr(lsec.align_expr.get(), env);
+            if (av.ok && av.val > sec_align) sec_align = av.val;
+        }
+        if (lsec.subalign_expr) {
+            EvalVal av = eval_lds_expr(lsec.subalign_expr.get(), env);
+            if (av.ok && av.val > 1) subalign = av.val;
+        }
+        bool has_any_insec = false;
+        for (size_t ci = 0; ci < lsec.cmds.size(); ++ci) {
+            if (lsec.cmds[ci].kind != OutSecCmdKind::InputSpec) continue;
+            size_t slot_id = slot_lookup[((uint64_t)si << 32) | (uint64_t)ci];
+            for (int32_t ii : slots[slot_id].matched_insecs) {
+                has_any_insec = true;
+                if (in_secs[ii].align > sec_align) sec_align = in_secs[ii].align;
+            }
+        }
+
+        int32_t oidx = (int32_t)out_secs.size();
+        OutSec os;
+        os.name = lsec.name;
+        os.align = sec_align;
+        os.is_info = lsec.is_info;
+        os.is_noload = lsec.is_noload;
+        os.has_fill = lsec.has_fill;
+        os.fill_val = lsec.fill_val;
+        os.has_any_insec = has_any_insec;
+        os.skipped_payload = (!opts.compact_skip_section.empty() && os.name == opts.compact_skip_section);
+
+        if (lsec.vma_expr) {
+            EvalVal vv = eval_lds_expr(lsec.vma_expr.get(), env);
+            os.vma = vv.val;
+            if (lsec.align_expr) {
+                EvalVal av = eval_lds_expr(lsec.align_expr.get(), env);
+                if (av.ok) os.vma = align_up(os.vma, av.val);
+            }
+        } else {
+            os.vma = align_up(env.dot, sec_align);
+        }
+        env.dot = os.vma;
+        env.current_out_sec = oidx;
+
+        out_secs.push_back(os);
+        outsec_by_name[os.name] = oidx;
+
+        if (lsec.lma_expr) {
+            EvalVal lv = eval_lds_expr(lsec.lma_expr.get(), env);
+            out_secs[oidx].lma = lv.val;
+            last_lma_delta = out_secs[oidx].lma - out_secs[oidx].vma;
+        } else {
+            out_secs[oidx].lma = out_secs[oidx].vma + last_lma_delta;
+        }
+
+        for (size_t ci = 0; ci < lsec.cmds.size(); ++ci) {
+            const auto& cmd = lsec.cmds[ci];
+            if (cmd.kind == OutSecCmdKind::Assign) {
+                apply_assign(cmd.assign, oidx);
+            } else if (cmd.kind == OutSecCmdKind::Assert) {
+                EvalVal ev = eval_lds_expr(cmd.assert_expr.get(), env);
+                if (!ev.ok) deferred_asserts.push_back(cmd.assert_expr.get());
+            } else if (cmd.kind == OutSecCmdKind::InputSpec) {
+                size_t slot_id = slot_lookup[((uint64_t)si << 32) | (uint64_t)ci];
+                for (int32_t ii : slots[slot_id].matched_insecs) {
+                    InputSec& is = in_secs[ii];
+                    uint64_t a = std::max(is.align, subalign);
+                    env.dot = align_up(env.dot, a);
+                    is.out_sec_idx = oidx;
+                    is.out_vma = env.dot;
+                    env.dot += is.size;
+
+                    OutSec& cur = out_secs[oidx];
+                    cur.sh_flags |= (is.sh_flags & (elf64::SHF_ALLOC | elf64::SHF_WRITE | elf64::SHF_EXECINSTR | elf64::SHF_TLS));
+                    if (is.sh_type == SHT_NOTE_VAL) cur.has_note = true;
+                    else if (is.sh_type == elf64::SHT_NOBITS) cur.has_nobits = true;
+                    else cur.has_progbits = true;
+                }
+            }
+        }
+
+        OutSec& cur = out_secs[oidx];
+        cur.size = env.dot - cur.vma;
+        if (cur.is_info || cur.is_noload) cur.sh_flags &= ~elf64::SHF_ALLOC;
+        if (cur.has_note) {
+            cur.sh_type = SHT_NOTE_VAL;
+            cur.sh_flags |= elf64::SHF_ALLOC;
+        } else if (!cur.has_progbits && (cur.has_nobits || cur.size > 0)) {
+            cur.sh_type = elf64::SHT_NOBITS;
+            cur.sh_flags |= elf64::SHF_ALLOC | elf64::SHF_WRITE;
+        } else {
+            cur.sh_type = elf64::SHT_PROGBITS;
+            if (!cur.is_info && !cur.is_noload && cur.size > 0) cur.sh_flags |= elf64::SHF_ALLOC;
+        }
+
+        if (!lsec.phdrs.empty()) active_phdrs = lsec.phdrs;
+        if ((cur.sh_flags & elf64::SHF_ALLOC) && !cur.is_info && cur.size > 0) cur.phdrs = active_phdrs;
+    }
+
+    // Place orphan SHF_ALLOC sections if any
+    if (!orphan_insecs.empty()) {
+        std::unordered_map<std::string_view, std::vector<int32_t>> orphan_groups;
+        std::vector<std::string_view> orphan_order;
+        for (int32_t ii : orphan_insecs) {
+            if (orphan_groups.find(in_secs[ii].name) == orphan_groups.end())
+                orphan_order.push_back(in_secs[ii].name);
+            orphan_groups[in_secs[ii].name].push_back(ii);
+        }
+        for (std::string_view oname : orphan_order) {
+            auto& vec = orphan_groups[oname];
+            uint64_t al = 1;
+            for (int32_t ii : vec) al = std::max(al, in_secs[ii].align);
+            env.dot = align_up(env.dot, al);
+            int32_t oidx = (int32_t)out_secs.size();
+            OutSec os;
+            os.name = std::string(oname);
+            os.vma = env.dot; os.lma = env.dot + last_lma_delta; os.align = al;
+            os.has_any_insec = true;
+            for (int32_t ii : vec) {
+                env.dot = align_up(env.dot, in_secs[ii].align);
+                in_secs[ii].out_sec_idx = oidx;
+                in_secs[ii].out_vma = env.dot;
+                env.dot += in_secs[ii].size;
+                os.sh_flags |= (in_secs[ii].sh_flags & (elf64::SHF_ALLOC | elf64::SHF_WRITE | elf64::SHF_EXECINSTR));
+                if (in_secs[ii].sh_type == elf64::SHT_NOBITS) os.has_nobits = true;
+                else os.has_progbits = true;
+            }
+            os.size = env.dot - os.vma;
+            os.sh_type = (!os.has_progbits && os.has_nobits) ? elf64::SHT_NOBITS : elf64::SHT_PROGBITS;
+            os.phdrs = active_phdrs;
+            out_secs.push_back(std::move(os));
+            outsec_by_name[std::string(oname)] = oidx;
+        }
+    }
+
+    // 8. Program Headers & File Offsets
+    std::vector<Elf64Phdr> phdrs;
+    uint64_t hdr_end = sizeof(elf64::Ehdr);
+    uint64_t load_img_end = 0;
+
+    if (!opts.compact_skip_section.empty()) {
+        // Compact layout mode (used by fast_bzimage for compressed/vmlinux):
+        // Pack non-skipped PROGBITS sections tightly in output buffer while preserving exact VMAs!
+        uint64_t cur = 0;
+        for (auto& os : out_secs) {
+            if (!(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0 || os.is_info || os.sh_type == elf64::SHT_NOBITS) continue;
+            if (os.skipped_payload) { os.file_off = 0; continue; }
+            cur = align_up(cur, 16);
+            os.file_off = cur;
+            cur += os.size;
+        }
+        load_img_end = align_up(cur, 16);
+    } else if (!script.phdrs.empty()) {
+        std::unordered_map<std::string, size_t> phdr_idx;
+        for (size_t i = 0; i < script.phdrs.size(); ++i) phdr_idx[script.phdrs[i].name] = i;
+
+        std::vector<std::vector<int32_t>> ph_members(script.phdrs.size());
+        for (int32_t oi = 0; oi < (int32_t)out_secs.size(); ++oi) {
+            const auto& os = out_secs[oi];
+            if (!(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0 || os.is_info) continue;
+            for (const auto& pn : os.phdrs) {
+                auto it = phdr_idx.find(pn);
+                if (it != phdr_idx.end()) ph_members[it->second].push_back(oi);
+            }
+        }
+        size_t active_ph_cnt = 0;
+        for (size_t i = 0; i < script.phdrs.size(); ++i) if (!ph_members[i].empty()) ++active_ph_cnt;
+        hdr_end = sizeof(elf64::Ehdr) + active_ph_cnt * sizeof(Elf64Phdr);
+        uint64_t cur_foff = hdr_end;
+
+        for (size_t i = 0; i < script.phdrs.size(); ++i) {
+            if (ph_members[i].empty() || script.phdrs[i].type != 1) continue;
+            const auto& lp = script.phdrs[i];
+            const OutSec& first_s = out_secs[ph_members[i].front()];
+            uint64_t p_align = opts.max_page_size;
+            uint64_t vmod = first_s.vma % p_align;
+            uint64_t foff = cur_foff;
+            uint64_t fmod = foff % p_align;
+            if (fmod <= vmod) foff += (vmod - fmod);
+            else foff += (p_align - fmod) + vmod;
+            if (foff == 0 && vmod == 0) foff = p_align;
+
+            uint64_t filesz = 0, memsz = 0;
+            for (int32_t oi : ph_members[i]) {
+                OutSec& os = out_secs[oi];
+                uint64_t rel = os.vma - first_s.vma;
+                os.file_off = foff + rel;
+                if (os.sh_type != elf64::SHT_NOBITS) filesz = std::max(filesz, rel + os.size);
+                memsz = std::max(memsz, rel + os.size);
+            }
+            Elf64Phdr ph{};
+            ph.p_type = 1;
+            ph.p_flags = lp.has_flags ? lp.flags : 5u;
+            ph.p_offset = foff; ph.p_vaddr = first_s.vma; ph.p_paddr = first_s.lma;
+            ph.p_filesz = filesz; ph.p_memsz = memsz; ph.p_align = p_align;
+            phdrs.push_back(ph);
+            cur_foff = foff + filesz;
+        }
+        for (size_t i = 0; i < script.phdrs.size(); ++i) {
+            if (ph_members[i].empty() || script.phdrs[i].type == 1) continue;
+            const auto& lp = script.phdrs[i];
+            const OutSec& first_s = out_secs[ph_members[i].front()];
+            const OutSec& last_s = out_secs[ph_members[i].back()];
+            Elf64Phdr ph{};
+            ph.p_type = lp.type; ph.p_flags = lp.has_flags ? lp.flags : 0u;
+            ph.p_offset = first_s.file_off; ph.p_vaddr = first_s.vma; ph.p_paddr = first_s.lma;
+            ph.p_filesz = (last_s.vma + last_s.size) - first_s.vma;
+            ph.p_memsz = ph.p_filesz; ph.p_align = first_s.align;
+            phdrs.push_back(ph);
+        }
+        load_img_end = hdr_end;
+        for (const auto& ph : phdrs) if (ph.p_type == 1) load_img_end = std::max(load_img_end, ph.p_offset + ph.p_filesz);
+    } else {
+        struct AutoSeg { bool writable = false; int64_t lma_delta = 0; std::vector<int32_t> secs; };
+        std::vector<AutoSeg> asegs;
+        for (int32_t oi = 0; oi < (int32_t)out_secs.size(); ++oi) {
+            const auto& os = out_secs[oi];
+            if (!(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0 || os.is_info) continue;
+            bool w = (os.sh_flags & elf64::SHF_WRITE) != 0;
+            int64_t delta = (int64_t)(os.lma - os.vma);
+            if (asegs.empty() || asegs.back().writable != w || asegs.back().lma_delta != delta)
+                asegs.push_back({w, delta, {oi}});
+            else
+                asegs.back().secs.push_back(oi);
+        }
+        hdr_end = sizeof(elf64::Ehdr) + asegs.size() * sizeof(Elf64Phdr);
+        uint64_t cur_foff = hdr_end;
+        for (auto& as : asegs) {
+            const OutSec& first_s = out_secs[as.secs.front()];
+            uint64_t p_align = opts.max_page_size;
+            uint64_t vmod = first_s.vma % p_align;
+            uint64_t foff = cur_foff;
+            uint64_t fmod = foff % p_align;
+            if (fmod <= vmod) foff += (vmod - fmod);
+            else foff += (p_align - fmod) + vmod;
+            uint64_t filesz = 0, memsz = 0;
+            uint32_t flags = 4u;
+            for (int32_t oi : as.secs) {
+                OutSec& os = out_secs[oi];
+                uint64_t rel = os.vma - first_s.vma;
+                os.file_off = foff + rel;
+                if (os.sh_flags & elf64::SHF_WRITE) flags |= 2u;
+                if (os.sh_flags & elf64::SHF_EXECINSTR) flags |= 1u;
+                if (os.sh_type != elf64::SHT_NOBITS) filesz = std::max(filesz, rel + os.size);
+                memsz = std::max(memsz, rel + os.size);
+            }
+            Elf64Phdr ph{};
+            ph.p_type = 1; ph.p_flags = flags;
+            ph.p_offset = foff; ph.p_vaddr = first_s.vma; ph.p_paddr = first_s.lma;
+            ph.p_filesz = filesz; ph.p_memsz = memsz; ph.p_align = p_align;
+            phdrs.push_back(ph);
+            cur_foff = foff + filesz;
+        }
+        load_img_end = hdr_end;
+        for (const auto& ph : phdrs) if (ph.p_type == 1) load_img_end = std::max(load_img_end, ph.p_offset + ph.p_filesz);
+    }
+
+    for (auto& is : in_secs) {
+        if (is.discarded || is.out_sec_idx < 0) continue;
+        const OutSec& os = out_secs[is.out_sec_idx];
+        is.out_file_off = os.file_off + (is.out_vma - os.vma);
+    }
+
+    // 9. Phase B: Finalize Global Symbol VMAs & Evaluate Deferred Linker Script Assignments/Asserts
+    for (auto& gs : gsyms) {
+        if (gs.is_abs) {
+            gs.final_vma = gs.sec_off;
+            gs.out_sec_idx = -1;
+        } else if (gs.in_sec_idx >= 0 && !in_secs[gs.in_sec_idx].discarded && in_secs[gs.in_sec_idx].out_sec_idx >= 0) {
+            const InputSec& is = in_secs[gs.in_sec_idx];
+            gs.final_vma = is.out_vma + gs.sec_off;
+            gs.out_sec_idx = is.out_sec_idx;
+        }
+    }
+
+    env.lookup_sym = [&](const std::string& nm, uint64_t& val, bool& is_abs, int32_t& sidx) -> bool {
+        auto it = script_syms.find(nm);
+        if (it != script_syms.end()) {
+            val = it->second.val; is_abs = it->second.is_abs; sidx = it->second.out_sec_idx;
+            return true;
+        }
+        uint32_t gid = sym_map.find(nm);
+        if (gid != FlatSymMap::kEmpty) {
+            const GlobalSym& g = gsyms[gid];
+            val = g.final_vma; is_abs = g.is_abs; sidx = g.out_sec_idx;
+            return true;
+        }
+        return false;
+    };
+
+    for (const auto& a : script.post_assigns) deferred_assigns.push_back({&a, env.dot, -1});
+    for (int pass = 0; pass < 4; ++pass) {
+        bool progress = false;
+        for (const auto& da : deferred_assigns) {
+            const LdsAssign& a = *da.assign;
+            if (a.kind == AssignKind::Provide || a.kind == AssignKind::ProvideHidden) {
+                if (sym_map.find(a.name) != FlatSymMap::kEmpty) continue;
+            }
+            if (script_syms.find(a.name) != script_syms.end()) continue;
+            env.dot = da.saved_dot;
+            env.current_out_sec = da.saved_out_sec;
+            EvalVal ev = eval_lds_expr(a.expr.get(), env);
+            if (ev.ok) {
+                int32_t owner = ev.is_abs ? -1 : (ev.sec_idx >= 0 ? ev.sec_idx : da.saved_out_sec);
+                script_syms[a.name] = {ev.val, ev.is_abs, owner,
+                                       a.kind == AssignKind::Provide || a.kind == AssignKind::ProvideHidden};
+                progress = true;
+            }
+        }
+        if (!progress) break;
+    }
+
+    for (const auto& kv : script_syms) {
+        uint32_t* slot = sym_map.insert_or_get(kv.first);
+        if (*slot != FlatSymMap::kEmpty) {
+            if (kv.second.is_provide) continue;
+            GlobalSym& g = gsyms[*slot];
+            g.final_vma = kv.second.val;
+            g.is_abs = kv.second.is_abs;
+            g.out_sec_idx = kv.second.out_sec_idx;
+            g.is_script = true;
+        } else {
+            uint32_t gid = (uint32_t)gsyms.size();
+            GlobalSym g;
+            g.name = kv.first;
+            g.final_vma = kv.second.val;
+            g.is_abs = kv.second.is_abs;
+            g.out_sec_idx = kv.second.out_sec_idx;
+            g.bind = elf64::STB_GLOBAL;
+            g.type = elf64::STT_NOTYPE;
+            g.is_script = true;
+            gsyms.push_back(g);
+            *slot = gid;
+        }
+    }
+
+    for (const LdsExpr* ae : deferred_asserts) (void)eval_lds_expr(ae, env);
+    for (const auto& ae : script.post_asserts) (void)eval_lds_expr(ae.get(), env);
+    if (!env.assert_errors.empty()) {
+        err = "Linker script ASSERT failed: " + env.assert_errors[0];
+        return false;
+    }
+
+    uint64_t entry_vaddr = 0;
+    if (!script.entry_sym.empty()) {
+        uint32_t gid = sym_map.find(script.entry_sym);
+        if (gid != FlatSymMap::kEmpty) entry_vaddr = gsyms[gid].final_vma;
+    }
+
+    res.timings.layout_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    // 10. Stage Payload & Relocations into Pinned Host Buffers + Async H2D
+    std::vector<GpuCopyDesc> copy_descs_small;
+    std::vector<GpuCopyDesc> copy_descs_large;
+    copy_descs_small.reserve(in_secs.size());
+    std::vector<int32_t> copy_insec_ids;
+    copy_insec_ids.reserve(in_secs.size());
+
+    uint64_t total_stage_bytes = 0;
+    for (int32_t ii = 0; ii < (int32_t)in_secs.size(); ++ii) {
+        InputSec& is = in_secs[ii];
+        if (is.discarded || is.out_sec_idx < 0 || !is.src_data || is.size == 0) continue;
+        const OutSec& os = out_secs[is.out_sec_idx];
+        if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
+        is.payload_stage_off = total_stage_bytes;
+        total_stage_bytes = align_up(total_stage_bytes + is.size, 16);
+        copy_insec_ids.push_back(ii);
+        GpuCopyDesc cd{is.payload_stage_off, is.out_file_off, is.size};
+        if (is.size > 65536ull) copy_descs_large.push_back(cd);
+        else copy_descs_small.push_back(cd);
+    }
+
+    uint8_t* h_stage = pool.h_stage.ensure<uint8_t>(total_stage_bytes ? total_stage_bytes : 64);
+    if (total_stage_bytes < 262144ull) {
+        for (size_t k = 0; k < copy_insec_ids.size(); ++k) {
+            const InputSec& is = in_secs[copy_insec_ids[k]];
+            std::memcpy(h_stage + is.payload_stage_off, is.src_data, is.size);
+        }
+    } else {
+        parallel_for(copy_insec_ids.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+            for (size_t k = b; k < e; ++k) {
+                const InputSec& is = in_secs[copy_insec_ids[k]];
+                std::memcpy(h_stage + is.payload_stage_off, is.src_data, is.size);
+            }
+        });
+    }
+
+    // Count exact kept relocations per object first (parallel), then write directly into pinned h_relas!
+    std::vector<uint32_t> obj_kept_off(objs.size() + 1, 0);
+    parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+        for (size_t oi = b; oi < e; ++oi) {
+            const auto& o = objs[oi];
+            if (!o.included || o.relas.empty()) continue;
+            uint32_t kept = 0;
+            for (const auto& r : o.relas) {
+                int32_t t_insec = o.sec_to_insec[r.target_sec];
+                if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+                const OutSec& os = out_secs[in_secs[t_insec].out_sec_idx];
+                if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
+                ++kept;
+            }
+            obj_kept_off[oi + 1] = kept;
+        }
+    });
+    for (size_t i = 0; i < objs.size(); ++i) obj_kept_off[i + 1] += obj_kept_off[i];
+    uint32_t total_kept_relas = obj_kept_off.back();
+
+    GpuRelaWork* h_relas = pool.h_relas.ensure<GpuRelaWork>(total_kept_relas ? total_kept_relas : 1);
+    std::atomic<bool> undef_err_flag{false};
+    std::string undef_err_msg;
+
+    parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+        // Small sorted vector lookup for per-object global sym VMAs (avoids std::unordered_map allocs)
+        std::vector<uint64_t> local_vmas;
+        for (size_t oi = b; oi < e; ++oi) {
+            if (obj_kept_off[oi] == obj_kept_off[oi + 1]) continue;
+            const auto& o = objs[oi];
+            const auto& refs = o.ref_global_sym_indices;
+            local_vmas.resize(refs.size());
+            for (size_t ri = 0; ri < refs.size(); ++ri) {
+                uint32_t rsym = refs[ri];
+                const auto& s = o.syms[rsym];
+                uint64_t vma = 0;
+                uint32_t soff = s.st_name;
+                if (soff < o.strtab_sz && o.strtab[soff] != '\0') {
+                    const char* nm = o.strtab + soff;
+                    uint32_t gid = sym_map.find(std::string_view(nm, std::strlen(nm)));
+                    if (gid != FlatSymMap::kEmpty) {
+                        vma = gsyms[gid].final_vma;
+                    } else if ((s.st_info >> 4) == elf64::STB_WEAK) {
+                        vma = 0;
+                    } else if (s.st_shndx != 0 && s.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[s.st_shndx] >= 0) {
+                        vma = in_secs[o.sec_to_insec[s.st_shndx]].out_vma + s.st_value;
+                    } else {
+                        vma = UINT64_MAX;
+                    }
+                }
+                local_vmas[ri] = vma;
+            }
+
+            uint32_t dst = obj_kept_off[oi];
+            for (const auto& r : o.relas) {
+                int32_t t_insec = o.sec_to_insec[r.target_sec];
+                if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+                const InputSec& tis = in_secs[t_insec];
+                const OutSec& tos = out_secs[tis.out_sec_idx];
+                if (tos.sh_type == elf64::SHT_NOBITS || tos.skipped_payload) continue;
+
+                uint64_t S = 0;
+                if (r.sym_idx < o.sym_sh_info) {
+                    const auto& sym = o.syms[r.sym_idx];
+                    if (sym.st_shndx == SHN_ABS_VAL) {
+                        S = sym.st_value;
+                    } else if (sym.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[sym.st_shndx] >= 0) {
+                        int32_t sii = o.sec_to_insec[sym.st_shndx];
+                        if (!in_secs[sii].discarded && in_secs[sii].out_sec_idx >= 0)
+                            S = in_secs[sii].out_vma + sym.st_value;
+                    }
+                } else {
+                    auto it = std::lower_bound(refs.begin(), refs.end(), r.sym_idx);
+                    if (it != refs.end() && *it == r.sym_idx) {
+                        uint64_t v = local_vmas[(size_t)(it - refs.begin())];
+                        if (v == UINT64_MAX) {
+                            const char* nm = o.strtab + o.syms[r.sym_idx].st_name;
+                            if (!undef_err_flag.exchange(true)) {
+                                undef_err_msg = "Undefined symbol '" + std::string(nm) + "' referenced from " + o.name;
+                            }
+                            return;
+                        }
+                        S = v;
+                    }
+                }
+                h_relas[dst++] = {tis.out_file_off + r.r_offset, tis.out_vma + r.r_offset,
+                                  (uint64_t)((int64_t)S + r.r_addend), r.r_type, 0u};
+            }
+        }
+    });
+    if (undef_err_flag.load()) { err = undef_err_msg; return false; }
+
+    std::vector<GpuFillDesc> h_fills;
+    for (const auto& os : out_secs) {
+        if (os.has_fill && os.size > 0 && os.sh_type != elf64::SHT_NOBITS && !os.skipped_payload && (os.sh_flags & elf64::SHF_ALLOC)) {
+            h_fills.push_back({os.file_off, os.size, (uint32_t)os.fill_val, 0u});
+        }
+    }
+
+    // Use persistent pooled GPU buffers (ZERO cudaMalloc/cudaFree on warm runs!)
+    uint8_t* d_out_img = pool.d_out_img.ensure<uint8_t>(load_img_end ? load_img_end : 64);
+    uint8_t* d_stage = pool.d_stage.ensure<uint8_t>(total_stage_bytes ? total_stage_bytes : 64);
+    cudaMemsetAsync(d_out_img, 0, load_img_end);
+    if (total_stage_bytes > 0) {
+        cudaMemcpyAsync(d_stage, h_stage, total_stage_bytes, cudaMemcpyHostToDevice);
+    }
+
+    GpuFillDesc* d_fills = nullptr;
+    if (!h_fills.empty()) {
+        d_fills = pool.d_fills.ensure<GpuFillDesc>(h_fills.size());
+        cudaMemcpyAsync(d_fills, h_fills.data(), h_fills.size() * sizeof(GpuFillDesc), cudaMemcpyHostToDevice);
+    }
+    GpuCopyDesc* d_small = nullptr;
+    if (!copy_descs_small.empty()) {
+        d_small = pool.d_small_copy.ensure<GpuCopyDesc>(copy_descs_small.size());
+        cudaMemcpyAsync(d_small, copy_descs_small.data(), copy_descs_small.size() * sizeof(GpuCopyDesc), cudaMemcpyHostToDevice);
+    }
+    GpuCopyDesc* d_large = nullptr;
+    if (!copy_descs_large.empty()) {
+        d_large = pool.d_large_copy.ensure<GpuCopyDesc>(copy_descs_large.size());
+        cudaMemcpyAsync(d_large, copy_descs_large.data(), copy_descs_large.size() * sizeof(GpuCopyDesc), cudaMemcpyHostToDevice);
+    }
+    GpuRelaWork* d_relas = nullptr;
+    if (total_kept_relas > 0) {
+        d_relas = pool.d_relas.ensure<GpuRelaWork>(total_kept_relas);
+        cudaMemcpyAsync(d_relas, h_relas, (size_t)total_kept_relas * sizeof(GpuRelaWork), cudaMemcpyHostToDevice);
+    }
+    uint32_t* d_err = pool.d_err.ensure<uint32_t>(2);
+    cudaMemsetAsync(d_err, 0, 2 * sizeof(uint32_t));
+
+    res.timings.stage_h2d_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    // 11. GPU Kernels: Fill + Scatter Copy + Apply Relocations (all queued on default stream)
+    if (!h_fills.empty()) {
+        dim3 grid(256, (uint32_t)h_fills.size());
+        k_fill_out_sections<<<grid, 256>>>(d_out_img, d_fills, (uint32_t)h_fills.size());
+    }
+    if (!copy_descs_small.empty()) {
+        uint32_t nwarps = (uint32_t)copy_descs_small.size();
+        uint32_t grd = (nwarps + 7u) / 8u;
+        k_scatter_sections_small<<<grd, 256>>>(d_out_img, d_stage, d_small, nwarps);
+    }
+    if (!copy_descs_large.empty()) {
+        dim3 grid(128, (uint32_t)copy_descs_large.size());
+        k_scatter_sections_large<<<grid, 256>>>(d_out_img, d_stage, d_large, (uint32_t)copy_descs_large.size());
+    }
+    if (total_kept_relas > 0) {
+        uint32_t grd = (total_kept_relas + 255u) / 256u;
+        k_apply_relocs<<<grd, 256>>>(d_out_img, d_relas, total_kept_relas, d_err, d_err + 1);
+    }
+
+    uint32_t h_err[2] = {0, 0};
+    cudaMemcpyAsync(h_err, d_err, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+
+    // 12. Build Kallsyms input array directly into pinned pool.h_ks_syms IN PARALLEL while GPU executes copy+relocs!
+    uint32_t final_ksym_cnt = 0;
+    KallsymsSymInput* h_ks_pin = nullptr;
+    if (do_kallsyms && ks_insec_idx >= 0) {
+        uint64_t stext_v = 0, etext_v = 0, sinit_v = 0, einit_v = 0;
+        uint64_t pcpu_s = UINT64_MAX, pcpu_e = 0;
+        auto get_s = [&](const char* nm, uint64_t& dst) {
+            uint32_t gid = sym_map.find(nm);
+            if (gid != FlatSymMap::kEmpty) dst = gsyms[gid].final_vma;
+        };
+        get_s("_stext", stext_v);
+        get_s("_etext", etext_v);
+        get_s("_sinittext", sinit_v);
+        get_s("_einittext", einit_v);
+        if (sym_map.find("__per_cpu_start") != FlatSymMap::kEmpty) {
+            get_s("__per_cpu_start", pcpu_s);
+            get_s("__per_cpu_end", pcpu_e);
+        }
+
+        auto in_text_range = [&](uint64_t a, const char* nm) -> bool {
+            if (opts.kallsyms_all_symbols) return true;
+            if (std::strncmp(nm, "__start_", 8) == 0 || std::strncmp(nm, "__stop_", 7) == 0) return true;
+            bool in_t = (a >= stext_v && a <= etext_v);
+            bool in_i = (a >= sinit_v && a <= einit_v);
+            if (!in_t && !in_i) return false;
+            if (a == etext_v && std::strcmp(nm, "_etext") != 0) return false;
+            if (a == einit_v && std::strcmp(nm, "_einittext") != 0) return false;
+            return true;
+        };
+
+        h_ks_pin = pool.h_ks_syms.ensure<KallsymsSymInput>(ks_layout.reserved_num_syms + 64);
+        std::atomic<uint32_t> write_cursor{0};
+        parallel_for(pending_obj_ksyms.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+            // Chunked atomic reservation -> zero contention + zero second compaction pass!
+            KallsymsSymInput local_buf[256];
+            uint32_t lcnt = 0;
+            auto flush = [&]() {
+                if (lcnt == 0) return;
+                uint32_t dst = write_cursor.fetch_add(lcnt, std::memory_order_relaxed);
+                std::memcpy(h_ks_pin + dst, local_buf, (size_t)lcnt * sizeof(KallsymsSymInput));
+                lcnt = 0;
+            };
+            for (size_t i = b; i < e; ++i) {
+                const auto& pk = pending_obj_ksyms[i];
+                const InputSec& is = in_secs[pk.in_sec_idx];
+                if (is.out_sec_idx < 0) continue;
+                uint64_t addr = is.out_vma + pk.sec_off;
+                const char* nm = ks_blob_ptr + pk.name_off;
+                if (!in_text_range(addr, nm)) continue;
+                const OutSec& osec = out_secs[is.out_sec_idx];
+                bool is_pcpu = abs_percpu && (addr >= pcpu_s && addr <= pcpu_e);
+                uint8_t tc = is_pcpu ? (uint8_t)'A' : nm_type_char(osec, pk.bind);
+                uint8_t flags = (is_pcpu ? 1u : 0u) |
+                                ((pk.bind == elf64::STB_WEAK) ? 2u : 0u) |
+                                (pk.is_provide ? 4u : 0u);
+                local_buf[lcnt++] = {addr, pk.name_off, pk.name_len, tc, flags};
+                if (lcnt == 256) flush();
+            }
+            flush();
+        });
+        uint32_t cur_n = write_cursor.load(std::memory_order_relaxed);
+
+        for (const auto& kv : script_syms) {
+            if (kv.second.is_abs) continue;
+            const std::string& nm = kv.first;
+            if (kallsyms_is_ignored_name(nm.c_str(), nm.size())) continue;
+            uint64_t addr = kv.second.val;
+            if (!in_text_range(addr, nm.c_str())) continue;
+            uint8_t tc = 'T';
+            if (kv.second.out_sec_idx >= 0) tc = nm_type_char(out_secs[kv.second.out_sec_idx], elf64::STB_GLOBAL);
+            bool is_pcpu = abs_percpu && (addr >= pcpu_s && addr <= pcpu_e);
+            if (is_pcpu) tc = 'A';
+            if (ks_blob_used + nm.size() + 1 <= ks_blob_cap && cur_n < ks_layout.reserved_num_syms) {
+                uint32_t noff = (uint32_t)ks_blob_used;
+                std::memcpy(ks_blob_ptr + noff, nm.data(), nm.size());
+                ks_blob_ptr[noff + nm.size()] = '\0';
+                ks_blob_used += nm.size() + 1;
+                uint8_t flags = (is_pcpu ? 1u : 0u) |
+                                (kallsyms_may_be_provide_symbol(nm.c_str(), nm.size()) ? 4u : 0u);
+                h_ks_pin[cur_n++] = {addr, noff, (uint16_t)nm.size(), tc, flags};
+            }
+        }
+        final_ksym_cnt = cur_n;
+    }
+
+    cudaDeviceSynchronize();
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("CUDA error in GPU copy/reloc: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    if (h_err[0] > 0) {
+        const auto& br = h_relas[h_err[1]];
+        err = "GPU relocation overflow/unsupported error (count=" + std::to_string(h_err[0]) +
+              ", first r_type=" + std::to_string(br.r_type) + ", P=" + std::to_string(br.P) +
+              ", S+A=" + std::to_string(br.S_plus_A) + ")";
+        return false;
+    }
+    res.timings.gpu_reloc_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    if (do_kallsyms && ks_insec_idx >= 0) {
+        uint64_t ks_foff = in_secs[ks_insec_idx].out_file_off;
+        if (!gpu_generate_kallsyms_raw(d_out_img, ks_foff, ks_layout,
+                                       h_ks_pin, final_ksym_cnt,
+                                       ks_blob_ptr, ks_blob_used,
+                                       true, abs_percpu, err)) {
+            return false;
+        }
+        cudaDeviceSynchronize();
+    }
+    res.timings.gpu_kallsyms_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    // 13. GPU Sorttable
+    if (opts.enable_sorttable) {
+        SorttableParams sp;
+        auto ex_it = outsec_by_name.find("__ex_table");
+        if (ex_it != outsec_by_name.end() && out_secs[ex_it->second].size >= 12) {
+            sp.has_extable = true;
+            sp.extable_file_off = out_secs[ex_it->second].file_off;
+            sp.extable_size = out_secs[ex_it->second].size;
+        }
+        uint32_t sn_gid = sym_map.find("main_extable_sort_needed");
+        if (sn_gid != FlatSymMap::kEmpty) {
+            const GlobalSym& g = gsyms[sn_gid];
+            if (g.out_sec_idx >= 0) {
+                const OutSec& os = out_secs[g.out_sec_idx];
+                if (os.sh_type != elf64::SHT_NOBITS && g.final_vma >= os.vma && (g.final_vma - os.vma) + 4 <= os.size) {
+                    sp.has_sort_needed_flag = true;
+                    sp.sort_needed_file_off = os.file_off + (g.final_vma - os.vma);
+                }
+            }
+        }
+        auto oip_it = outsec_by_name.find(".orc_unwind_ip");
+        auto oun_it = outsec_by_name.find(".orc_unwind");
+        if (oip_it != outsec_by_name.end() && oun_it != outsec_by_name.end() &&
+            out_secs[oip_it->second].size >= 4 && out_secs[oun_it->second].size >= 6) {
+            sp.has_orc = true;
+            sp.orc_ip_file_off = out_secs[oip_it->second].file_off;
+            sp.orc_ip_vaddr = out_secs[oip_it->second].vma;
+            sp.orc_ip_size = out_secs[oip_it->second].size;
+            sp.orc_unwind_file_off = out_secs[oun_it->second].file_off;
+            sp.orc_unwind_size = out_secs[oun_it->second].size;
+        }
+        if (sp.has_extable || sp.has_orc || sp.has_sort_needed_flag) {
+            if (!gpu_run_sorttable(d_out_img, sp, err)) return false;
+            cudaDeviceSynchronize();
+        }
+    }
+    res.timings.gpu_sorttable_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    // 14. Fast Pinned D2H + ELF64 Finalization
+    if (!opts.compact_skip_section.empty()) {
+        // Compact raw sections output (no ELF headers needed, caller reads via res.out_sections)
+        if (opts.reuse_pinned_out) {
+            uint8_t* h_out = pool.h_out_img.ensure<uint8_t>(load_img_end ? load_img_end : 64);
+            if (load_img_end > 0) cudaMemcpy(h_out, d_out_img, load_img_end, cudaMemcpyDeviceToHost);
+            res.elf_ptr = h_out;
+            res.elf_size = load_img_end;
+        } else {
+            res.elf_bytes.resize(load_img_end);
+            if (load_img_end > 0) cudaMemcpy(res.elf_bytes.data(), d_out_img, load_img_end, cudaMemcpyDeviceToHost);
+            res.elf_ptr = res.elf_bytes.data();
+            res.elf_size = res.elf_bytes.size();
+        }
+    } else {
+        std::vector<elf64::Shdr> shdrs;
+        shdrs.push_back({});
+        std::string shstrtab(1, '\0');
+        auto add_shstr = [&](const std::string& s) -> uint32_t {
+            uint32_t off = (uint32_t)shstrtab.size();
+            shstrtab.append(s);
+            shstrtab.push_back('\0');
+            return off;
+        };
+
+        for (auto& os : out_secs) {
+            if (!(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0 || os.is_info) continue;
+            os.elf_shndx = (uint32_t)shdrs.size();
+            elf64::Shdr sh{};
+            sh.sh_name = add_shstr(os.name);
+            sh.sh_type = os.sh_type;
+            sh.sh_flags = os.sh_flags;
+            sh.sh_addr = os.vma;
+            sh.sh_offset = (os.sh_type == elf64::SHT_NOBITS) ? std::min(os.file_off, load_img_end) : os.file_off;
+            sh.sh_size = os.size;
+            sh.sh_addralign = os.align;
+            shdrs.push_back(sh);
+        }
+
+        std::vector<elf64::Sym> out_symtab;
+        std::string out_strtab(1, '\0');
+        uint64_t symtab_off = 0, strtab_off = 0;
+        uint64_t tail_off = load_img_end;
+
+        if (opts.emit_symtab) {
+            out_symtab.push_back({});
+            out_symtab.reserve(gsyms.size() + 1);
+            for (const auto& g : gsyms) {
+                elf64::Sym s{};
+                s.st_name = (uint32_t)out_strtab.size();
+                out_strtab.append(g.name.data(), g.name.size());
+                out_strtab.push_back('\0');
+                s.st_info = (uint8_t)((g.bind << 4) | (g.type & 0xf));
+                if (g.is_abs) s.st_shndx = SHN_ABS_VAL;
+                else if (g.out_sec_idx >= 0 && out_secs[g.out_sec_idx].elf_shndx > 0)
+                    s.st_shndx = (uint16_t)out_secs[g.out_sec_idx].elf_shndx;
+                else s.st_shndx = SHN_ABS_VAL;
+                s.st_value = g.final_vma;
+                s.st_size = g.size;
+                out_symtab.push_back(s);
+            }
+            symtab_off = align_up(tail_off, 8);
+            tail_off = symtab_off + out_symtab.size() * sizeof(elf64::Sym);
+            strtab_off = tail_off;
+            tail_off = strtab_off + out_strtab.size();
+
+            uint32_t sym_shndx = (uint32_t)shdrs.size();
+            elf64::Shdr symsh{};
+            symsh.sh_name = add_shstr(".symtab");
+            symsh.sh_type = elf64::SHT_SYMTAB;
+            symsh.sh_offset = symtab_off;
+            symsh.sh_size = out_symtab.size() * sizeof(elf64::Sym);
+            symsh.sh_link = sym_shndx + 1;
+            symsh.sh_info = 1;
+            symsh.sh_addralign = 8;
+            symsh.sh_entsize = sizeof(elf64::Sym);
+            shdrs.push_back(symsh);
+
+            elf64::Shdr strsh{};
+            strsh.sh_name = add_shstr(".strtab");
+            strsh.sh_type = elf64::SHT_STRTAB;
+            strsh.sh_offset = strtab_off;
+            strsh.sh_size = out_strtab.size();
+            strsh.sh_addralign = 1;
+            shdrs.push_back(strsh);
+        }
+
+        uint64_t shstrtab_off = tail_off;
+        uint32_t shstrndx = (uint32_t)shdrs.size();
+        {
+            elf64::Shdr sh{};
+            sh.sh_name = add_shstr(".shstrtab");
+            sh.sh_type = elf64::SHT_STRTAB;
+            sh.sh_offset = shstrtab_off;
+            sh.sh_size = shstrtab.size();
+            sh.sh_addralign = 1;
+            shdrs.push_back(sh);
+        }
+        uint64_t shoff = align_up(shstrtab_off + shstrtab.size(), 8);
+        uint64_t total_elf_size = shoff + shdrs.size() * sizeof(elf64::Shdr);
+
+        // Pinned DMA D2H (~2.0 ms for 40 MB at 20 GB/s!)
+        uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(total_elf_size);
+        if (load_img_end > 0) {
+            cudaMemcpy(h_pin, d_out_img, load_img_end, cudaMemcpyDeviceToHost);
+        }
+        if (total_elf_size > load_img_end) {
+            std::memset(h_pin + load_img_end, 0, total_elf_size - load_img_end);
+        }
+
+        elf64::Ehdr eh{};
+        eh.e_ident[0] = 0x7f; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
+        eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
+        eh.e_type = opts.is_pie ? 3 : 2;
+        eh.e_machine = elf64::EM_X86_64;
+        eh.e_version = 1;
+        eh.e_entry = entry_vaddr;
+        eh.e_phoff = sizeof(elf64::Ehdr);
+        eh.e_shoff = shoff;
+        eh.e_ehsize = sizeof(elf64::Ehdr);
+        eh.e_phentsize = sizeof(Elf64Phdr);
+        eh.e_phnum = (uint16_t)phdrs.size();
+        eh.e_shentsize = sizeof(elf64::Shdr);
+        eh.e_shnum = (uint16_t)shdrs.size();
+        eh.e_shstrndx = (uint16_t)shstrndx;
+
+        std::memcpy(h_pin, &eh, sizeof(eh));
+        if (!phdrs.empty()) std::memcpy(h_pin + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
+        if (opts.emit_symtab) {
+            std::memcpy(h_pin + symtab_off, out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
+            std::memcpy(h_pin + strtab_off, out_strtab.data(), out_strtab.size());
+        }
+        std::memcpy(h_pin + shstrtab_off, shstrtab.data(), shstrtab.size());
+        std::memcpy(h_pin + shoff, shdrs.data(), shdrs.size() * sizeof(elf64::Shdr));
+
+        if (opts.reuse_pinned_out) {
+            res.elf_ptr = h_pin;
+            res.elf_size = total_elf_size;
+        } else {
+            res.elf_bytes.resize(total_elf_size);
+            std::memcpy(res.elf_bytes.data(), h_pin, total_elf_size);
+            res.elf_ptr = res.elf_bytes.data();
+            res.elf_size = total_elf_size;
+        }
+    }
+
+    res.entry_vaddr = entry_vaddr;
+    res.num_objects = included_obj_count;
+    res.num_input_sections = (uint32_t)in_secs.size();
+    res.num_relocs = total_kept_relas;
+    res.num_kallsyms = final_ksym_cnt;
+    res.out_sections.clear();
+    for (const auto& os : out_secs) {
+        if (!(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0 || os.is_info) continue;
+        res.out_sections.push_back({os.name, os.sh_type, os.sh_flags, os.vma, os.lma, os.file_off, os.size, os.skipped_payload});
+    }
+
+    static const char* kExportSyms[] = {
+        "_text", "_stext", "_etext", "__start_rodata", "__end_rodata",
+        "__bss_start", "_end", "_head", "_ehead", "_data", "_edata",
+        "startup_32", "startup_64", "phys_startup_64",
+        "input_data", "input_data_end", "input_len", "output_len",
+        "z_input_len", "z_output_len", "kernel_info",
+        "kernel_text_size", "kernel_total_size",
+        "__per_cpu_start", "__per_cpu_end", "__per_cpu_load",
+        "kallsyms_num_syms", "kallsyms_names", "kallsyms_offsets", "kallsyms_relative_base"
+    };
+    res.symbols.clear();
+    for (const char* nm : kExportSyms) {
+        uint32_t gid = sym_map.find(nm);
+        if (gid != FlatSymMap::kEmpty) res.symbols[nm] = gsyms[gid].final_vma;
+    }
+
+    res.timings.d2h_finalize_ms = ms_since(t0);
+    res.timings.total_ms = ms_since(t_total);
+    return true;
+}
+
+} // namespace gpucc::klink

@@ -1,0 +1,38 @@
+{
+  "description": "GNU ar thin archive (ar cDPrsT, !<thin>) member resolution across subdirectories",
+  "steps": [
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "sub1/m1.c",
+      "out": "sub1/m1.o",
+      "flags": []
+    },
+    {
+      "op": "compile",
+      "compiler": "target",
+      "src": "sub2/m2.c",
+      "out": "sub2/m2.o",
+      "flags": []
+    },
+    {
+      "op": "archive",
+      "out": "libthin.a",
+      "members": [
+        "sub1/m1.o",
+        "sub2/m2.o"
+      ],
+      "thin": true
+    }
+  ],
+  "link": {
+    "args": [
+      "main.c",
+      "libthin.a"
+    ]
+  },
+  "expected_exit": 0,
+  "name": "symbols_archives/08_ar_thin_archive",
+  "category": "symbols_archives",
+  "kind": "positive"
+}
