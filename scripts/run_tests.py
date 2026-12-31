@@ -37,11 +37,21 @@ SNAP_DIR = TESTS_DIR / "snapshots"
 FLAGS_RE = re.compile(r"^\s*//\s*FLAGS:\s*(.+?)\s*$")
 EXTRA_SOURCES_RE = re.compile(r"^\s*//\s*EXTRA_SOURCES:\s*(.+?)\s*$")
 
+def _default_gpucc_bin(name: str) -> str:
+    local = REPO_ROOT / "build" / name
+    if local.exists():
+        return str(local)
+    fallback = Path("/root/gpucc/build") / name
+    if fallback.exists():
+        return str(fallback)
+    return str(local)
+
+
 DEFAULT_BINS = {
     "gcc": "gcc",
     "clang": "clang",
-    "gpucc": str(REPO_ROOT / "build" / "gpucc"),
-    "gpucc-client": str(REPO_ROOT / "build" / "gpucc-client"),
+    "gpucc": _default_gpucc_bin("gpucc"),
+    "gpucc-client": _default_gpucc_bin("gpucc-client"),
 }
 
 
@@ -693,6 +703,41 @@ def normalize_std_flag(std_opt: Optional[str]) -> Optional[str]:
     return s if s.startswith("-std=") else f"-std={s}"
 
 
+def normalize_opt_flag(opt_raw: Optional[str]) -> Optional[str]:
+    if not opt_raw:
+        return None
+    s = opt_raw.strip()
+    if not s:
+        return None
+    if s.startswith("-O"):
+        lvl = s[2:]
+    elif s.startswith("O") or s.startswith("o"):
+        lvl = s[1:]
+    elif s in ("0", "1", "2", "3", "s", "g", "z", "fast"):
+        lvl = s
+    else:
+        raise ValueError(f"Invalid optimization flag '{opt_raw}' (expected e.g. -O2, O0, O1, O2, O3, Os, Ofast)")
+    if lvl not in ("0", "1", "2", "3", "s", "g", "z", "fast"):
+        raise ValueError(f"Unsupported optimization level '{opt_raw}'")
+    return f"-O{lvl}"
+
+
+def parse_opt_matrix_csv(csv_raw: Optional[str]) -> List[str]:
+    if not csv_raw or not csv_raw.strip():
+        return []
+    out: List[str] = []
+    for part in csv_raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        fl = normalize_opt_flag(p)
+        if fl and fl not in out:
+            out.append(fl)
+    if not out:
+        raise ValueError("--opt-matrix requires at least one optimization level")
+    return out
+
+
 def translate_flags_for_compiler(
     flags: Sequence[str], compiler: str, compiler_bin: str
 ) -> List[str]:
@@ -714,13 +759,16 @@ def effective_case_flags(
     compiler: str,
     compiler_bin: str,
     cli_std_flag: Optional[str] = None,
+    cli_opt_flag: Optional[str] = None,
 ) -> List[str]:
-    """Compute per-test effective flags for `compiler`, honoring // FLAGS: and --std."""
+    """Compute per-test effective flags for `compiler`, honoring // FLAGS:, --std, and --opt."""
     base = list(tc.extra_flags_gpucc if is_gpucc(compiler) else tc.extra_flags_gcc)
     pf = list(tc.per_file_flags)
     if cli_std_flag and not tc.has_explicit_std:
         pf = [cli_std_flag] + [f for f in pf if not f.startswith("-std=")]
     combined = base + pf
+    if cli_opt_flag:
+        combined.append(cli_opt_flag)
     return translate_flags_for_compiler(combined, compiler, compiler_bin)
 
 
@@ -891,6 +939,7 @@ def execute_single_test(
     daemon_pool: Optional["DaemonPool"] = None,
     extra_env: Optional[Dict[str, str]] = None,
     cli_std_flag: Optional[str] = None,
+    cli_opt_flag: Optional[str] = None,
 ) -> Tuple[str, str, str, float]:
     """
     Returns (raw_status, category, reason, elapsed_s)
@@ -900,7 +949,7 @@ def execute_single_test(
     # Set gpucc internal --timeout-ms below outer Python timeout so
     # gpucc-client's daemon auto-kill recovery (exit 124) triggers cleanly first.
     timeout_ms = max(1000, int(max(1.0, compile_timeout - 3.0) * 1000))
-    dut_flags = effective_case_flags(tc, compiler, compiler_bin, cli_std_flag)
+    dut_flags = effective_case_flags(tc, compiler, compiler_bin, cli_std_flag, cli_opt_flag=cli_opt_flag)
     ref_gcc_flags = effective_case_flags(tc, "gcc", "gcc", cli_std_flag)
 
     def run_compiler_proc(cmd_builder, timeout_s: float) -> ProcResult:
@@ -1225,10 +1274,222 @@ class DaemonPool:
             except Exception:
                 pass
             try:
-                if os.path.exists(sock):
-                    os.unlink(sock)
+                for sp in (sock, f"{sock}.lock"):
+                    if os.path.exists(sp):
+                        os.unlink(sp)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Multi-Optimization Equivalence Matrix (--opt-matrix)
+# ---------------------------------------------------------------------------
+
+def execute_opt_matrix_test(
+    tc: TestCase,
+    compiler: str,
+    compiler_bin: str,
+    opt_levels: Sequence[str],
+    compile_timeout: float,
+    exec_timeout: float,
+    verify: bool,
+    pp_mode: str,
+    daemon_pool: Optional[DaemonPool] = None,
+    cli_std_flag: Optional[str] = None,
+) -> Tuple[str, str, str, float, Dict[str, str]]:
+    """
+    Compile and execute `tc` across every optimization level in `opt_levels`
+    and verify identical pass/output equivalence across all levels (plus gcc golden).
+    Returns (raw_status, category, reason, elapsed_s, per_opt_status).
+    """
+    t0 = time.monotonic()
+    if tc.kind == "snapshot":
+        return "SKIP", "OPT_MATRIX_EXEC_ONLY", "snapshot skipped in --opt-matrix", 0.0, {}
+
+    timeout_ms = max(1000, int(max(1.0, compile_timeout - 3.0) * 1000))
+    ref_gcc_flags = effective_case_flags(tc, "gcc", "gcc", cli_std_flag)
+
+    def run_compiler_proc(cmd_builder, timeout_s: float) -> ProcResult:
+        sock = daemon_pool.acquire() if daemon_pool is not None else None
+        try:
+            env = build_compiler_env(compiler, timeout_ms, daemon_sock=sock)
+            cmd = cmd_builder(sock)
+            res = run_proc(cmd, timeout=timeout_s, env=env)
+            if (res.timed_out or (is_gpucc(compiler) and res.returncode == 124)) and daemon_pool is not None:
+                daemon_pool.reset_socket(sock)
+            return res
+        finally:
+            if daemon_pool is not None:
+                daemon_pool.release(sock)
+
+    all_sources = [tc.src_path] + list(tc.extra_sources)
+    for src in all_sources:
+        if not src.exists():
+            return (
+                "FAIL",
+                "MISSING_SOURCE",
+                f"missing source file: {src}",
+                time.monotonic() - t0,
+                {fl: "MISSING_SOURCE" for fl in opt_levels},
+            )
+
+    with tempfile.TemporaryDirectory(prefix="gpucc_opt_mat_") as td:
+        if tc.kind == "preprocessor" and pp_mode in ("both", "diff"):
+            ref_cmd = build_pp_cmd(
+                "gcc", "gcc", tc.src_path, tc.include_dirs, strip_linemarkers_flag=True, extra_flags=ref_gcc_flags
+            )
+            ref_r = run_proc(ref_cmd, timeout=compile_timeout)
+            if ref_r.timed_out or ref_r.returncode != 0:
+                return "FAIL", "REF_PP_FAIL", f"gcc -E -P failed: {first_err_line(ref_r.stderr)}", time.monotonic() - t0, {}
+            dut_pp_flags = effective_case_flags(tc, compiler, compiler_bin, cli_std_flag)
+            dut_r = run_compiler_proc(
+                lambda sock: build_pp_cmd(
+                    compiler,
+                    compiler_bin,
+                    tc.src_path,
+                    tc.include_dirs,
+                    timeout_ms=timeout_ms,
+                    daemon_sock=sock,
+                    strip_linemarkers_flag=False,
+                    extra_flags=dut_pp_flags,
+                ),
+                compile_timeout,
+            )
+            if dut_r.timed_out or (is_gpucc(compiler) and dut_r.returncode == 124):
+                return "TIMEOUT", "TIMEOUT", "preprocessor -E timeout", time.monotonic() - t0, {}
+            if dut_r.returncode != 0:
+                return "FAIL", "PP_FAIL", f"-E exit {dut_r.returncode}: {first_err_line(dut_r.stderr)}", time.monotonic() - t0, {}
+            diff_msg = diff_pp_tokens(
+                dut_r.stdout.decode("utf-8", "replace"),
+                ref_r.stdout.decode("utf-8", "replace"),
+            )
+            if diff_msg:
+                return "FAIL", "PP_DIFF", diff_msg, time.monotonic() - t0, {}
+            if pp_mode == "diff":
+                return "PASS", "", "", time.monotonic() - t0, {fl: "PASS" for fl in opt_levels}
+
+        ref_rc: Optional[int] = None
+        ref_out: Optional[bytes] = None
+        if compiler != "gcc":
+            ok_ref, g_rc, g_out, g_err = run_gcc_reference(
+                tc, td, compile_timeout, exec_timeout, cli_std_flag=cli_std_flag
+            )
+            if not ok_ref:
+                return "FAIL", "REF_FAIL", g_err, time.monotonic() - t0, {fl: "REF_FAIL" for fl in opt_levels}
+            ref_rc = g_rc
+            ref_out = g_out
+
+        expected_bytes: Optional[bytes] = None
+        if tc.expected_stdout_path is not None and tc.expected_stdout_path.exists():
+            expected_bytes = tc.expected_stdout_path.read_bytes()
+
+        per_opt: Dict[str, str] = {}
+        first_lvl_rc: Optional[int] = None
+        first_lvl_out: Optional[bytes] = None
+        fail_status = ""
+        fail_cat = ""
+        fail_reason = ""
+
+        for opt_fl in opt_levels:
+            lbl = opt_fl[1:] if opt_fl.startswith("-") else opt_fl
+            lvl_flags = effective_case_flags(
+                tc, compiler, compiler_bin, cli_std_flag=cli_std_flag, cli_opt_flag=opt_fl
+            )
+            dut_bin = os.path.join(td, f"dut_{lbl}.out")
+            dut_run = os.path.join(td, f"run_{lbl}")
+            os.makedirs(dut_run, exist_ok=True)
+
+            cr = run_compiler_proc(
+                lambda sock, f=lvl_flags, o=dut_bin: build_compile_cmd(
+                    compiler,
+                    compiler_bin,
+                    all_sources,
+                    o,
+                    tc.include_dirs,
+                    compile_only=False,
+                    verify=verify,
+                    timeout_ms=timeout_ms,
+                    daemon_sock=sock,
+                    extra_flags=f,
+                ),
+                compile_timeout,
+            )
+            if cr.timed_out or (is_gpucc(compiler) and cr.returncode == 124):
+                per_opt[opt_fl] = "TIMEOUT"
+                if not fail_status:
+                    fail_status = "TIMEOUT"
+                    fail_cat = f"TIMEOUT@{opt_fl}"
+                    fail_reason = f"{opt_fl}: compile timeout"
+                continue
+            if cr.returncode != 0 or not os.path.exists(dut_bin):
+                cat, msg = classify_compile_failure(cr.returncode, cr.stdout, cr.stderr, verify)
+                per_opt[opt_fl] = cat
+                if not fail_status:
+                    fail_status = "FAIL"
+                    fail_cat = f"{cat}@{opt_fl}"
+                    fail_reason = f"{opt_fl}: {msg}"
+                continue
+
+            rr = run_proc([dut_bin], timeout=exec_timeout, cwd=dut_run)
+            if rr.timed_out:
+                per_opt[opt_fl] = "TIMEOUT"
+                if not fail_status:
+                    fail_status = "TIMEOUT"
+                    fail_cat = f"TIMEOUT@{opt_fl}"
+                    fail_reason = f"{opt_fl}: execution timeout"
+                continue
+            if rr.returncode < 0:
+                per_opt[opt_fl] = "RUNTIME_CRASH"
+                if not fail_status:
+                    fail_status = "FAIL"
+                    fail_cat = f"RUNTIME_CRASH@{opt_fl}"
+                    fail_reason = f"{opt_fl}: killed by {format_signal_name(rr.returncode)}"
+                continue
+
+            if expected_bytes is not None and rr.stdout != expected_bytes:
+                per_opt[opt_fl] = "RUNTIME_MISMATCH"
+                if not fail_status:
+                    fail_status = "FAIL"
+                    fail_cat = f"RUNTIME_MISMATCH@{opt_fl}"
+                    fail_reason = f"{opt_fl}: stdout ({len(rr.stdout)}B) != .expected ({len(expected_bytes)}B)"
+                continue
+
+            if ref_rc is not None and ref_out is not None:
+                if rr.returncode != ref_rc or rr.stdout != ref_out:
+                    per_opt[opt_fl] = "RUNTIME_MISMATCH"
+                    if not fail_status:
+                        fail_status = "FAIL"
+                        fail_cat = f"RUNTIME_MISMATCH@{opt_fl}"
+                        fail_reason = (
+                            f"{opt_fl}: (rc={rr.returncode}, {len(rr.stdout)}B) "
+                            f"!= gcc ref (rc={ref_rc}, {len(ref_out)}B)"
+                        )
+                    continue
+            else:
+                if rr.returncode != 0:
+                    per_opt[opt_fl] = "RUNTIME_MISMATCH"
+                    if not fail_status:
+                        fail_status = "FAIL"
+                        fail_cat = f"RUNTIME_MISMATCH@{opt_fl}"
+                        fail_reason = f"{opt_fl}: exit code {rr.returncode}"
+                    continue
+
+            if first_lvl_rc is None:
+                first_lvl_rc = rr.returncode
+                first_lvl_out = rr.stdout
+            elif rr.returncode != first_lvl_rc or rr.stdout != first_lvl_out:
+                per_opt[opt_fl] = "OPT_EQUIV_MISMATCH"
+                if not fail_status:
+                    fail_status = "FAIL"
+                    fail_cat = f"OPT_EQUIV_MISMATCH@{opt_fl}"
+                    fail_reason = f"{opt_fl}: output differed from {opt_levels[0]}"
+                continue
+
+            per_opt[opt_fl] = "PASS"
+
+        if fail_status:
+            return fail_status, fail_cat, fail_reason, time.monotonic() - t0, per_opt
+        return "PASS", "", "", time.monotonic() - t0, per_opt
 
 
 # ---------------------------------------------------------------------------
@@ -1685,6 +1946,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional C standard flag for multi-standard runs (e.g. c99, c11, c17, c23, c2x, gnu99, gnu11, gnu17, gnu23)",
     )
     parser.add_argument(
+        "--opt",
+        default=None,
+        help="Optional optimization flag appended to target compile commands (e.g. -O2, O2, -O3, -Os)",
+    )
+    parser.add_argument(
+        "--opt-matrix",
+        default=None,
+        help="Comma-separated optimization levels (e.g. O0,O1,O2,O3,Os) to cross-verify pass/output equivalence",
+    )
+    parser.add_argument(
         "--jobs",
         "-j",
         type=int,
@@ -1758,7 +2029,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Print detailed failure diagnostics",
     )
 
-    args = parser.parse_args(argv)
+    eff_argv: List[str] = []
+    raw_av = list(sys.argv[1:] if argv is None else argv)
+    idx_av = 0
+    while idx_av < len(raw_av):
+        tok = raw_av[idx_av]
+        if (
+            tok in ("--opt", "--opt-matrix", "--std")
+            and idx_av + 1 < len(raw_av)
+            and (raw_av[idx_av + 1].startswith("-O") or raw_av[idx_av + 1].startswith("-std="))
+        ):
+            eff_argv.append(f"{tok}={raw_av[idx_av + 1]}")
+            idx_av += 2
+            continue
+        eff_argv.append(tok)
+        idx_av += 1
+
+    args = parser.parse_args(eff_argv)
     compiler_bin = args.compiler_bin or DEFAULT_BINS[args.compiler]
     jobs = args.jobs if args.jobs is not None else (4 if is_gpucc(args.compiler) else 32)
     jobs = max(1, jobs)
@@ -1774,6 +2061,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
 
     cli_std_flag = normalize_std_flag(args.std)
+    try:
+        cli_opt_flag = normalize_opt_flag(args.opt)
+        opt_matrix_levels = parse_opt_matrix_csv(args.opt_matrix)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     cases = discover_suite(args.suite)
     if args.filter:
@@ -1793,6 +2086,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     xfails = load_xfail_manifest(args.xfail)
     t_start = time.monotonic()
+    per_opt_matrix_counts: Dict[str, Dict[str, int]] = {
+        fl: {"PASS": 0, "FAIL": 0, "TIMEOUT": 0} for fl in opt_matrix_levels
+    }
+    matrix_lock = threading.Lock()
 
     if args.check_equivalence:
         # If an XFAIL manifest is supplied with --check-equivalence, skip known-failing
@@ -1810,6 +2107,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verbose=args.verbose,
             cli_std_flag=cli_std_flag,
         )
+    elif opt_matrix_levels:
+        daemon_pool = DaemonPool(args.compiler, compiler_bin, jobs, num_daemons=args.daemons)
+
+        def matrix_worker(tc: TestCase) -> TestResult:
+            raw_status, cat, reason, dt, per_opt = execute_opt_matrix_test(
+                tc=tc,
+                compiler=args.compiler,
+                compiler_bin=compiler_bin,
+                opt_levels=opt_matrix_levels,
+                compile_timeout=args.compile_timeout,
+                exec_timeout=args.exec_timeout,
+                verify=args.verify,
+                pp_mode=args.pp_mode,
+                daemon_pool=daemon_pool,
+                cli_std_flag=cli_std_flag,
+            )
+            if per_opt:
+                with matrix_lock:
+                    for fl, st in per_opt.items():
+                        bucket = "PASS" if st == "PASS" else ("TIMEOUT" if st == "TIMEOUT" else "FAIL")
+                        per_opt_matrix_counts[fl][bucket] += 1
+
+            in_xfail = tc.test_id in xfails
+            first_opt = opt_matrix_levels[0]
+            baseline_passed = per_opt.get(first_opt) == "PASS"
+            if raw_status == "PASS":
+                status = "XPASS" if in_xfail else "PASS"
+            elif raw_status in ("FAIL", "TIMEOUT"):
+                # Never mask an optimizer regression where baseline (e.g. -O0) passed!
+                if in_xfail and not baseline_passed:
+                    status = "XFAIL"
+                else:
+                    status = raw_status
+            else:
+                status = raw_status  # SKIP
+            return TestResult(tc.test_id, tc.suite, status, cat, reason, dt)
+
+        try:
+            daemon_pool.prewarm()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+                results = list(ex.map(matrix_worker, cases))
+        finally:
+            daemon_pool.shutdown_all()
+        wall_s = time.monotonic() - t_start
     else:
         daemon_pool = DaemonPool(args.compiler, compiler_bin, jobs, num_daemons=args.daemons)
 
@@ -1824,6 +2165,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pp_mode=args.pp_mode,
                 daemon_pool=daemon_pool,
                 cli_std_flag=cli_std_flag,
+                cli_opt_flag=cli_opt_flag,
             )
 
             in_xfail = tc.test_id in xfails
@@ -1882,6 +2224,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "compiler_bin": compiler_bin,
             "suite": args.suite,
             "std": args.std,
+            "opt": cli_opt_flag,
+            "opt_matrix": opt_matrix_levels,
+            "per_opt_counts": per_opt_matrix_counts if opt_matrix_levels else {},
             "check_equivalence": args.check_equivalence,
             "verify": args.verify,
             "jobs": jobs,
@@ -1908,6 +2253,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Human-readable summary
     mode_tag = " [EQUIVALENCE]" if args.check_equivalence else ""
+    if opt_matrix_levels:
+        mode_tag += f" [OPT-MATRIX: {','.join(opt_matrix_levels)}]"
+    elif cli_opt_flag:
+        mode_tag += f" [OPT: {cli_opt_flag}]"
     print(f"=== gpucc Phase 1 Test Runner ({args.compiler}, suite={args.suite}{mode_tag}, jobs={jobs}) ===")
     for sname, sc in per_suite.items():
         total_s = sum(sc.values())
@@ -1916,6 +2265,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"PASS={sc['PASS']:<4} XFAIL={sc['XFAIL']:<4} FAIL={sc['FAIL']:<4} "
             f"XPASS={sc['XPASS']:<3} TIMEOUT={sc['TIMEOUT']:<3} SKIP={sc['SKIP']}"
         )
+    if opt_matrix_levels:
+        opt_summary_parts = [
+            f"{fl}:PASS={per_opt_matrix_counts[fl]['PASS']},FAIL={per_opt_matrix_counts[fl]['FAIL'] + per_opt_matrix_counts[fl]['TIMEOUT']}"
+            for fl in opt_matrix_levels
+        ]
+        print(f"OPT-MATRIX: {' | '.join(opt_summary_parts)}")
     print(
         f"TOTAL: {len(results)} tests in {wall_s:.2f}s | "
         f"PASS={counts['PASS']} XFAIL={counts['XFAIL']} FAIL={counts['FAIL']} "

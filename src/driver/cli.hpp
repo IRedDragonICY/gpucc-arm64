@@ -86,6 +86,10 @@ struct CliOpts {
 
     CliOpts();
 
+    uint32_t opt_level() const { return cf_opt_level(compile_flags); }
+    bool is_opt_o0() const { return cf_is_opt_o0(compile_flags); }
+    bool is_opt_size() const { return cf_is_opt_size(compile_flags); }
+
     bool has_link_payload_items() const {
         for (const auto& it : link_items) {
             if (it.kind == LinkInputKind::ObjectFile ||

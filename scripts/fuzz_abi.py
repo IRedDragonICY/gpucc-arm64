@@ -83,11 +83,46 @@ def default_compiler_bin(compiler: str) -> str:
         return shutil.which("gcc") or "gcc"
     if compiler == "clang":
         return shutil.which("clang") or "clang"
-    if compiler == "gpucc":
-        return str(ROOT / "build" / "gpucc")
-    if compiler == "gpucc-client":
-        return str(ROOT / "build" / "gpucc-client")
+    if compiler in ("gpucc", "gpucc-client"):
+        local = ROOT / "build" / compiler
+        if local.exists():
+            return str(local)
+        fallback = Path("/root/gpucc/build") / compiler
+        if fallback.exists():
+            return str(fallback)
+        return str(local)
     raise ValueError(f"Unknown compiler: {compiler}")
+
+
+def normalize_opt_flag(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        raise ValueError("Empty optimization level")
+    if s.startswith("-O"):
+        lvl = s[2:]
+    elif s.startswith("O") or s.startswith("o"):
+        lvl = s[1:]
+    elif s in ("0", "1", "2", "3", "s", "g", "z", "fast"):
+        lvl = s
+    else:
+        raise ValueError(f"Invalid optimization level '{raw}'")
+    if lvl not in ("0", "1", "2", "3", "s", "g", "z", "fast"):
+        raise ValueError(f"Unsupported optimization level '{raw}'")
+    return f"-O{lvl}"
+
+
+def parse_opt_levels_csv(csv_str: str) -> List[str]:
+    if not csv_str or not csv_str.strip():
+        return []
+    out: List[str] = []
+    for part in csv_str.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        fl = normalize_opt_flag(p)
+        if fl not in out:
+            out.append(fl)
+    return out
 
 
 _GCC_LT14_CACHE: Dict[str, bool] = {}
@@ -169,6 +204,9 @@ class CompilerDriver:
 
         self._lock = threading.Lock()
         self._worker_socks: Dict[int, str] = {}
+        self._slot_locks: Dict[int, threading.Lock] = {
+            slot: threading.Lock() for slot in range(self.daemons)
+        }
         self._spawned_socks: List[str] = []
 
         if self.compiler in ("gpucc", "gpucc-client") and os.path.exists(self.compiler_bin):
@@ -211,7 +249,7 @@ class CompilerDriver:
             warm_c = os.path.join(warm_dir, "warm.c")
             with open(warm_c, "w", encoding="utf-8") as wf:
                 wf.write("int main(void) { return 0; }\n")
-            warm_timeout = max(20.0, self.compile_timeout)
+            warm_timeout = max(30.0, self.compile_timeout)
             orig_to = self.compile_timeout
             self.compile_timeout = warm_timeout
             try:
@@ -238,7 +276,8 @@ class CompilerDriver:
         eff_flags = translate_abi_flags(raw_flags, self.compiler, self.compiler_bin)
 
         if self.compiler in ("gcc", "clang"):
-            cmd = [self.compiler_bin, *eff_flags, "-O2", "-w", f"-I{inc_dir}", "-c", src_c, "-o", out_o]
+            cc_opt = [] if any(f.startswith("-O") for f in eff_flags) else ["-O2"]
+            cmd = [self.compiler_bin, *eff_flags, *cc_opt, "-w", f"-I{inc_dir}", "-c", src_c, "-o", out_o]
         else:
             timeout_ms = max(1000, int(self.compile_timeout * 1000))
             env["GPUCC_TIMEOUT_MS"] = str(timeout_ms)
@@ -255,7 +294,14 @@ class CompilerDriver:
                 else:
                     cmd += ["--timeout-ms", str(timeout_ms)]
             cmd += [*eff_flags, "-c", f"-I{inc_dir}", src_c, "-o", out_o]
-        rc, out, err, to, dt = run_cmd(cmd, timeout=self.compile_timeout, env=env)
+        if self.compiler in ("gpucc", "gpucc-client"):
+            slot = 0 if self.daemon_sock else (worker_id % self.daemons)
+            with self._slot_locks[slot]:
+                rc, out, err, to, dt = run_cmd(cmd, timeout=self.compile_timeout + 3.0, env=env)
+            if rc == 124:
+                to = True
+        else:
+            rc, out, err, to, dt = run_cmd(cmd, timeout=self.compile_timeout, env=env)
         return rc, out, err, to, dt, cmd
 
     def cleanup(self) -> None:
@@ -270,11 +316,12 @@ class CompilerDriver:
                 run_cmd([self.compiler_bin, "--daemon-stop", "--daemon-sock", sock], timeout=5)
             except Exception:
                 pass
-            if os.path.exists(sock):
-                try:
-                    os.unlink(sock)
-                except OSError:
-                    pass
+            for sp in (sock, f"{sock}.lock"):
+                if os.path.exists(sp):
+                    try:
+                        os.unlink(sp)
+                    except OSError:
+                        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1372,44 +1419,80 @@ def run_bidirectional_triplet(
     run_timeout: float,
     worker_id: int,
     override_flags: Optional[Sequence[str]] = None,
+    opt_levels: Optional[Sequence[str]] = None,
+    mixed_opt: bool = False,
 ) -> Dict[str, Any]:
     """
     Compile & run a triplet bidirectionally:
       Dir A (ref -> target): ref compiles caller.c, target compiles callee.c
       Dir B (target -> ref): target compiles caller.c, ref compiles callee.c
+    With --opt-levels, repeats across all specified target optimization levels against ref (-O2).
+    With --mixed-opt, additionally tests intra-target mixed-optimization links:
+      target (-O0) caller <-> target (-O3) callee AND target (-O3) caller <-> target (-O0) callee.
     """
     caller_c = os.path.join(src_dir, "caller.c")
     callee_c = os.path.join(src_dir, "callee.c")
     triplet_flags = list(override_flags) if override_flags is not None else parse_triplet_flags(src_dir)
+    has_pthread = "-pthread" in triplet_flags or "-lpthread" in triplet_flags
 
-    ref_caller_o = os.path.join(work_dir, "ref_caller.o")
-    ref_callee_o = os.path.join(work_dir, "ref_callee.o")
-    tgt_caller_o = os.path.join(work_dir, "tgt_caller.o")
-    tgt_callee_o = os.path.join(work_dir, "tgt_callee.o")
+    obj_cache: Dict[Tuple[str, str, str], Tuple[bool, Optional[Dict[str, Any]], str]] = {}
 
-    def eval_dir(dir_name: str, caller_drv: CompilerDriver, callee_drv: CompilerDriver, c_o: str, e_o: str) -> Dict[str, Any]:
-        rc, out, err, to, dt, cmd = caller_drv.compile_obj(
-            caller_c, c_o, src_dir, worker_id, extra_flags=triplet_flags
+    def get_compiled_obj(
+        role: str, unit_name: str, unit_src: str, drv: CompilerDriver, opt_fl: str
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        key = (role, unit_name, opt_fl)
+        if key in obj_cache:
+            return obj_cache[key]
+        opt_tag = opt_fl[1:] if opt_fl.startswith("-") else (opt_fl or "default")
+        stem = "caller" if unit_name == "caller.c" else "callee"
+        out_o = os.path.join(work_dir, f"{role}_{stem}_{opt_tag}.o")
+        flags = [f for f in triplet_flags if not re.match(r"^-O(?:[0123sgz]|fast)?$", f)]
+        if opt_fl:
+            flags.append(opt_fl)
+        rc, out, err, to, _, _ = drv.compile_obj(
+            unit_src, out_o, src_dir, worker_id, extra_flags=flags
         )
         if to:
-            return {"dir": dir_name, "status": "COMPILE_TIMEOUT", "unit": "caller.c", "compiler": caller_drv.compiler}
-        if rc != 0 or not os.path.isfile(c_o):
+            fail = {"status": "COMPILE_TIMEOUT", "unit": unit_name, "compiler": drv.compiler, "opt": opt_fl}
+            obj_cache[key] = (False, fail, out_o)
+            return False, fail, out_o
+        if rc != 0 or not os.path.isfile(out_o):
             detail = (err or out)[-500:]
-            is_vf = caller_drv.verify and bool(re.search(r"verify|verifier|invariant|brace mismatch", detail, re.IGNORECASE))
-            return {"dir": dir_name, "status": "VERIFY_FAIL" if is_vf else "COMPILE_FAIL", "unit": "caller.c", "compiler": caller_drv.compiler, "detail": detail}
+            is_vf = drv.verify and bool(
+                re.search(r"verify|verifier|invariant|brace mismatch", detail, re.IGNORECASE)
+            )
+            fail = {
+                "status": "VERIFY_FAIL" if is_vf else "COMPILE_FAIL",
+                "unit": unit_name,
+                "compiler": drv.compiler,
+                "opt": opt_fl,
+                "detail": detail,
+            }
+            obj_cache[key] = (False, fail, out_o)
+            return False, fail, out_o
+        obj_cache[key] = (True, None, out_o)
+        return True, None, out_o
 
-        rc, out, err, to, dt, cmd = callee_drv.compile_obj(
-            callee_c, e_o, src_dir, worker_id, extra_flags=triplet_flags
-        )
-        if to:
-            return {"dir": dir_name, "status": "COMPILE_TIMEOUT", "unit": "callee.c", "compiler": callee_drv.compiler}
-        if rc != 0 or not os.path.isfile(e_o):
-            detail = (err or out)[-500:]
-            is_vf = callee_drv.verify and bool(re.search(r"verify|verifier|invariant|brace mismatch", detail, re.IGNORECASE))
-            return {"dir": dir_name, "status": "VERIFY_FAIL" if is_vf else "COMPILE_FAIL", "unit": "callee.c", "compiler": callee_drv.compiler, "detail": detail}
+    def eval_link_pair(
+        dir_name: str,
+        caller_role: str,
+        caller_drv: CompilerDriver,
+        caller_opt: str,
+        callee_role: str,
+        callee_drv: CompilerDriver,
+        callee_opt: str,
+    ) -> Dict[str, Any]:
+        ok_c, err_c, c_o = get_compiled_obj(caller_role, "caller.c", caller_c, caller_drv, caller_opt)
+        if not ok_c:
+            assert err_c is not None
+            return {"dir": dir_name, **err_c}
+        ok_e, err_e, e_o = get_compiled_obj(callee_role, "callee.c", callee_c, callee_drv, callee_opt)
+        if not ok_e:
+            assert err_e is not None
+            return {"dir": dir_name, **err_e}
 
-        exe = os.path.join(work_dir, f"abi_{dir_name}.bin")
-        has_pthread = "-pthread" in triplet_flags or "-lpthread" in triplet_flags
+        safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", dir_name)
+        exe = os.path.join(work_dir, f"abi_{safe_name}.bin")
         link_cmd = [ref_drv.compiler_bin, c_o, e_o] + (["-pthread"] if has_pthread else []) + ["-o", exe, "-lm"]
         rc, out, err, to, _ = run_cmd(link_cmd, timeout=ref_drv.compile_timeout)
         if to or rc != 0 or not os.path.isfile(exe):
@@ -1425,14 +1508,54 @@ def run_bidirectional_triplet(
             return {"dir": dir_name, "status": "ABI_MISMATCH", "detail": f"Missing ABI_OK: {out[:200]}"}
         return {"dir": dir_name, "status": "PASS", "run_s": round(r_dt, 4), "stdout": out.strip()}
 
-    dir_a = eval_dir("ref_to_target", ref_drv, target_drv, ref_caller_o, tgt_callee_o)
-    dir_b = eval_dir("target_to_ref", target_drv, ref_drv, tgt_caller_o, ref_callee_o)
-    passed = (dir_a["status"] == "PASS") and (dir_b["status"] == "PASS")
+    # Legacy fast path when neither --opt-levels nor --mixed-opt is passed
+    if not opt_levels and not mixed_opt:
+        dir_a = eval_link_pair("ref_to_target", "ref", ref_drv, "", "tgt", target_drv, "")
+        dir_b = eval_link_pair("target_to_ref", "tgt", target_drv, "", "ref", ref_drv, "")
+        passed = (dir_a["status"] == "PASS") and (dir_b["status"] == "PASS")
+        return {
+            "label": label,
+            "status": "PASS" if passed else "FAIL",
+            "dir_a": dir_a,
+            "dir_b": dir_b,
+            "links": [dir_a, dir_b],
+        }
+
+    links: List[Dict[str, Any]] = []
+    dir_a_list: List[Dict[str, Any]] = []
+    dir_b_list: List[Dict[str, Any]] = []
+
+    active_opts = list(opt_levels) if opt_levels else [""]
+    for opt_fl in active_opts:
+        sfx = f"@{opt_fl}" if opt_fl else ""
+        da = eval_link_pair(f"ref_to_target{sfx}", "ref", ref_drv, "-O2", "tgt", target_drv, opt_fl)
+        db = eval_link_pair(f"target_to_ref{sfx}", "tgt", target_drv, opt_fl, "ref", ref_drv, "-O2")
+        dir_a_list.append(da)
+        dir_b_list.append(db)
+        links.extend([da, db])
+
+    mixed_links: List[Dict[str, Any]] = []
+    if mixed_opt:
+        m03 = eval_link_pair("mixed_target_O0_to_O3", "tgt", target_drv, "-O0", "tgt", target_drv, "-O3")
+        m30 = eval_link_pair("mixed_target_O3_to_O0", "tgt", target_drv, "-O3", "tgt", target_drv, "-O0")
+        mixed_links.extend([m03, m30])
+        links.extend(mixed_links)
+
+    passed = all(lnk["status"] == "PASS" for lnk in links)
+    rep_dir_a = next((d for d in dir_a_list if d["status"] != "PASS"), dir_a_list[0])
+    rep_dir_b = next((d for d in dir_b_list if d["status"] != "PASS"), dir_b_list[0])
+    if rep_dir_a["status"] == "PASS" and rep_dir_b["status"] == "PASS" and mixed_links:
+        bad_mix = next((m for m in mixed_links if m["status"] != "PASS"), None)
+        if bad_mix is not None:
+            rep_dir_a = bad_mix
+
     return {
         "label": label,
         "status": "PASS" if passed else "FAIL",
-        "dir_a": dir_a,
-        "dir_b": dir_b,
+        "dir_a": rep_dir_a,
+        "dir_b": rep_dir_b,
+        "links": links,
+        "mixed_links": mixed_links,
     }
 
 
@@ -1445,6 +1568,8 @@ def run_seed_job(
     out_dir: str,
     worker_id: int,
     std: str = "c99",
+    opt_levels: Optional[Sequence[str]] = None,
+    mixed_opt: bool = False,
 ) -> Dict[str, Any]:
     sdir = os.path.join(tmp_root, f"seed_{seed}")
     os.makedirs(sdir, exist_ok=True)
@@ -1466,6 +1591,8 @@ def run_seed_job(
             run_timeout,
             worker_id,
             override_flags=[f"-std={std}"],
+            opt_levels=opt_levels,
+            mixed_opt=mixed_opt,
         )
         res["seed"] = seed
         if res["status"] != "PASS":
@@ -1488,12 +1615,22 @@ def run_static_case_job(
     run_timeout: float,
     tmp_root: str,
     worker_id: int,
+    opt_levels: Optional[Sequence[str]] = None,
+    mixed_opt: bool = False,
 ) -> Dict[str, Any]:
     wdir = os.path.join(tmp_root, case_dir.name)
     os.makedirs(wdir, exist_ok=True)
     try:
         return run_bidirectional_triplet(
-            case_dir.name, str(case_dir), wdir, ref_drv, target_drv, run_timeout, worker_id
+            case_dir.name,
+            str(case_dir),
+            wdir,
+            ref_drv,
+            target_drv,
+            run_timeout,
+            worker_id,
+            opt_levels=opt_levels,
+            mixed_opt=mixed_opt,
         )
     finally:
         shutil.rmtree(wdir, ignore_errors=True)
@@ -1532,6 +1669,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Shared gpucc daemon count when --daemon-sock is omitted (default: 1, capped at 2)",
     )
     p.add_argument("--verify", action="store_true", help="Pass --verify to gpucc/gpucc-client")
+    p.add_argument(
+        "--opt-levels",
+        default="",
+        help="Comma-separated target optimization levels (e.g. O0,O2,O3) tested bidirectionally against ref (-O2)",
+    )
+    p.add_argument(
+        "--mixed-opt",
+        action="store_true",
+        help="Also verify intra-target mixed-optimization links (target -O0 caller <-> target -O3 callee and vice versa)",
+    )
     p.add_argument("--seeds", type=int, default=None, help="Number of random seeds (default: 100 when --static-suite is omitted)")
     p.add_argument("--seed-start", type=int, default=1, help="Starting seed integer (default: 1)")
     p.add_argument("--jobs", type=int, default=16, help="Parallel worker count (default: 16)")
@@ -1560,8 +1707,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _coalesce_hyphen_args(raw_argv: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok in ("--opt-levels", "--std") and i + 1 < n and (
+            raw_argv[i + 1].startswith("-O") or raw_argv[i + 1].startswith("-std=")
+        ):
+            out.append(f"{tok}={raw_argv[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def main() -> int:
-    args = build_arg_parser().parse_args()
+    args = build_arg_parser().parse_args(_coalesce_hyphen_args(sys.argv[1:]))
+    try:
+        opt_levels = parse_opt_levels_csv(args.opt_levels)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    links_per_case = (2 * (len(opt_levels) if opt_levels else 1)) + (2 if args.mixed_opt else 0)
     explicit_seeds = args.seeds is not None
     num_seeds = args.seeds if args.seeds is not None else (0 if args.static_suite else 100)
 
@@ -1596,14 +1766,20 @@ def main() -> int:
     try:
         target_drv.prewarm_daemons(tmp_root)
         results: List[Dict[str, Any]] = []
+        opt_tag = ""
+        if opt_levels:
+            opt_tag += f" opt_levels={','.join(opt_levels)}"
+        if args.mixed_opt:
+            opt_tag += " mixed_opt=O0<->O3"
+
         if args.static_suite:
             if not (STATIC_ABI_DIR / "manifest.json").is_file():
                 export_static_suite(STATIC_ABI_DIR)
             cases = sorted([p for p in STATIC_ABI_DIR.iterdir() if p.is_dir() and p.name.startswith("case_")])
-            mode_label = f"static-suite ({len(cases)} cases, {2 * len(cases)} directional links)"
+            mode_label = f"static-suite ({len(cases)} cases, {links_per_case * len(cases)} directional links)"
             print(
                 f"[fuzz_abi] ref={args.ref_compiler} <-> target={args.compiler} ({target_drv.compiler_bin}) "
-                f"mode={mode_label} jobs={args.jobs}",
+                f"mode={mode_label}{opt_tag} jobs={args.jobs}",
                 flush=True,
             )
             max_w = max(1, args.jobs)
@@ -1614,7 +1790,16 @@ def main() -> int:
             def _run_static(cdir: Path) -> Dict[str, Any]:
                 wid = slot_q.get()
                 try:
-                    return run_static_case_job(cdir, ref_drv, target_drv, args.run_timeout, tmp_root, wid)
+                    return run_static_case_job(
+                        cdir,
+                        ref_drv,
+                        target_drv,
+                        args.run_timeout,
+                        tmp_root,
+                        wid,
+                        opt_levels=opt_levels,
+                        mixed_opt=args.mixed_opt,
+                    )
                 finally:
                     slot_q.put(wid)
 
@@ -1625,8 +1810,11 @@ def main() -> int:
                     res = fut.result()
                     static_results.append(res)
                     if res["status"] != "PASS":
+                        bad_lnks = [
+                            f"{l['dir']}={l['status']}" for l in res.get("links", []) if l["status"] != "PASS"
+                        ]
                         print(
-                            f"  [FAIL] {res['label']} dir_a={res['dir_a']['status']} dir_b={res['dir_b']['status']}",
+                            f"  [FAIL] {res['label']} {' '.join(bad_lnks)}",
                             flush=True,
                         )
             static_results.sort(key=lambda r: r["label"])
@@ -1634,10 +1822,10 @@ def main() -> int:
 
         if num_seeds > 0:
             seeds = list(range(args.seed_start, args.seed_start + num_seeds))
-            mode_label = f"fuzz std={args.std} seeds={args.seed_start}..{args.seed_start + num_seeds - 1} ({num_seeds} seeds, {2 * num_seeds} directional links)"
+            mode_label = f"fuzz std={args.std} seeds={args.seed_start}..{args.seed_start + num_seeds - 1} ({num_seeds} seeds, {links_per_case * num_seeds} directional links)"
             print(
                 f"[fuzz_abi] ref={args.ref_compiler} <-> target={args.compiler} ({target_drv.compiler_bin}) "
-                f"mode={mode_label} jobs={args.jobs}",
+                f"mode={mode_label}{opt_tag} jobs={args.jobs}",
                 flush=True,
             )
             max_w = max(1, args.jobs)
@@ -1649,7 +1837,16 @@ def main() -> int:
                 wid = slot_q2.get()
                 try:
                     return run_seed_job(
-                        seed, ref_drv, target_drv, args.run_timeout, tmp_root, args.out_dir, wid, std=args.std
+                        seed,
+                        ref_drv,
+                        target_drv,
+                        args.run_timeout,
+                        tmp_root,
+                        args.out_dir,
+                        wid,
+                        std=args.std,
+                        opt_levels=opt_levels,
+                        mixed_opt=args.mixed_opt,
                     )
                 finally:
                     slot_q2.put(wid)
@@ -1666,11 +1863,12 @@ def main() -> int:
                     if res["status"] == "PASS":
                         pass_n += 1
                     else:
-                        print(
-                            f"  [FAIL] {res['label']} dir_a={res['dir_a']['status']}({res['dir_a'].get('detail','')[:80]}) "
-                            f"dir_b={res['dir_b']['status']}({res['dir_b'].get('detail','')[:80]})",
-                            flush=True,
-                        )
+                        bad_lnks = [
+                            f"{l['dir']}={l['status']}({str(l.get('detail',''))[:60]})"
+                            for l in res.get("links", [])
+                            if l["status"] != "PASS"
+                        ]
+                        print(f"  [FAIL] {res['label']} {' '.join(bad_lnks)}", flush=True)
                     if done_n % max(1, min(50, len(seeds) // 4 or 1)) == 0 or done_n == len(seeds):
                         print(f"  progress {done_n}/{len(seeds)}: PASS={pass_n}/{done_n}", flush=True)
             seed_results.sort(key=lambda r: r["seed"])
@@ -1681,13 +1879,21 @@ def main() -> int:
         pass_cases = sum(1 for r in results if r["status"] == "PASS")
         dir_a_pass = sum(1 for r in results if r["dir_a"]["status"] == "PASS")
         dir_b_pass = sum(1 for r in results if r["dir_b"]["status"] == "PASS")
-        total_dirs = 2 * total_cases
-        pass_dirs = dir_a_pass + dir_b_pass
+        total_dirs = sum(len(r.get("links", [r["dir_a"], r["dir_b"]])) for r in results)
+        pass_dirs = sum(
+            sum(1 for l in r.get("links", [r["dir_a"], r["dir_b"]]) if l["status"] == "PASS")
+            for r in results
+        )
+        mixed_total = sum(len(r.get("mixed_links", [])) for r in results)
+        mixed_pass = sum(
+            sum(1 for l in r.get("mixed_links", []) if l["status"] == "PASS")
+            for r in results
+        )
 
         dir_breakdown: Counter = Counter()
         for r in results:
-            dir_breakdown[f"dir_a:{r['dir_a']['status']}"] += 1
-            dir_breakdown[f"dir_b:{r['dir_b']['status']}"] += 1
+            for l in r.get("links", [r["dir_a"], r["dir_b"]]):
+                dir_breakdown[f"{l['dir']}:{l['status']}"] += 1
 
         failures = [r for r in results if r["status"] != "PASS"]
         summary = {
@@ -1695,11 +1901,15 @@ def main() -> int:
             "target_compiler": args.compiler,
             "target_bin": target_drv.compiler_bin,
             "std": args.std,
+            "opt_levels": opt_levels,
+            "mixed_opt": args.mixed_opt,
             "static_suite": args.static_suite,
             "total_cases": total_cases,
             "pass_cases": pass_cases,
             "total_directional_links": total_dirs,
             "pass_directional_links": pass_dirs,
+            "mixed_opt_links_total": mixed_total,
+            "mixed_opt_links_pass": mixed_pass,
             "dir_a_pass": dir_a_pass,
             "dir_b_pass": dir_b_pass,
             "pass_rate_pct": round(100.0 * pass_cases / max(1, total_cases), 2),
@@ -1708,9 +1918,10 @@ def main() -> int:
             "failures": failures,
         }
 
+        mix_note = f" | MIXED_O0_O3={mixed_pass}/{mixed_total}" if args.mixed_opt else ""
         print(
             f"\n[fuzz_abi] SUMMARY: CASES={pass_cases}/{total_cases} ({summary['pass_rate_pct']}%) | "
-            f"LINKS={pass_dirs}/{total_dirs} (dir_a={dir_a_pass}/{total_cases}, dir_b={dir_b_pass}/{total_cases}) | "
+            f"LINKS={pass_dirs}/{total_dirs}{mix_note} | "
             f"wall={wall_s}s",
             flush=True,
         )

@@ -140,6 +140,21 @@ const char* ir_opcode_name(uint8_t op) {
     }
 }
 
+namespace {
+
+inline uint8_t callee_saved_reg_bit(uint8_t r) {
+    switch (r) {
+        case RBX: return 1u << 0;
+        case R12: return 1u << 1;
+        case R13: return 1u << 2;
+        case R14: return 1u << 3;
+        case R15: return 1u << 4;
+        default:  return 0u;
+    }
+}
+
+} // namespace
+
 bool verify_ir_function(
     const char* func_name,
     const IrFuncMeta& meta,
@@ -166,6 +181,30 @@ bool verify_ir_function(
         return false;
     }
 
+    if ((meta.used_callee_mask & ~0x1Fu) != 0u) {
+        snprintf(buf, sizeof(buf),
+                 "IR func '%s': invalid used_callee_mask 0x%x (upper bits outside 0x1F set)",
+                 fn, (unsigned)meta.used_callee_mask);
+        err_out = buf;
+        return false;
+    }
+
+    if (meta.used_callee_mask != 0u && meta.callee_save_base > -8) {
+        snprintf(buf, sizeof(buf),
+                 "IR func '%s': invalid callee_save_base %d with used_callee_mask=0x%x (expected <= -8)",
+                 fn, meta.callee_save_base, (unsigned)meta.used_callee_mask);
+        err_out = buf;
+        return false;
+    }
+
+    bool has_inline_asm = false;
+    for (uint32_t k = 0; k < meta.ir_len; k++) {
+        if (ops[k].op == IR_INLINE_ASM || ops[k].op == IR_RAW_BYTES) {
+            has_inline_asm = true;
+            break;
+        }
+    }
+
     for (uint32_t k = 0; k < meta.ir_len; k++) {
         const IrOp& op = ops[k];
         if (op.op > IR_LEA_TLS) {
@@ -175,41 +214,342 @@ bool verify_ir_function(
             err_out = buf;
             return false;
         }
-        if (op.op == IR_XCHG_MR || op.op == IR_LOCK_XADD_MR || op.op == IR_LOCK_CMPXCHG_MR) {
-            if (op.aux != 1u && op.aux != 2u && op.aux != 4u && op.aux != 8u) {
-                snprintf(buf, sizeof(buf),
-                         "IR func '%s' op[%u]: %s invalid atomic width %u (expected 1/2/4/8)",
-                         fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
-                err_out = buf;
-                return false;
-            }
-        }
-        if (op.op == IR_LEA_TLS && op.r2 > 1u) {
+
+        auto fail_gp = [&](uint8_t r, const char* role) -> bool {
             snprintf(buf, sizeof(buf),
-                     "IR func '%s' op[%u]: IR_LEA_TLS invalid model r2=%u (expected 0=LE or 1=IE)",
-                     fn, k, (unsigned)op.r2);
+                     "IR func '%s' op[%u]: %s invalid GP reg %s=%u (expected < 16)",
+                     fn, k, ir_opcode_name(op.op), role, (unsigned)r);
             err_out = buf;
             return false;
-        }
-        if (op.op == IR_RAW_BYTES) {
-            if (op.r1 < 1 || op.r1 > 8) {
-                snprintf(buf, sizeof(buf),
-                         "IR func '%s' op[%u]: IR_RAW_BYTES invalid byte length r1=%u (expected 1..8)",
-                         fn, k, (unsigned)op.r1);
-                err_out = buf;
-                return false;
+        };
+        auto fail_xmm = [&](uint8_t r, const char* role) -> bool {
+            snprintf(buf, sizeof(buf),
+                     "IR func '%s' op[%u]: %s invalid XMM reg %s=%u (expected < 16)",
+                     fn, k, ir_opcode_name(op.op), role, (unsigned)r);
+            err_out = buf;
+            return false;
+        };
+        auto fail_cc = [&](uint8_t cc, const char* role) -> bool {
+            snprintf(buf, sizeof(buf),
+                     "IR func '%s' op[%u]: %s invalid condition code %s=%u (expected < 16)",
+                     fn, k, ir_opcode_name(op.op), role, (unsigned)cc);
+            err_out = buf;
+            return false;
+        };
+        auto check_gp_write = [&](uint8_t dst, const char* role) -> bool {
+            if (dst >= 16u) return fail_gp(dst, role);
+            if (!has_inline_asm) {
+                uint8_t cbit = callee_saved_reg_bit(dst);
+                if (cbit != 0u && (meta.used_callee_mask & cbit) == 0u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s writes callee-saved GP reg %u without used_callee_mask bit (mask=0x%x)",
+                             fn, k, ir_opcode_name(op.op), (unsigned)dst, (unsigned)meta.used_callee_mask);
+                    err_out = buf;
+                    return false;
+                }
             }
-        }
-        if (op.op == IR_JMP || op.op == IR_JCC) {
-            uint32_t tgt = (uint32_t)op.imm;
-            if ((op.imm >> 32) != 0 || tgt > meta.ir_len) {
+            return true;
+        };
+        auto check_jmp_tgt = [&](uint64_t imm) -> bool {
+            uint32_t tgt = (uint32_t)imm;
+            if ((imm >> 32) != 0ULL || tgt >= meta.ir_len) {
                 snprintf(buf, sizeof(buf),
-                         "IR func '%s' op[%u]: %s jump target 0x%llx out of bounds (ir_len=%u)",
+                         "IR func '%s' op[%u]: %s target 0x%llx out of bounds (ir_len=%u)",
                          fn, k, ir_opcode_name(op.op),
-                         (unsigned long long)op.imm, meta.ir_len);
+                         (unsigned long long)imm, meta.ir_len);
                 err_out = buf;
                 return false;
             }
+            return true;
+        };
+
+        switch (op.op) {
+            case IR_NOP:
+            case IR_UD2:
+            case IR_RET:
+            case IR_LEAVE:
+            case IR_CQO:
+            case IR_CDQ:
+            case IR_REP_MOVSB:
+            case IR_REP_STOSB:
+            case IR_ASM_BARRIER:
+            case IR_INLINE_ASM:
+            case IR_CLABEL:
+            case IR_MFENCE:
+            case IR_CALL_SYM:
+                break;
+
+            case IR_PROLOGUE_SUB_RSP:
+                if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                if (op.r2 > 1u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_PROLOGUE_SUB_RSP invalid stack-params flag r2=%u (expected 0/1)",
+                             fn, k, (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                if ((op.imm >> 32) != 0ULL || (op.imm & 15ULL) != 0ULL) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_PROLOGUE_SUB_RSP frame size 0x%llx is not 16-byte aligned",
+                             fn, k, (unsigned long long)op.imm);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_RAW_BYTES:
+                if (op.r1 < 1u || op.r1 > 8u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_RAW_BYTES invalid byte length r1=%u (expected 1..8)",
+                             fn, k, (unsigned)op.r1);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_JMP:
+                if (!check_jmp_tgt(op.imm)) return false;
+                break;
+
+            case IR_JCC:
+                if (op.r1 >= 16u) return fail_cc(op.r1, "r1");
+                if (!check_jmp_tgt(op.imm)) return false;
+                break;
+
+            case IR_SETCC:
+                if (op.r1 >= 16u) return fail_cc(op.r1, "r1");
+                if (!check_gp_write(op.r2, "r2")) return false;
+                break;
+
+            case IR_CALL_R64:
+                if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                if (op.r2 > 1u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_CALL_R64 invalid mode r2=%u (expected 0=call or 1=jmp)",
+                             fn, k, (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_LEA:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 == 255u) {
+                    if (!check_jmp_tgt(op.imm)) return false;
+                } else if (op.r2 >= 16u) {
+                    return fail_gp(op.r2, "r2");
+                }
+                break;
+
+            case IR_LEA_RIP_RELOC:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 > REL_BSS) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_LEA_RIP_RELOC invalid reloc target kind r2=%u (expected <= %u)",
+                             fn, k, (unsigned)op.r2, (unsigned)REL_BSS);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_LEA_TLS:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 > 1u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_LEA_TLS invalid model r2=%u (expected 0=LE or 1=IE)",
+                             fn, k, (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            // Single GP read-only
+            case IR_PUSH:
+            case IR_CMP_RI64:
+            case IR_CMP_RI32:
+            case IR_IDIV64:
+            case IR_DIV64:
+            case IR_MUL64:
+            case IR_IDIV32:
+            case IR_DIV32:
+                if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                break;
+
+            // Single GP write
+            case IR_POP:
+            case IR_MOV_RI64:
+            case IR_MOV_RI32:
+            case IR_MOV_RIP_GOT:
+            case IR_MOV_SYM_32S:
+            case IR_ADD_RI64:
+            case IR_OR_RI64:
+            case IR_AND_RI64:
+            case IR_SUB_RI64:
+            case IR_XOR_RI64:
+            case IR_ADD_RI32:
+            case IR_OR_RI32:
+            case IR_AND_RI32:
+            case IR_SUB_RI32:
+            case IR_XOR_RI32:
+            case IR_NEG64:
+            case IR_NOT64:
+            case IR_NEG32:
+            case IR_NOT32:
+            case IR_SHL_CL64:
+            case IR_SHR_CL64:
+            case IR_SAR_CL64:
+            case IR_SHL_CL32:
+            case IR_SHR_CL32:
+            case IR_SAR_CL32:
+            case IR_BSWAP32:
+            case IR_BSWAP64:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                break;
+
+            // Immediate shifts: r1 = GP dst (written), r2 = shift immediate (< 64)
+            case IR_SHL_I64:
+            case IR_SHR_I64:
+            case IR_SAR_I64:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 64u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid shift amount r2=%u (expected < 64)",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            // Two GP read-only (memory stores / compare / test)
+            case IR_MOV_MR64:
+            case IR_MOV_MR32:
+            case IR_MOV_MR16:
+            case IR_MOV_MR8:
+            case IR_CMP_RR64:
+            case IR_TEST_RR64:
+            case IR_CMP_RR32:
+            case IR_TEST_RR32:
+                if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                break;
+
+            // Two GP: r1 = dst (written), r2 = src/base (read)
+            case IR_MOV_RR64:
+            case IR_MOV_RR32:
+            case IR_MOV_RM64:
+            case IR_MOV_RM32:
+            case IR_MOVSXD_RM:
+            case IR_MOVSX_RM8:
+            case IR_MOVZX_RM8:
+            case IR_MOVSX_RM16:
+            case IR_MOVZX_RM16:
+            case IR_MOVSX_RR8:
+            case IR_MOVZX_RR8:
+            case IR_MOVSX_RR16:
+            case IR_MOVZX_RR16:
+            case IR_MOVSXD_RR:
+            case IR_ADD_RR64:
+            case IR_SUB_RR64:
+            case IR_AND_RR64:
+            case IR_OR_RR64:
+            case IR_XOR_RR64:
+            case IR_ADD_RR32:
+            case IR_SUB_RR32:
+            case IR_AND_RR32:
+            case IR_OR_RR32:
+            case IR_XOR_RR32:
+            case IR_IMUL_RR64:
+            case IR_IMUL_RR32:
+            case IR_IMUL_RRI64:
+            case IR_BSR32:
+            case IR_BSR64:
+            case IR_BSF32:
+            case IR_BSF64:
+            case IR_POPCNT32:
+            case IR_POPCNT64:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                break;
+
+            // C11 Atomics
+            case IR_XCHG_MR:
+            case IR_LOCK_XADD_MR:
+                if (op.aux != 1u && op.aux != 2u && op.aux != 4u && op.aux != 8u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid atomic width %u (expected 1/2/4/8)",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                    err_out = buf;
+                    return false;
+                }
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                break;
+
+            case IR_LOCK_CMPXCHG_MR:
+                if (op.aux != 1u && op.aux != 2u && op.aux != 4u && op.aux != 8u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid atomic width %u (expected 1/2/4/8)",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                    err_out = buf;
+                    return false;
+                }
+                if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                break;
+
+            // SSE2 XMM, XMM
+            case IR_MOVSD_RR:
+            case IR_MOVSS_RR:
+            case IR_ADDSD:
+            case IR_SUBSD:
+            case IR_MULSD:
+            case IR_DIVSD:
+            case IR_ADDSS:
+            case IR_SUBSS:
+            case IR_MULSS:
+            case IR_DIVSS:
+            case IR_UCOMISD:
+            case IR_UCOMISS:
+            case IR_PXOR_XX:
+            case IR_CVTSS2SD:
+            case IR_CVTSD2SS:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                break;
+
+            // SSE2 XMM dst, GP src/base
+            case IR_MOVSD_XM:
+            case IR_MOVSS_XM:
+            case IR_MOVQ_XR:
+            case IR_MOVD_XR:
+            case IR_CVTSI2SD64:
+            case IR_CVTSI2SS64:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                break;
+
+            // SSE2 GP base, XMM src
+            case IR_MOVSD_MX:
+            case IR_MOVSS_MX:
+                if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                break;
+
+            // SSE2 GP dst (written), XMM src
+            case IR_MOVQ_RX:
+            case IR_MOVD_RX:
+            case IR_CVTTSD2SI64:
+            case IR_CVTTSS2SI64:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                break;
+
+            default:
+                snprintf(buf, sizeof(buf),
+                         "IR func '%s' op[%u]: unhandled opcode %u",
+                         fn, k, (unsigned)op.op);
+                err_out = buf;
+                return false;
         }
     }
     return true;

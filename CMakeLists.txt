@@ -269,10 +269,20 @@ add_test(NAME gpu_linker_conformance
         --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
         --verify-elf --jobs 8
 )
+add_test(NAME opt_torture_matrix
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_opt_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --opt-levels O0,O1,O2,O3,Os --mixed-opt --batch-check --check-transforms
+        --jobs 8 --verify
+)
+add_test(NAME opt_microbenchmarks_smoke
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/bench_opt_quality.py
+        --quick --suite micro --modes gpucc-client:-O0,gpucc-client:-O2,gcc:-O2 --verify
+)
 
 set_tests_properties(
-    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped gpu_linker_conformance
-    PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120
+    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped gpu_linker_conformance opt_torture_matrix opt_microbenchmarks_smoke
+    PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 180
 )
 
 # On-demand thorough & nightly verification targets
@@ -285,8 +295,26 @@ add_custom_target(check-torture
 )
 add_custom_target(check-csmith
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/fuzz_csmith.py
-        --profile c99-full --seeds 100 --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --profile c99-full --seeds 100 --opt-levels O0,O1,O2,O3 --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
         --jobs 16 --verify
+    DEPENDS gpucc gpucc-client
+    USES_TERMINAL
+)
+add_custom_target(check-opt
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_opt_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --opt-levels O0,O1,O2,O3,Os,Ofast --also-suites c11-c23,c-testsuite
+        --mixed-opt --batch-check --check-transforms --jobs 8 --verify
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/fuzz_abi.py
+        --static-suite --opt-levels O0,O2,O3 --mixed-opt
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --jobs 8 --verify
+    DEPENDS gpucc gpucc-client
+    USES_TERMINAL
+)
+add_custom_target(bench-opt-quality
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/bench_opt_quality.py
+        --suite micro --modes gpucc-client:-O0,gpucc-client:-O1,gpucc-client:-O2,gpucc-client:-O3,gcc:-O0,gcc:-O2,clang:-O2
+        --repeats 3 --verify --collect-ir-stats
     DEPENDS gpucc gpucc-client
     USES_TERMINAL
 )
@@ -305,5 +333,5 @@ add_custom_target(check-sanitizer
     USES_TERMINAL
 )
 add_custom_target(check-thorough
-    DEPENDS check-torture check-csmith check-benchmarks check-sanitizer
+    DEPENDS check-torture check-opt check-csmith check-benchmarks check-sanitizer
 )

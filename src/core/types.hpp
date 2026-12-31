@@ -14,9 +14,26 @@ enum CompileFlags : uint32_t {
     CF_SYNTAX_ONLY     = 1u << 6, // -fsyntax-only: run frontend + decl + codegen checks, skip ELF/link
     CF_STD_C11         = 1u << 7, // -std=c11 / -std=gnu11 (__STDC_VERSION__ == 201112L)
     CF_STD_C17         = 1u << 8, // -std=c17 / -std=gnu17 (__STDC_VERSION__ == 201710L)
-    CF_STD_C23         = 1u << 9, // -std=c23 / -std=gnu23 (__STDC_VERSION__ == 202311L + C23 keywords)
-    CF_STD_C89         = 1u << 10,// -std=c89 / -std=c90 / -ansi (omit __STDC_VERSION__)
-    CF_STD_MASK        = CF_STD_C11 | CF_STD_C17 | CF_STD_C23 | CF_STD_C89,
+    CF_STD_C23            = 1u << 9, // -std=c23 / -std=gnu23 (__STDC_VERSION__ == 202311L + C23 keywords)
+    CF_STD_C89            = 1u << 10,// -std=c89 / -std=c90 / -ansi (omit __STDC_VERSION__)
+    CF_STD_MASK           = CF_STD_C11 | CF_STD_C17 | CF_STD_C23 | CF_STD_C89,
+
+    // Optimization level & codegen control flags
+    CF_OPT_EXPLICIT       = 1u << 11,// explicit -O* flag was passed on CLI
+    CF_OPT_L0             = 0u,      // -O0 (when CF_OPT_EXPLICIT is set)
+    CF_OPT_L1             = 1u << 12,// -O, -O1, -Og
+    CF_OPT_L2             = 2u << 12,// -O2, -Os, -Oz
+    CF_OPT_L3             = 3u << 12,// -O3, -O4, -Ofast
+    CF_OPT_LEVEL_SHIFT    = 12,
+    CF_OPT_LEVEL_MASK     = 3u << 12,
+    CF_OPT_SIZE           = 1u << 14,// -Os, -Oz
+    CF_FAST_MATH          = 1u << 15,// -Ofast, -ffast-math
+    CF_WRAPV              = 1u << 16,// -fwrapv (cleared by -fno-wrapv)
+    CF_NO_STRICT_ALIASING = 1u << 17,// -fno-strict-aliasing (cleared by -fstrict-aliasing)
+    CF_NO_INLINE          = 1u << 18,// -fno-inline (cleared by -finline-functions / -finline)
+    CF_NO_UNROLL_LOOPS    = 1u << 19,// -fno-unroll-loops (cleared by -funroll-loops)
+    CF_NO_VECTORIZE       = 1u << 20,// -fno-tree-vectorize / -fno-vectorize (cleared by -ftree-vectorize / -fvectorize)
+    CF_OMIT_FRAME_PTR     = 1u << 21,// -fomit-frame-pointer (cleared by -fno-omit-frame-pointer)
 };
 
 #ifdef __CUDACC__
@@ -27,6 +44,15 @@ enum CompileFlags : uint32_t {
 GPUCC_CF_HD constexpr inline bool cf_is_c11_plus(uint32_t fl) { return (fl & (CF_STD_C11 | CF_STD_C17 | CF_STD_C23)) != 0u; }
 GPUCC_CF_HD constexpr inline bool cf_is_c17_plus(uint32_t fl) { return (fl & (CF_STD_C17 | CF_STD_C23)) != 0u; }
 GPUCC_CF_HD constexpr inline bool cf_is_c23(uint32_t fl)      { return (fl & CF_STD_C23) != 0u; }
+GPUCC_CF_HD constexpr inline uint32_t cf_opt_level(uint32_t fl) {
+    return (fl & CF_OPT_EXPLICIT) == 0u ? 1u : ((fl >> CF_OPT_LEVEL_SHIFT) & 3u);
+}
+GPUCC_CF_HD constexpr inline bool cf_is_opt_o0(uint32_t fl) {
+    return (fl & CF_OPT_EXPLICIT) != 0u && ((fl & CF_OPT_LEVEL_MASK) == 0u);
+}
+GPUCC_CF_HD constexpr inline bool cf_is_opt_size(uint32_t fl) {
+    return (fl & CF_OPT_SIZE) != 0u;
+}
 
 // ============================================================
 // Token Kinds (C99 + essential glibc/GNU compatibility tokens)

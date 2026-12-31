@@ -292,6 +292,153 @@ static int test_cli_parser() {
         CHECK(found_reentrant);
         CHECK(found_pthread_link);
     }
+
+    // Optimization level (-O*) and codegen control (-f*) CLI tests
+    {
+        // Default: no explicit -O flag -> cf_opt_level == 1, !cf_is_opt_o0, !cf_is_opt_size
+        CliOpts def_o;
+        CHECK((def_o.compile_flags & CF_OPT_EXPLICIT) == 0u);
+        CHECK(cf_opt_level(def_o.compile_flags) == 1u);
+        CHECK(!cf_is_opt_o0(def_o.compile_flags));
+        CHECK(!cf_is_opt_size(def_o.compile_flags));
+        CHECK(def_o.opt_level() == 1u && !def_o.is_opt_o0() && !def_o.is_opt_size());
+
+        // -O0
+        CliOpts o0;
+        CHECK(parse_with_flags({"-O0"}, o0));
+        CHECK((o0.compile_flags & CF_OPT_EXPLICIT) != 0u);
+        CHECK(cf_opt_level(o0.compile_flags) == 0u);
+        CHECK(cf_is_opt_o0(o0.compile_flags));
+        CHECK(!cf_is_opt_size(o0.compile_flags));
+
+        // -O, -O1, -Og
+        for (const char* fl : {"-O", "-O1", "-Og"}) {
+            CliOpts o1;
+            CHECK(parse_with_flags({fl}, o1));
+            CHECK((o1.compile_flags & CF_OPT_EXPLICIT) != 0u);
+            CHECK(cf_opt_level(o1.compile_flags) == 1u);
+            CHECK(!cf_is_opt_o0(o1.compile_flags));
+            CHECK(!cf_is_opt_size(o1.compile_flags));
+        }
+
+        // -O2
+        {
+            CliOpts o2;
+            CHECK(parse_with_flags({"-O2"}, o2));
+            CHECK(cf_opt_level(o2.compile_flags) == 2u);
+            CHECK(!cf_is_opt_o0(o2.compile_flags));
+            CHECK(!cf_is_opt_size(o2.compile_flags));
+        }
+
+        // -Os, -Oz
+        for (const char* fl : {"-Os", "-Oz"}) {
+            CliOpts os;
+            CHECK(parse_with_flags({fl}, os));
+            CHECK(cf_opt_level(os.compile_flags) == 2u);
+            CHECK(!cf_is_opt_o0(os.compile_flags));
+            CHECK(cf_is_opt_size(os.compile_flags));
+        }
+
+        // -O3, -O4
+        for (const char* fl : {"-O3", "-O4"}) {
+            CliOpts o3;
+            CHECK(parse_with_flags({fl}, o3));
+            CHECK(cf_opt_level(o3.compile_flags) == 3u);
+            CHECK(!cf_is_opt_o0(o3.compile_flags));
+            CHECK(!cf_is_opt_size(o3.compile_flags));
+            CHECK((o3.compile_flags & CF_FAST_MATH) == 0u);
+        }
+
+        // -Ofast
+        {
+            CliOpts of;
+            CHECK(parse_with_flags({"-Ofast"}, of));
+            CHECK(cf_opt_level(of.compile_flags) == 3u);
+            CHECK(!cf_is_opt_o0(of.compile_flags));
+            CHECK(!cf_is_opt_size(of.compile_flags));
+            CHECK((of.compile_flags & CF_FAST_MATH) != 0u);
+        }
+
+        // Last-flag-wins overrides across -O* levels
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-O3", "-O0"}, o));
+            CHECK(cf_opt_level(o.compile_flags) == 0u);
+            CHECK(cf_is_opt_o0(o.compile_flags));
+            CHECK(!cf_is_opt_size(o.compile_flags));
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-O0", "-O2"}, o));
+            CHECK(cf_opt_level(o.compile_flags) == 2u);
+            CHECK(!cf_is_opt_o0(o.compile_flags));
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-Os", "-O3"}, o));
+            CHECK(cf_opt_level(o.compile_flags) == 3u);
+            CHECK(!cf_is_opt_size(o.compile_flags));
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-Ofast", "-O2"}, o));
+            CHECK(cf_opt_level(o.compile_flags) == 2u);
+            CHECK((o.compile_flags & CF_FAST_MATH) == 0u);
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-ffast-math", "-O2"}, o));
+            CHECK(cf_opt_level(o.compile_flags) == 2u);
+            CHECK((o.compile_flags & CF_FAST_MATH) != 0u);
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-Ofast", "-fno-fast-math"}, o));
+            CHECK(cf_opt_level(o.compile_flags) == 3u);
+            CHECK((o.compile_flags & CF_FAST_MATH) == 0u);
+        }
+
+        // All -f* / -fno-* flags and last-flag-wins overrides
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({
+                "-fwrapv", "-fno-strict-aliasing", "-fno-inline",
+                "-fno-unroll-loops", "-fno-tree-vectorize", "-fomit-frame-pointer", "-ffast-math"
+            }, o));
+            CHECK((o.compile_flags & CF_WRAPV) != 0u);
+            CHECK((o.compile_flags & CF_NO_STRICT_ALIASING) != 0u);
+            CHECK((o.compile_flags & CF_NO_INLINE) != 0u);
+            CHECK((o.compile_flags & CF_NO_UNROLL_LOOPS) != 0u);
+            CHECK((o.compile_flags & CF_NO_VECTORIZE) != 0u);
+            CHECK((o.compile_flags & CF_OMIT_FRAME_PTR) != 0u);
+            CHECK((o.compile_flags & CF_FAST_MATH) != 0u);
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({
+                "-fwrapv", "-fno-wrapv",
+                "-fno-strict-aliasing", "-fstrict-aliasing",
+                "-fno-inline", "-finline-functions",
+                "-fno-unroll-loops", "-funroll-loops",
+                "-fno-vectorize", "-ftree-vectorize",
+                "-fomit-frame-pointer", "-fno-omit-frame-pointer",
+                "-ffast-math", "-fno-fast-math"
+            }, o));
+            CHECK((o.compile_flags & CF_WRAPV) == 0u);
+            CHECK((o.compile_flags & CF_NO_STRICT_ALIASING) == 0u);
+            CHECK((o.compile_flags & CF_NO_INLINE) == 0u);
+            CHECK((o.compile_flags & CF_NO_UNROLL_LOOPS) == 0u);
+            CHECK((o.compile_flags & CF_NO_VECTORIZE) == 0u);
+            CHECK((o.compile_flags & CF_OMIT_FRAME_PTR) == 0u);
+            CHECK((o.compile_flags & CF_FAST_MATH) == 0u);
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-fno-inline", "-finline", "-fno-tree-vectorize", "-fvectorize"}, o));
+            CHECK((o.compile_flags & CF_NO_INLINE) == 0u);
+            CHECK((o.compile_flags & CF_NO_VECTORIZE) == 0u);
+        }
+    }
     return 0;
 }
 
@@ -311,7 +458,7 @@ static int test_ir_verifier() {
     memset(ops.data(), 0, sizeof(IrOp) * ops.size());
     ops[0] = {IR_MOV_RI32, 0, 0, 0, 0, 42};
     ops[1] = {IR_RAW_BYTES, 1, 0, 0, 0, 0x90};
-    ops[2] = {IR_JCC, 0, 0, 0, 0, 4}; // branch to function end (ir_len) is valid!
+    ops[2] = {IR_JCC, CC_E, 0, 0, 0, 3}; // strict in-bounds branch target (< ir_len)
     ops[3] = {IR_RET, 0, 0, 0, 0, 0};
 
     IrFuncMeta meta{10, 4, 0, 0};
@@ -366,12 +513,148 @@ static int test_ir_verifier() {
     bad_ops[1].r1 = 9;
     CHECK(!verify_ir_function("bad_raw9", meta, 100, bad_ops.data(), err));
 
-    // OOB jump target (> ir_len and unpatched UINT32_MAX)
-    bad_ops = ops;
-    bad_ops[2].imm = 5;
-    CHECK(!verify_ir_function("bad_jmp_oob", meta, 100, bad_ops.data(), err));
-    bad_ops[2].imm = UINT32_MAX;
-    CHECK(!verify_ir_function("bad_jmp_unpatched", meta, 100, bad_ops.data(), err));
+    // Strict OOB jump targets: tgt == ir_len, tgt > ir_len, and unpatched UINT32_MAX
+    // for IR_JMP, IR_JCC, and IR_LEA(r2=255 computed-goto label address)
+    for (uint64_t bad_tgt : {(uint64_t)meta.ir_len, (uint64_t)(meta.ir_len + 1u), (uint64_t)UINT32_MAX, (uint64_t)(1ULL << 32)}) {
+        bad_ops = ops;
+        bad_ops[2] = {IR_JMP, 0, 0, 0, 0, bad_tgt};
+        CHECK(!verify_ir_function("bad_jmp_tgt", meta, 100, bad_ops.data(), err));
+
+        bad_ops[2] = {IR_JCC, CC_NE, 0, 0, 0, bad_tgt};
+        CHECK(!verify_ir_function("bad_jcc_tgt", meta, 100, bad_ops.data(), err));
+
+        bad_ops[2] = {IR_LEA, RAX, 255u, 0, 0, bad_tgt};
+        CHECK(!verify_ir_function("bad_lea_lbl_tgt", meta, 100, bad_ops.data(), err));
+    }
+    // Positive IR_LEA(r2=255) computed-goto label address with tgt < ir_len
+    {
+        auto ok_ops = ops;
+        ok_ops[2] = {IR_LEA, RAX, 255u, 0, 0, 3};
+        CHECK(verify_ir_function("good_lea_lbl", meta, 100, ok_ops.data(), err));
+    }
+
+    // Condition code bounds (< 16) for IR_JCC and IR_SETCC
+    {
+        auto cc_ops = ops;
+        cc_ops[2] = {IR_JCC, 15u, 0, 0, 0, 3};
+        CHECK(verify_ir_function("good_jcc_cc15", meta, 100, cc_ops.data(), err));
+        cc_ops[2] = {IR_JCC, 16u, 0, 0, 0, 3};
+        CHECK(!verify_ir_function("bad_jcc_cc16", meta, 100, cc_ops.data(), err));
+
+        cc_ops[2] = {IR_SETCC, 15u, RAX, 0, 0, 0};
+        CHECK(verify_ir_function("good_setcc_15", meta, 100, cc_ops.data(), err));
+        cc_ops[2] = {IR_SETCC, 16u, RAX, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_setcc_cc16", meta, 100, cc_ops.data(), err));
+        cc_ops[2] = {IR_SETCC, CC_E, 16u, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_setcc_gp16", meta, 100, cc_ops.data(), err));
+    }
+
+    // GP & XMM register index bounds (< 16) + IR_PROLOGUE_SUB_RSP 16B frame alignment
+    {
+        std::vector<IrOp> fn_ops = {
+            {IR_PUSH, RBP, 0, 0, 0, 0},
+            {IR_MOV_RR64, RBP, RSP, 0, 0, 0},
+            {IR_PROLOGUE_SUB_RSP, RSP, 0, 0, 0, 32},
+            {IR_ADDSD, XMM0, XMM15, 0, 0, 0},
+            {IR_CVTTSD2SI64, RAX, XMM15, 0, 0, 0},
+            {IR_LEAVE, 0, 0, 0, 0, 0},
+            {IR_RET, 0, 0, 0, 0, 0}
+        };
+        IrFuncMeta fn_meta{0, (uint32_t)fn_ops.size(), 0, 0};
+        CHECK(verify_ir_function("good_gp_xmm_fn", fn_meta, 64, fn_ops.data(), err));
+
+        // Unaligned IR_PROLOGUE_SUB_RSP frame size (24 is not multiple of 16)
+        auto b = fn_ops;
+        b[2].imm = 24;
+        CHECK(!verify_ir_function("bad_prologue_align", fn_meta, 64, b.data(), err));
+
+        // Invalid GP register (>= 16)
+        b = fn_ops;
+        b[1] = {IR_MOV_RR64, 16u, RSP, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_gp_dst16", fn_meta, 64, b.data(), err));
+        b = fn_ops;
+        b[1] = {IR_MOV_RR64, RBP, 17u, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_gp_src17", fn_meta, 64, b.data(), err));
+        b = fn_ops;
+        b[1] = {IR_LEA, RAX, 16u, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_lea_base16", fn_meta, 64, b.data(), err));
+
+        // Invalid XMM register (>= 16)
+        b = fn_ops;
+        b[3] = {IR_ADDSD, 16u, XMM1, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_xmm_dst16", fn_meta, 64, b.data(), err));
+        b = fn_ops;
+        b[3] = {IR_ADDSD, XMM0, 20u, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_xmm_src20", fn_meta, 64, b.data(), err));
+        b = fn_ops;
+        b[4] = {IR_CVTSI2SD64, 16u, RAX, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_cvtsi2sd_xmm16", fn_meta, 64, b.data(), err));
+        b = fn_ops;
+        b[4] = {IR_CVTTSD2SI64, RAX, 16u, 0, 0, 0};
+        CHECK(!verify_ir_function("bad_cvttsd2si_xmm16", fn_meta, 64, b.data(), err));
+    }
+
+    // Callee-saved register clobber invariants (used_callee_mask & callee_save_base)
+    {
+        static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+        std::vector<IrOp> cs_ops = {
+            {IR_PUSH, RBP, 0, 0, 0, 0},
+            {IR_MOV_RR64, RBP, RSP, 0, 0, 0},
+            {IR_PROLOGUE_SUB_RSP, RSP, 0, 0, 0, 48},
+            {IR_MOV_RI64, RBX, 0, 0, 0, 1},
+            {IR_ADD_RI64, R12, 0, 0, 0, 2},
+            {IR_MOV_RR64, R13, RAX, 0, 0, 0},
+            {IR_SETCC, CC_E, R14, 0, 0, 0},
+            {IR_CVTTSD2SI64, R15, XMM0, 0, 0, 0},
+            {IR_LEAVE, 0, 0, 0, 0, 0},
+            {IR_RET, 0, 0, 0, 0, 0}
+        };
+        IrFuncMeta ok_cs_meta{0, (uint32_t)cs_ops.size(), 0x1Fu, -16};
+        CHECK(verify_ir_function("good_all_callee_saved", ok_cs_meta, 64, cs_ops.data(), err));
+
+        // Non-zero upper bits in used_callee_mask (e.g. 0x20, 0x80) must be rejected
+        IrFuncMeta bad_upper_mask{0, (uint32_t)cs_ops.size(), 0x20u, -16};
+        CHECK(!verify_ir_function("bad_callee_mask_0x20", bad_upper_mask, 64, cs_ops.data(), err));
+        IrFuncMeta bad_upper_mask2{0, (uint32_t)cs_ops.size(), 0x3Fu, -16};
+        CHECK(!verify_ir_function("bad_callee_mask_0x3f", bad_upper_mask2, 64, cs_ops.data(), err));
+
+        // Invalid callee_save_base >= 0 (or > -8) when used_callee_mask != 0 must be rejected
+        for (int32_t bad_base : {0, 8, -4}) {
+            IrFuncMeta bad_base_meta{0, (uint32_t)cs_ops.size(), 0x01u, bad_base};
+            std::vector<IrOp> min_ops = {
+                {IR_MOV_RI64, RBX, 0, 0, 0, 7},
+                {IR_RET, 0, 0, 0, 0, 0}
+            };
+            bad_base_meta.ir_len = (uint32_t)min_ops.size();
+            CHECK(!verify_ir_function("bad_callee_save_base", bad_base_meta, 64, min_ops.data(), err));
+        }
+
+        // Unrecorded write to EACH of RBX, R12, R13, R14, R15 when its bit is missing from used_callee_mask
+        for (int r = 0; r < 5; r++) {
+            uint8_t mask_missing_r = (uint8_t)(0x1Fu & ~(1u << r));
+            IrFuncMeta missing_bit_meta{0, (uint32_t)cs_ops.size(), mask_missing_r, -16};
+            CHECK(!verify_ir_function("bad_unrecorded_callee_write", missing_bit_meta, 64, cs_ops.data(), err));
+
+            // Also test single-op write with mask == 0
+            std::vector<IrOp> one_write = {
+                {IR_MOV_RI64, CALLEE_REGS[r], 0, 0, 0, 99},
+                {IR_RET, 0, 0, 0, 0, 0}
+            };
+            IrFuncMeta zero_mask_meta{0, (uint32_t)one_write.size(), 0u, 0};
+            CHECK(!verify_ir_function("bad_zero_mask_callee_write", zero_mask_meta, 64, one_write.data(), err));
+        }
+
+        // Read-only use of callee-saved register (e.g. CMP_RI64 RBX, 0 or MOV_MR64 RBP, -8, RBX) is NOT a clobber
+        {
+            std::vector<IrOp> ro_ops = {
+                {IR_CMP_RI64, RBX, 0, 0, 0, 0},
+                {IR_MOV_MR64, RBP, R12, 0, 0, (uint64_t)(int64_t)(-8)},
+                {IR_RET, 0, 0, 0, 0, 0}
+            };
+            IrFuncMeta ro_meta{0, (uint32_t)ro_ops.size(), 0u, 0};
+            CHECK(verify_ir_function("good_readonly_callee", ro_meta, 64, ro_ops.data(), err));
+        }
+    }
     return 0;
 }
 

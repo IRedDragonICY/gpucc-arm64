@@ -1,13 +1,14 @@
 # Testing, Fuzzing & Conformance Verification
 
-`gpucc` uses a 7-layer testing architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, and GPU-native ELF64 linking**:
-1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard matrix, IR verifier including C11 atomics & TLS opcodes, ELF64 verifier, Mini-GAS encoder, archive writer),
+`gpucc` uses an 8-layer testing architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, and Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification**:
+1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier including callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, ELF64 verifier, Mini-GAS encoder, archive writer),
 2. Stage-isolated IR/token/preprocessor/objdump FileCheck-lite snapshots (`14` snapshots),
-3. Multi-standard ISO C99/C11/C17/C23 conformance & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
-4. Bidirectional System V AMD64 cross-compiler ABI fuzzing (`36` curated static triplets = `72` directional links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
-5. Multi-standard UB-free Csmith + Clang UBSan/ASan differential fuzzing + 4-gate `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
+3. Multi-standard ISO C99/C11/C17/C23 conformance, multi-opt matrix (`--opt-matrix`), & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
+4. Bidirectional System V AMD64 cross-compiler & mixed-optimization (`-O0` <-> `-O3`) ABI fuzzing (`36` curated static triplets = `72` base links / `288` multi-opt & mixed-opt links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
+5. Multi-standard, multi-optimization (`--opt-levels O0,O1,O2,O3,Os`) UB-free Csmith + Clang UBSan/ASan differential fuzzing + `-O0`-guarded `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
 6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites,
-7. **GPU-Native ELF64 Linker Conformance & `<500ms` Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness).
+7. **GPU-Native ELF64 Linker Conformance & `<500ms` Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness),
+8. **Compiler Optimization Torture, Multi-Opt Differential Equivalence, White-Box IR/ASM Transformation Scorer & 4D Code-Quality Benchmark Suite** (`100` UB-free adversarial optimizer torture & transformation tests in `tests/opt/` run across `-O0,-O1,-O2,-O3,-Os`, mixed-TU `-O0` <-> `-O3` linking, multi-TU GPU batch waves, and white-box `--dump-ir`/`objdump` pass scoring via `scripts/run_opt_tests.py`, plus `16` self-verifying compute microbenchmarks in `tests/opt_benchmarks/` & `5` real-world apps benchmarked across correctness, compile speed, `.text` size/IR density, and runtime speedup via `scripts/bench_opt_quality.py`).
 
 ---
 
@@ -36,11 +37,13 @@ cmake --build build --target check-thorough
 |---|---|
 | `-std=c89` / `c99` / `c11` / `c17` / `c23` (`c2x`) | Strict ISO C standard mode (`CF_STRICT_C99` + corresponding `__STDC_VERSION__` & keyword set) |
 | `-std=gnu89` / `gnu99` / `gnu11` / `gnu17` / `gnu23` | GNU-extended C standard mode (`-std=gnu17` is the default) |
+| `-O0` / `-O` / `-O1` / `-Og` / `-O2` / `-O3` / `-Os` / `-Oz` / `-Ofast` | Optimization level selection (`-O0` skips IR peephole & register promotion; `-O1+` defines `__OPTIMIZE__`; `-Os`/`-Oz` defines `__OPTIMIZE_SIZE__`; `-O0`/`-fno-inline` defines `__NO_INLINE__`; `-Ofast`/`-ffast-math` defines `__FAST_MATH__`) |
+| `-fwrapv`, `-fno-strict-aliasing`, `-fno-inline`, `-fno-unroll-loops`, `-fno-tree-vectorize`, `-fomit-frame-pointer` | Fine-grained codegen & optimizer control flags (with positive/negative last-flag-wins overrides) |
 | `-pthread` | Define `_REENTRANT=1` during preprocessing and link `-pthread` (for C11 `_Atomic` / `_Thread_local` multi-threaded tests) |
 | `-E`, `--dump-pp` | Run GPU preprocessor only and print preprocessed C source (`stdout` or `-o <file>`) |
 | `--dump-tokens` | Dump GPU lexer token stream and structural brace-match invariants |
 | `--dump-ir` | Dump post-regalloc 16-byte `IrOp` micro-ops per compiled function |
-| `--verify-ir` | Validate `IrFuncMeta` arena bounds, opcodes (including `IR_MFENCE`, `IR_XCHG_MR`, `IR_LOCK_XADD_MR`, `IR_LOCK_CMPXCHG_MR`, `IR_LEA_TLS`), widths, and local jump targets |
+| `--verify-ir` | Validate `IrFuncMeta` arena bounds, all 131 opcodes, GP/XMM register indices, `JCC`/`SETCC` condition codes, strict `< ir_len` jump/label targets, 16-byte RSP alignment, and System V AMD64 callee-saved clobber invariants (`RBX`/`R12`–`R15` vs `used_callee_mask`) |
 | `--verify-elf` | Validate emitted ELF64 headers, section bounds, symbol table (including `STT_TLS` / `SHF_TLS`), and relocations (`R_X86_64_TPOFF32`, `R_X86_64_GOTTPOFF`) |
 | `--verify` / `GPUCC_VERIFY=1` | Enable brace-match, `--verify-ir`, and `--verify-elf` structural checks |
 | `-fsyntax-only` | Run preprocessor, lexer, decl, and semantic/type checks without emitting ELF or linking |
@@ -158,4 +161,49 @@ python3 scripts/bench_kernel_link.py --mode gpu-single-cmd --targets linux_boot_
 # Compare all three modes side-by-side: gpu-single-cmd vs gpu-compile-host-ld vs gcc-baseline
 python3 scripts/bench_kernel_link.py --mode all --targets all --repeats 3 \
     --json-out /tmp/kernel_link_comparison.json
+```
+
+---
+
+## Layer 8: Compiler Optimization Torture, Multi-Opt Equivalence & Code-Quality Benchmarking
+
+Layer 8 guards against miscompilations across `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, and `-Ofast` while quantitatively scoring every optimization pass on IR/disassembly transformations, `.text` size, runtime speedup, and GPU compilation throughput.
+
+### 1. Adversarial Optimizer Torture & White-Box Transformation Suite (`tests/opt/`, `scripts/run_opt_tests.py`)
+
+`tests/opt/` contains **100 self-contained, UB-free C99/C11/C23 test programs** (golden-verified across `gcc -O0..-Os`, `clang -O0..-O3`, and `clang -fsanitize=undefined,address`, with zero inline `asm` so GPU IR optimization passes never bail out early):
+
+| Category | Count | Optimizer Failure Modes Targeted |
+|---|---|---|
+| `aliasing_memory/` | 15 | Dynamic must/may-alias pointers, `char*` legal byte aliasing, `union` punning, address-escaped locals mutated in loops, `restrict` vs overlapping shifts, sub-word store-to-load forwarding width mismatches, adjacent bitfield RMW hazards, self/chained struct copies |
+| `cfg_loops/` | 17 | Zero-trip LICM `NULL`/div-by-zero fault traps, conditional store capture, unsigned wrap & `INT_MAX` boundary induction, countdowns, coupled IVs, unroll remainder sweeps (`0..65`), loop-carried RAW/WAR/WAW, multi-exit LCSSA live-outs, `continue` latches, irreducible `goto` & Duff's device, 18-opcode bytecode VM switch-in-loop |
+| `arith_folding_gvn/` | 18 | Signed power-of-2 div/mod on negative dividends, 32/64-bit magic-multiplier constant div/mod, short-circuit guarded div-by-zero traps, constant-multiply strength reduction, narrow int promotion cascades, `_Bool` canonicalization, 32/64-bit rotates, variable `%cl` shifts with live `%rcx`, diamond GVN/CSE & kills, overflow/bit builtins, signed overflow reassociation traps |
+| `floating_point/` | 11 | IEEE-754 `+0.0` vs `-0.0`, `NaN` ordered vs unordered comparison inversions (`!(x < y)` vs `x >= y`), strict non-associativity, `(double)(float)x` truncation, `uint64_t >= 2^63` <-> FP conversions, Kahan summation, subnormals |
+| `dse_volatile_atomics_setjmp/` | 13 | `volatile` load/store ordering & 0-trip loop preservation, DSE aliasing reads between stores, partial struct/array overwrites, escaped local DSE traps, 2-thread C11 `_Atomic` acquire/release & `seq_cst` barriers, `setjmp`/`longjmp` local preservation |
+| `regalloc_abi_inlining/` | 13 | 28-live-GP & 20-live-XMM spiller torture across `idiv`/`%cl`/calls, 4-level callee-saved `RBX`/`R12`–`R15` integrity, `static inline` shared `static` locals, `&param` mutation & shadowing, mutual/direct recursion cutoffs, tail-call local-stack-escape traps, cyclic tail-call arg permutation, cross-TU System V struct & variadic GP/XMM ABI |
+| `transforms/` | 13 | White-box IR & x86-64 disassembly pass targets (`OPT-BASELINE-O1-*` enforced in CI + `OPT-TARGET-O2/O3-*` quantitative pass scorecard for constant folding, DCE, strength reduction, magic-mul const div, CSE/GVN, DSE, LICM, inlining, tail-call elimination, SROA) |
+
+```bash
+# Run all 100 optimizer tests across -O0,-O1,-O2,-O3,-Os + mixed -O0<->-O3 linking + GPU batch wave + white-box IR/ASM checks
+python3 scripts/run_opt_tests.py --compiler gpucc-client --opt-levels O0,O1,O2,O3,Os \
+    --mixed-opt --batch-check --check-transforms --jobs 8 --verify
+
+# Sweep existing conformance, Cross-ABI, and Csmith suites across multiple optimization levels
+python3 scripts/run_tests.py --compiler gpucc-client --suite c-testsuite --opt-matrix O0,O1,O2,O3,Os --jobs 8 --verify
+python3 scripts/fuzz_abi.py --static-suite --opt-levels O0,O2,O3 --mixed-opt --compiler gpucc-client --jobs 8 --verify
+python3 scripts/fuzz_csmith.py --profile c99-full --seeds 100 --opt-levels O0,O1,O2,O3 --compiler gpucc-client --jobs 16 --verify
+```
+
+### 2. 4-Dimensional Generated-Code Quality & Compile-Speed Benchmark (`tests/opt_benchmarks/`, `scripts/bench_opt_quality.py`)
+
+`tests/opt_benchmarks/` provides **16 deterministic, self-verifying compute microbenchmarks** (`01_gemm_tile_i32` .. `16_sroa_vec3_physics`) paired with the 5 real-world applications (`zlib`, `lua`, `zstd`, `mbedtls`, `sqlite`), measuring checksum parity, GPU compile speed (`ms`), `.text` bytes / live IR ops, and x86-64 execution runtime (`ms`) vs `gcc` and `clang`:
+
+```bash
+# Fast smoke verification (<3s across all 16 microbenchmarks)
+python3 scripts/bench_opt_quality.py --quick --suite micro --modes gpucc-client:-O0,gpucc-client:-O2,gcc:-O2 --verify
+
+# Full 3-repeat microbenchmark + IR density scorecard & baseline delta comparison
+python3 scripts/bench_opt_quality.py --suite micro \
+    --modes gpucc-client:-O0,gpucc-client:-O1,gpucc-client:-O2,gpucc-client:-O3,gcc:-O0,gcc:-O2,clang:-O2 \
+    --repeats 3 --verify --collect-ir-stats --json-out /tmp/opt_quality_baseline.json
 ```

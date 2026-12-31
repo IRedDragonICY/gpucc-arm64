@@ -85,6 +85,7 @@ void print_usage(FILE* fp) {
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
         "  -c                     Compile to .o object file(s) without linking\n"
+        "  -O0/-O1/-O2/-O3/-Os    Set optimization level (-Ofast enables -O3 + -ffast-math)\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
@@ -407,6 +408,16 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
 
     LinkParseState lstate;
+    bool explicit_fast_math = false;
+    auto set_opt_level = [&](uint32_t lvl_bits, bool opt_sz, bool is_ofast) {
+        uint32_t clr = CF_OPT_LEVEL_MASK | CF_OPT_SIZE;
+        if (!is_ofast && !explicit_fast_math) clr |= CF_FAST_MATH;
+        uint32_t add = CF_OPT_EXPLICIT | lvl_bits;
+        if (opt_sz) add |= CF_OPT_SIZE;
+        if (is_ofast) add |= CF_FAST_MATH;
+        opt.compile_flags = (opt.compile_flags & ~clr) | add;
+    };
+
     for (size_t i = 0; i < args.size(); i++) {
         const std::string& a = args[i];
         auto has_next = [&]() -> bool { return i + 1 < args.size(); };
@@ -472,6 +483,31 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-pedantic-errors") { opt.compile_flags |= CF_PEDANTIC_ERRORS; }
         else if (a == "-Werror") { opt.compile_flags |= CF_WERROR; }
         else if (a == "-Wno-error") { opt.compile_flags &= ~CF_WERROR; }
+        // Optimization level flags (standard GCC/Clang last-flag-wins semantics)
+        else if (a == "-O0") { set_opt_level(CF_OPT_L0, false, false); }
+        else if (a == "-O" || a == "-O1" || a == "-Og") { set_opt_level(CF_OPT_L1, false, false); }
+        else if (a == "-O2") { set_opt_level(CF_OPT_L2, false, false); }
+        else if (a == "-Os" || a == "-Oz") { set_opt_level(CF_OPT_L2, true, false); }
+        else if (a == "-O3" || a == "-O4" ||
+                 (a.size() == 3 && a[0] == '-' && a[1] == 'O' && a[2] >= '5' && a[2] <= '9')) {
+            set_opt_level(CF_OPT_L3, false, false);
+        }
+        else if (a == "-Ofast") { set_opt_level(CF_OPT_L3, false, true); }
+        // Codegen & optimization control -f* / -fno-* flags
+        else if (a == "-ffast-math") { explicit_fast_math = true; opt.compile_flags |= CF_FAST_MATH; }
+        else if (a == "-fno-fast-math") { explicit_fast_math = false; opt.compile_flags &= ~CF_FAST_MATH; }
+        else if (a == "-fwrapv") { opt.compile_flags |= CF_WRAPV; }
+        else if (a == "-fno-wrapv") { opt.compile_flags &= ~CF_WRAPV; }
+        else if (a == "-fno-strict-aliasing") { opt.compile_flags |= CF_NO_STRICT_ALIASING; }
+        else if (a == "-fstrict-aliasing") { opt.compile_flags &= ~CF_NO_STRICT_ALIASING; }
+        else if (a == "-fno-inline") { opt.compile_flags |= CF_NO_INLINE; }
+        else if (a == "-finline-functions" || a == "-finline") { opt.compile_flags &= ~CF_NO_INLINE; }
+        else if (a == "-fno-unroll-loops") { opt.compile_flags |= CF_NO_UNROLL_LOOPS; }
+        else if (a == "-funroll-loops") { opt.compile_flags &= ~CF_NO_UNROLL_LOOPS; }
+        else if (a == "-fno-tree-vectorize" || a == "-fno-vectorize") { opt.compile_flags |= CF_NO_VECTORIZE; }
+        else if (a == "-ftree-vectorize" || a == "-fvectorize") { opt.compile_flags &= ~CF_NO_VECTORIZE; }
+        else if (a == "-fomit-frame-pointer") { opt.compile_flags |= CF_OMIT_FRAME_PTR; }
+        else if (a == "-fno-omit-frame-pointer") { opt.compile_flags &= ~CF_OMIT_FRAME_PTR; }
         else if (a == "-ansi" ||
                  a == "-std=c89" || a == "-std=c90" ||
                  a == "-std=iso9899:1990" || a == "-std=iso9899:199409") {

@@ -1064,6 +1064,20 @@ std::string HostVfsBuilder::build_predefs_string(
               "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
               "#define __NO_INLINE__ 1\n";
     }
+    if ((compile_flags & CF_OPT_EXPLICIT) != 0u) {
+        if (cf_opt_level(compile_flags) >= 1u) {
+            pd += "#define __OPTIMIZE__ 1\n";
+        }
+        if (cf_is_opt_size(compile_flags)) {
+            pd += "#define __OPTIMIZE_SIZE__ 1\n";
+        }
+    }
+    if (!is_kernel && (cf_is_opt_o0(compile_flags) || (compile_flags & CF_NO_INLINE) != 0u)) {
+        pd += "#define __NO_INLINE__ 1\n";
+    }
+    if ((compile_flags & CF_FAST_MATH) != 0u) {
+        pd += "#define __FAST_MATH__ 1\n";
+    }
     for (const auto& def : cli_defines) {
         auto eq = def.find('=');
         pd += "#define ";

@@ -33,8 +33,22 @@ __device__ inline void opt_regalloc_warp(
     uint64_t t_all = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
     IrFuncMeta& fm = d_meta[jid];
     uint32_t n = fm.ir_len;
-    if (n < 4) return;
     IrOp* ops = d_ir_arena + fm.ir_off;
+    const TuEnv& env = d_envs[d_jobs[jid].tu_id];
+
+    // True -O0 unoptimized baseline: preserve only segment prefix bits required by x86 lowering,
+    // skip all peephole fusion and callee-saved register promotion!
+    if (cf_is_opt_o0(env.compile_flags)) {
+        for (uint32_t i = lane; i < n; i += 32u) {
+            ops[i].flags &= 0x30u;
+        }
+        if (lane == 0u) {
+            fm.used_callee_mask = 0u;
+            fm.callee_save_base = 0;
+        }
+        return;
+    }
+    if (n < 4) return;
 
     uint64_t t_s0 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
     ws.loop_bits[lane]      = 0u;
@@ -48,7 +62,6 @@ __device__ inline void opt_regalloc_warp(
     if (lane == 0) { ws.n_leas = 0u; ws.lea_ovf = 0u; ws.ht_count = 0u; ws.ht_ovf = 0u; }
 
     // Step 0a (32-lane coalesced): clear flags, detect inline-asm/barrier AND setjmp
-    const TuEnv& env = d_envs[d_jobs[jid].tu_id];
     constexpr uint64_t H_SETJMP    = fnv1a_cstr("setjmp");
     constexpr uint64_t H__SETJMP   = fnv1a_cstr("_setjmp");
     constexpr uint64_t H_SIGSETJMP = fnv1a_cstr("__sigsetjmp");
