@@ -161,6 +161,26 @@ GPUCC_HD int decode_escape_char(const char* s, uint32_t& i, uint32_t end) {
             }
             return val;
         }
+        case 'u': {
+            int val = 0;
+            for (int k = 0; k < 4 && i < end && is_xdigit_ch((unsigned char)s[i]); k++) {
+                char d = s[i++];
+                int v = (d >= '0' && d <= '9') ? (d - '0') :
+                        (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
+                val = (val << 4) | v;
+            }
+            return val;
+        }
+        case 'U': {
+            int val = 0;
+            for (int k = 0; k < 8 && i < end && is_xdigit_ch((unsigned char)s[i]); k++) {
+                char d = s[i++];
+                int v = (d >= '0' && d <= '9') ? (d - '0') :
+                        (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
+                val = (val << 4) | v;
+            }
+            return val;
+        }
         default:
             if (c >= '0' && c <= '7') {
                 int val = c - '0';
@@ -171,6 +191,41 @@ GPUCC_HD int decode_escape_char(const char* s, uint32_t& i, uint32_t end) {
             }
             return (unsigned char)c;
     }
+}
+
+GPUCC_HD int32_t decode_utf8_or_escape(const char* s, uint32_t& i, uint32_t end, bool is_wide) {
+    if (i >= end) return 0;
+    if (s[i] == '\\') {
+        i++;
+        int val = decode_escape_char(s, i, end);
+        return is_wide ? (int32_t)val : (int32_t)(val & 0xFF);
+    }
+    unsigned char b0 = (unsigned char)s[i++];
+    if (!is_wide || b0 < 0x80u) return (int32_t)b0;
+    if ((b0 & 0xE0u) == 0xC0u && i < end) {
+        unsigned char b1 = (unsigned char)s[i];
+        if ((b1 & 0xC0u) == 0x80u) {
+            i++;
+            return (int32_t)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu));
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 1u < end) {
+        unsigned char b1 = (unsigned char)s[i];
+        unsigned char b2 = (unsigned char)s[i + 1u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            i += 2u;
+            return (int32_t)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu));
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 2u < end) {
+        unsigned char b1 = (unsigned char)s[i];
+        unsigned char b2 = (unsigned char)s[i + 1u];
+        unsigned char b3 = (unsigned char)s[i + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            i += 3u;
+            return (int32_t)(((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                             ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu));
+        }
+    }
+    return (int32_t)b0;
 }
 
 // ============================================================

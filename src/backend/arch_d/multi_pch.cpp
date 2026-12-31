@@ -90,6 +90,7 @@ void gpu_build_multi_pch(
     out_pch.d_slab_syms    = d_slab + off_syms;
     out_pch.d_pch_fcnt     = (uint32_t*)(d_slab + off_fcnt);
 
+    CUDA_CHECK(cudaMemsetAsync(d_slab + off_rodata, 0x00, (size_t)K * P_RODATA));
     CUDA_CHECK(cudaMemsetAsync(d_slab + off_shash, 0xFF, end_ff - off_shash));
     CUDA_CHECK(cudaMemsetAsync(d_slab + off_data,  0x00, total_slab - off_data));
 
@@ -150,10 +151,10 @@ void gpu_build_multi_pch(
     arch_d::launch_decl_deferred_structs(
         p_struct_w, out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
         (TuEnv*)out_pch.d_pch_envs, d_dscr);
-    for (uint32_t lp = 0; lp < 10u; lp++) {
+    for (uint32_t lp = 0; lp < 24u; lp++) {
         arch_d::launch_layout_deferred_structs(
             sm_cnt_p * 2u, d_pch_dstr, d_next + 10, max_pch_dstr,
-            (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 9u) ? 1u : 0u);
+            (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 23u) ? 1u : 0u);
     }
     if (tr_p) CUDA_CHECK(cudaEventRecord(pe2));
     arch_d::launch_decl_deferred_funcs(

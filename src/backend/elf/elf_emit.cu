@@ -423,10 +423,11 @@ static __global__ void k_elf_layout_tus(
         env.custom_secs[c].is_exec   = s_csec_exec[c];
     }
 
-    // 4 & 5 FUSED: Parallel alias resolution + ELF symbol & strtab counting in ONE pass!
+    // 4 & 5 FUSED: Parallel alias resolution + ELF symbol & strtab counting + section alignment max in ONE pass!
     uint32_t nsyms = env.num_syms;
     uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
     uint32_t my_alias = 0u;
+    uint32_t my_ro_al = 16u, my_da_al = 16u, my_bs_al = 16u;
     for (uint32_t i = tid; i < nsyms; i += 256u) {
         SymRec& s = env.syms[i];
         uint8_t is_al = __ldg(&s.is_alias);
@@ -456,6 +457,14 @@ static __global__ void k_elf_layout_tus(
         }
         uint8_t kind = __ldg(&s.kind);
         uint8_t link = __ldg(&s.linkage);
+        if (kind == SYM_VAR && s.is_defined && s.type_id < env.max_types) {
+            uint32_t sal = env.types[s.type_id].align;
+            if (sal > 16u && sal <= 4096u && (sal & (sal - 1u)) == 0u) {
+                if (s.section == SEC_RODATA && sal > my_ro_al) my_ro_al = sal;
+                else if (s.section == SEC_DATA && sal > my_da_al) my_da_al = sal;
+                else if (s.section == SEC_BSS && sal > my_bs_al) my_bs_al = sal;
+            }
+        }
         if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
         if (link == LINK_STATIC) my_loc++; else my_glb++;
         uint32_t alen = __ldg(&s.asm_name_len);
@@ -469,8 +478,15 @@ static __global__ void k_elf_layout_tus(
     uint32_t w_str = elf_warp_reduce_sum(my_str);
 
     __shared__ uint32_t s_tot_loc, s_tot_glb, s_tot_str;
-    if (tid == 0u) { s_tot_loc = 0u; s_tot_glb = 0u; s_tot_str = 0u; }
+    __shared__ uint32_t s_ro_al, s_da_al, s_bs_al;
+    if (tid == 0u) {
+        s_tot_loc = 0u; s_tot_glb = 0u; s_tot_str = 0u;
+        s_ro_al = 16u; s_da_al = 16u; s_bs_al = 16u;
+    }
     __syncthreads();
+    if (my_ro_al > 16u) atomicMax(&s_ro_al, my_ro_al);
+    if (my_da_al > 16u) atomicMax(&s_da_al, my_da_al);
+    if (my_bs_al > 16u) atomicMax(&s_bs_al, my_bs_al);
     if ((tid & 31u) == 0u) {
         if (w_loc) atomicAdd(&s_tot_loc, w_loc);
         if (w_glb) atomicAdd(&s_tot_glb, w_glb);
@@ -515,10 +531,11 @@ static __global__ void k_elf_layout_tus(
         uint32_t num_elf_secs = 11u + nc + n_crelas;
 
         auto align16 = [](uint32_t v) -> uint32_t { return (v + 15u) & ~15u; };
+        auto align_n = [](uint32_t v, uint32_t a) -> uint32_t { return (v + a - 1u) & ~(a - 1u); };
         uint32_t sz = sizeof(Elf64_Ehdr_Dev);
         sz = align16(sz) + text_off;
-        sz = align16(sz) + env.rodata_size;
-        sz = align16(sz) + env.data_size;
+        sz = align_n(sz, s_ro_al) + env.rodata_size;
+        sz = align_n(sz, s_da_al) + env.data_size;
         for (uint32_t c = 0u; c < nc; c++) {
             if (!env.custom_secs[c].is_nobits) {
                 uint32_t al = s_csec_align[c];
@@ -611,6 +628,31 @@ static __global__ void k_elf_emit_tus(
     __shared__ uint32_t s_dr_pos[256];
 
     auto align16 = [](uint32_t v) -> uint32_t { return (v + 15u) & ~15u; };
+    auto align_n = [](uint32_t v, uint32_t a) -> uint32_t { return (v + a - 1u) & ~(a - 1u); };
+
+    // Compute max alignment for .rodata, .data, .bss in parallel across 256 threads
+    __shared__ uint32_t s_ro_al2, s_da_al2, s_bs_al2;
+    if (tid == 0u) { s_ro_al2 = 16u; s_da_al2 = 16u; s_bs_al2 = 16u; }
+    __syncthreads();
+    {
+        uint32_t my_ro = 16u, my_da = 16u, my_bs = 16u;
+        uint32_t nsyms_al = env.num_syms;
+        for (uint32_t i = tid; i < nsyms_al; i += 256u) {
+            const SymRec& s = env.syms[i];
+            if (s.kind == SYM_VAR && s.is_defined && s.type_id < env.max_types) {
+                uint32_t sal = env.types[s.type_id].align;
+                if (sal > 16u && sal <= 4096u && (sal & (sal - 1u)) == 0u) {
+                    if (s.section == SEC_RODATA && sal > my_ro) my_ro = sal;
+                    else if (s.section == SEC_DATA && sal > my_da) my_da = sal;
+                    else if (s.section == SEC_BSS && sal > my_bs) my_bs = sal;
+                }
+            }
+        }
+        if (my_ro > 16u) atomicMax(&s_ro_al2, my_ro);
+        if (my_da > 16u) atomicMax(&s_da_al2, my_da);
+        if (my_bs > 16u) atomicMax(&s_bs_al2, my_bs);
+    }
+    __syncthreads();
 
     // 1. Thread 0 computes exact section offsets and emits Ehdr, Shdr, shstrtab, and section syms
     if (tid == 0u) {
@@ -631,8 +673,8 @@ static __global__ void k_elf_emit_tus(
 
         uint32_t cur = sizeof(Elf64_Ehdr_Dev);
         s_text_off   = align16(cur); cur = s_text_off + text_sz;
-        s_rodata_off = align16(cur); cur = s_rodata_off + env.rodata_size;
-        s_data_off   = align16(cur); cur = s_data_off + env.data_size;
+        s_rodata_off = align_n(cur, s_ro_al2); cur = s_rodata_off + env.rodata_size;
+        s_data_off   = align_n(cur, s_da_al2); cur = s_data_off + env.data_size;
         for (uint32_t c = 0u; c < nc; c++) {
             if (!env.custom_secs[c].is_nobits) {
                 uint32_t al = env.custom_secs[c].align;
@@ -704,13 +746,14 @@ static __global__ void k_elf_emit_tus(
         // Emit Section Headers
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
         sh[1] = {1,  1, 6, 0, s_text_off,   text_sz,         0, 0, 16, 0};
-        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
-        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
-        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
+        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, s_ro_al2, 0};
+        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, s_da_al2, 0};
+        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, s_bs_al2, 0};
         for (uint32_t c = 0u; c < nc; c++) {
             const CustomSecRec& cs = env.custom_secs[c];
             uint32_t shtype  = cs.is_nobits ? 8u : 1u;
             uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
+            if (cs.is_tls) shflags |= elf64::SHF_TLS;
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
             sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, 0};
         }
@@ -799,8 +842,11 @@ static __global__ void k_elf_emit_tus(
                 uint8_t is_def  = __ldg(&s.is_defined);
                 uint8_t is_weak = __ldg(&s.is_weak);
                 uint8_t sec     = __ldg(&s.section);
+                uint8_t sym_fl  = __ldg(&s.sym_flags);
                 uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
-                uint8_t stt  = is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
+                uint8_t stt  = (sym_fl & SYMF_TLS)
+                               ? elf64::STT_TLS
+                               : (is_def ? ((kind == SYM_FUNC) ? elf64::STT_FUNC : elf64::STT_OBJECT) : elf64::STT_NOTYPE);
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
                     if (sec >= 1u && sec <= 4u) shndx = sec;

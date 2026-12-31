@@ -41,6 +41,8 @@ target_compile_options(gpucc-client PRIVATE -O2 -Wall -Wextra)
 add_library(gpucc_host OBJECT
     src/host/elf/ar_writer.cpp
     src/host/elf/elf_merge.cpp
+    src/host/diag/diag_printer.cpp
+    src/host/verify/ir_elf_verify.cpp
     src/host/asm/mini_elf_builder.cpp
     src/host/asm/att_expr.cpp
     src/host/asm/att_parser.cpp
@@ -78,7 +80,7 @@ set(GPUCC_FRONTEND_CUDA_SOURCES
     src/frontend/struct_index.cu
 )
 set_source_files_properties(${GPUCC_FRONTEND_CUDA_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-O3;--ptxas-options=-O3"
+    COMPILE_OPTIONS "-O3;--ptxas-options=-O3;--threads=0;--split-compile=0"
 )
 
 # Backend & shared GPU stages (-O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2)
@@ -95,7 +97,7 @@ set(GPUCC_BACKEND_CUDA_SOURCES
     src/backend/elf/elf_emit.cu
 )
 set_source_files_properties(${GPUCC_BACKEND_CUDA_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2"
+    COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=0;--split-compile=0"
 )
 
 # Main GPU C compiler
@@ -118,6 +120,7 @@ add_executable(test_host_modules
     tests/test_host_modules.cpp
     src/host/elf/ar_writer.cpp
     src/host/elf/elf_merge.cpp
+    src/host/verify/ir_elf_verify.cpp
     src/host/asm/mini_elf_builder.cpp
     src/host/asm/att_expr.cpp
     src/host/asm/att_parser.cpp
@@ -127,15 +130,90 @@ add_executable(test_host_modules
 target_include_directories(test_host_modules PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_compile_options(test_host_modules PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
-# CTest integration
+# CTest integration (Fast PR Tier + Custom Thorough/Fuzz Targets)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 enable_testing()
+
 add_test(NAME host_modules COMMAND $<TARGET_FILE:test_host_modules>)
+set_tests_properties(host_modules PROPERTIES LABELS "cpu;fast" TIMEOUT 30)
+
 add_test(NAME c99_torture
-    COMMAND sh -c "$<TARGET_FILE:gpucc> ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"
+    COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"
 )
 add_test(NAME kernel_features
-    COMMAND sh -c "$<TARGET_FILE:gpucc> -D__GNUC__=13 -funsigned-char ${CMAKE_SOURCE_DIR}/tests/kernel_features_test.c -o ${CMAKE_BINARY_DIR}/test_kernel_features && ${CMAKE_BINARY_DIR}/test_kernel_features"
+    COMMAND sh -c "$<TARGET_FILE:gpucc> --verify -D__GNUC__=13 -funsigned-char ${CMAKE_SOURCE_DIR}/tests/kernel_features_test.c -o ${CMAKE_BINARY_DIR}/test_kernel_features && ${CMAKE_BINARY_DIR}/test_kernel_features"
 )
 add_test(NAME asm_torture
-    COMMAND sh -c "$<TARGET_FILE:gpucc> ${CMAKE_SOURCE_DIR}/tests/asm_torture.c -o ${CMAKE_BINARY_DIR}/test_asm_torture && ${CMAKE_BINARY_DIR}/test_asm_torture"
+    COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/asm_torture.c -o ${CMAKE_BINARY_DIR}/test_asm_torture && ${CMAKE_BINARY_DIR}/test_asm_torture"
+)
+add_test(NAME regressions
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_regressions.py
+        --gpucc $<TARGET_FILE:gpucc>
+        --gpucc-client $<TARGET_FILE:gpucc-client>
+)
+add_test(NAME snapshots
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --suite snapshots --jobs 4 --verify
+)
+add_test(NAME preprocessor
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --suite preprocessor --jobs 8 --verify
+)
+add_test(NAME c_testsuite
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --suite c-testsuite --jobs 8 --verify
+)
+add_test(NAME c11_c23_conformance
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_conformance.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --suite c11-c23 --jobs 8 --verify
+)
+add_test(NAME abi_static_suite
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/fuzz_abi.py
+        --static-suite --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --jobs 8 --verify
+)
+add_test(NAME diagnostics_source_mapped
+    COMMAND sh -c "${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_diag_tests.py --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --level diagnostic --require-col --jobs 8 && ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_diag_tests.py --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --check-valid-guards --jobs 8 && ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_diag_tests.py --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --batch-check --batch-sample 24 --jobs 8"
+)
+
+set_tests_properties(
+    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped
+    PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120
+)
+
+# On-demand thorough & nightly verification targets
+add_custom_target(check-torture
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --suite all --jobs 8 --verify --xfail ${CMAKE_SOURCE_DIR}/tests/xfail/gpucc_phase1.txt
+    DEPENDS gpucc gpucc-client
+    USES_TERMINAL
+)
+add_custom_target(check-csmith
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/fuzz_csmith.py
+        --profile c99-full --seeds 100 --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --jobs 16 --verify
+    DEPENDS gpucc gpucc-client
+    USES_TERMINAL
+)
+add_custom_target(check-benchmarks
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_benchmark_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --bench all --verify
+    DEPENDS gpucc gpucc-client
+    USES_TERMINAL
+)
+add_custom_target(check-sanitizer
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_compute_sanitizer.py
+        --gpucc $<TARGET_FILE:gpucc> --tool memcheck --extra-gpucc-arg=--verify --check-exit-code yes
+        ${CMAKE_SOURCE_DIR}/tests/c99_torture.c
+    DEPENDS gpucc
+    USES_TERMINAL
+)
+add_custom_target(check-thorough
+    DEPENDS check-torture check-csmith check-benchmarks check-sanitizer
 )

@@ -1,13 +1,245 @@
 #pragma once
 // Included by backend/codegen/func_compiler.cuh (out-of-class template members)
 
+// Overloaded low-level Atomic & TLS emitters supporting both X64IrRec and X64Asm without modifying src/backend/shared/
+__device__ __forceinline__ void fc_asm_mfence(X64IrRec& a) { a.emit_ir(IR_MFENCE); }
+template <typename AsmT>
+__device__ __forceinline__ void fc_asm_mfence(AsmT& a) { a.mfence(); }
+
+__device__ __forceinline__ void fc_asm_xchg_mr(X64IrRec& a, uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    a.emit_ir(IR_XCHG_MR, reg, base, (uint64_t)(int64_t)disp, (uint32_t)w);
+}
+template <typename AsmT>
+__device__ __forceinline__ void fc_asm_xchg_mr(AsmT& a, uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    a.xchg_mr(w, base, disp, reg);
+}
+
+__device__ __forceinline__ void fc_asm_lock_xadd_mr(X64IrRec& a, uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    a.emit_ir(IR_LOCK_XADD_MR, reg, base, (uint64_t)(int64_t)disp, (uint32_t)w);
+}
+template <typename AsmT>
+__device__ __forceinline__ void fc_asm_lock_xadd_mr(AsmT& a, uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    a.lock_xadd_mr(w, base, disp, reg);
+}
+
+__device__ __forceinline__ void fc_asm_lock_cmpxchg_mr(X64IrRec& a, uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    a.emit_ir(IR_LOCK_CMPXCHG_MR, reg, base, (uint64_t)(int64_t)disp, (uint32_t)w);
+}
+template <typename AsmT>
+__device__ __forceinline__ void fc_asm_lock_cmpxchg_mr(AsmT& a, uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    a.lock_cmpxchg_mr(w, base, disp, reg);
+}
+
+__device__ __forceinline__ void fc_asm_lea_tls(X64IrRec& a, uint8_t dst_reg, uint8_t is_ie, uint32_t sym_id, int32_t addend) {
+    a.emit_ir(IR_LEA_TLS, dst_reg, is_ie, (uint64_t)sym_id, (uint32_t)addend);
+}
+template <typename AsmT>
+__device__ __forceinline__ void fc_asm_lea_tls(AsmT& a, uint8_t dst_reg, uint8_t is_ie, uint32_t sym_id, int32_t addend) {
+    if (is_ie == 0u) {
+        static const uint8_t mov_fs0_rax[9] = {0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+        a.raw_bytes(mov_fs0_rax, 9);
+        a.emit8(0x48); a.emit8(0x05);
+        a.add_reloc(a.pos, sym_id, addend, R_X86_64_TPOFF32, REL_SYM);
+        a.emit32(0);
+        if (dst_reg != RAX) a.mov_rr64(dst_reg, RAX);
+    } else {
+        a.emit8(0x48); a.emit8(0x8B); a.emit8(0x05);
+        a.add_reloc(a.pos, sym_id, -4, R_X86_64_GOTTPOFF, REL_SYM);
+        a.emit32(0);
+        static const uint8_t add_fs0_rax[9] = {0x64, 0x48, 0x03, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+        a.raw_bytes(add_fs0_rax, 9);
+        if (addend != 0) a.add_ri64(RAX, addend);
+        if (dst_reg != RAX) a.mov_rr64(dst_reg, RAX);
+    }
+}
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_mfence() {
+    fc_asm_mfence(a);
+}
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_xchg_mr(uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    fc_asm_xchg_mr(a, w, base, disp, reg);
+}
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_lock_xadd_mr(uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    fc_asm_lock_xadd_mr(a, w, base, disp, reg);
+}
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_lock_cmpxchg_mr(uint8_t w, uint8_t base, int32_t disp, uint8_t reg) {
+    fc_asm_lock_cmpxchg_mr(a, w, base, disp, reg);
+}
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_lea_tls(uint8_t dst_reg, uint8_t is_ie, uint32_t sym_id, int32_t addend) {
+    fc_asm_lea_tls(a, dst_reg, is_ie, sym_id, addend);
+}
+
+// Atomic seq_cst store of value in RAX/XMM0 into [base_reg + 0], preserving stored value in RAX/XMM0!
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_atomic_store_val(
+    uint32_t lv_tid, uint8_t base_reg, uint8_t seg)
+{
+    uint32_t utid = tu_strip_atomic(*env, lv_tid);
+    const TypeRec& ut = env->types[utid];
+    uint32_t sz = ut.size;
+    if (seg == 0 && ty_is_scalar(ut) && (sz == 1u || sz == 2u || sz == 4u || sz == 8u)) {
+        if (ut.kind == TY_F32) {
+            a.movd_rx(RDX, XMM0);
+            emit_xchg_mr(4u, base_reg, 0, RDX);
+        } else if (ut.kind == TY_F64) {
+            a.movq_rx(RDX, XMM0);
+            emit_xchg_mr(8u, base_reg, 0, RDX);
+        } else {
+            if (ut.kind == TY_BOOL) { a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); }
+            a.mov_rr64(RDX, RAX);
+            emit_xchg_mr((uint8_t)sz, base_reg, 0, RDX);
+        }
+        return;
+    }
+    if (seg == 0 && ty_is_agg(ut) && (sz == 1u || sz == 2u || sz == 4u || sz == 8u)) {
+        emit_load_raw_nbytes(RDX, RAX, 0, sz, 0, R10);
+        emit_xchg_mr((uint8_t)sz, base_reg, 0, RDX);
+        return;
+    }
+    emit_store(utid, base_reg, 0, seg);
+    emit_mfence();
+}
+
+// Atomic RMW on lvalue address in RCX (for _Atomic ++, --, +=, -=, &=, |=, ^=, *=, /=, etc.)
+// If inc_dec_step != 0: performs ++/-- with step `inc_dec_step` (+step or -step); RHS register unused!
+// Otherwise: RHS value is in RAX (or XMM0 if float) of type `rhs_tid`.
+// Returns non-atomic result type; leaves OLD value (if is_post_inc_dec) or NEW value in RAX/XMM0.
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_atomic_rmw(
+    uint8_t binop, uint32_t lv_tid, uint32_t rhs_tid, bool is_post_inc_dec, int64_t inc_dec_step)
+{
+    uint32_t utid = tu_strip_atomic(*env, lv_tid);
+    const TypeRec& ut = env->types[utid];
+    uint8_t sz = (uint8_t)ut.size;
+    bool is_fp = ty_is_float(ut);
+
+    // Fast path: hardware LOCK XADD for 1/2/4/8-byte non-bool integer/pointer ++, --, +=, -=
+    if (!is_fp && ut.kind != TY_BOOL && (sz == 1u || sz == 2u || sz == 4u || sz == 8u) &&
+        (binop == TK_PLUS || binop == TK_MINUS)) {
+        if (inc_dec_step != 0) {
+            a.mov_ri64(RAX, (uint64_t)inc_dec_step);
+        } else {
+            if (ty_is_float(env->types[rhs_tid])) emit_cast(rhs_tid, TID_I64);
+            if (ut.kind == TY_PTR) {
+                uint32_t esz = env->types[ut.base].size;
+                if (esz > 1u) a.imul_rri64(RAX, RAX, (int32_t)esz);
+            }
+            if (binop == TK_MINUS) a.neg64(RAX);
+        }
+        a.mov_rr64(RDX, RAX); // save signed delta
+        emit_lock_xadd_mr(sz, RCX, 0, RAX); // RAX = old value (low sz bytes)
+        if (!is_post_inc_dec) a.add_rr64(RAX, RDX);
+        if (sz < 8u) {
+            if (ut.kind == TY_I8) a.movsx_rr8(RAX, RAX);
+            else if (ut.kind == TY_U8) a.movzx_rr8(RAX, RAX);
+            else if (ut.kind == TY_I16) a.movsx_rr16(RAX, RAX);
+            else if (ut.kind == TY_U16) a.movzx_rr16(RAX, RAX);
+            else if (ut.kind == TY_U32 || (ut.kind == TY_ENUM && ut.is_unsigned)) a.mov_rr32(RAX, RAX);
+            else a.movsxd_rr(RAX, RAX);
+        }
+        return utid;
+    }
+
+    // General path: LOCK CMPXCHG retry loop (handles &=, |=, ^=, *=, /=, %=, <<=, >>=, float, _Bool)
+    int32_t ptr_slot = alloc_stack(8, 8);
+    int32_t rhs_slot = alloc_stack(8, 8);
+    int32_t old_slot = alloc_stack(8, 8);
+    int32_t new_slot = alloc_stack(8, 8);
+    a.mov_mr64(RBP, ptr_slot, RCX);
+    if (inc_dec_step != 0) {
+        if (is_fp) {
+            emit_float_imm(0x3FF0000000000000ULL, ut.kind == TY_F32);
+            if (ut.kind == TY_F32) a.movss_mx(RBP, rhs_slot, XMM0);
+            else a.movsd_mx(RBP, rhs_slot, XMM0);
+            rhs_tid = utid;
+            binop = (inc_dec_step > 0) ? TK_PLUS : TK_MINUS;
+        } else {
+            a.mov_ri64(R10, (uint64_t)(inc_dec_step > 0 ? inc_dec_step : -inc_dec_step));
+            a.mov_mr64(RBP, rhs_slot, R10);
+            rhs_tid = TID_I64;
+            binop = (inc_dec_step > 0) ? TK_PLUS : TK_MINUS;
+        }
+    } else {
+        if (ty_is_float(env->types[rhs_tid])) {
+            if (env->types[rhs_tid].kind == TY_F32) a.movss_mx(RBP, rhs_slot, XMM0);
+            else a.movsd_mx(RBP, rhs_slot, XMM0);
+        } else {
+            a.mov_mr64(RBP, rhs_slot, RAX);
+        }
+    }
+
+    uint32_t retry_pos = a.pos;
+    a.mov_rm64(RCX, RBP, ptr_slot);
+    emit_load(utid, RCX, 0);
+    if (is_fp) {
+        if (ut.kind == TY_F32) a.movd_rx(RDX, XMM0);
+        else a.movq_rx(RDX, XMM0);
+        a.mov_mr64(RBP, old_slot, RDX);
+        a.movsd_rr(XMM1, XMM0);
+    } else {
+        a.mov_mr64(RBP, old_slot, RAX);
+        a.mov_rr64(RCX, RAX);
+    }
+    if (ty_is_float(env->types[rhs_tid])) {
+        if (env->types[rhs_tid].kind == TY_F32) a.movss_xm(XMM0, RBP, rhs_slot);
+        else a.movsd_xm(XMM0, RBP, rhs_slot);
+    } else {
+        a.mov_rm64(RAX, RBP, rhs_slot);
+    }
+    uint32_t res_tid = emit_binary_op(binop, utid, rhs_tid);
+    emit_cast(res_tid, utid);
+    if (is_fp) {
+        if (ut.kind == TY_F32) a.movd_rx(RDX, XMM0);
+        else a.movq_rx(RDX, XMM0);
+    } else {
+        a.mov_rr64(RDX, RAX);
+    }
+    a.mov_mr64(RBP, new_slot, RDX);
+    a.mov_rm64(RAX, RBP, old_slot);
+    a.mov_rm64(RCX, RBP, ptr_slot);
+    emit_lock_cmpxchg_mr((sz == 1u || sz == 2u || sz == 4u || sz == 8u) ? sz : 8u, RCX, 0, RDX);
+    uint32_t j_retry = a.jcc_rel32(CC_NE);
+    a.patch_branch(j_retry, retry_pos);
+
+    int32_t ret_slot = is_post_inc_dec ? old_slot : new_slot;
+    if (is_fp) {
+        if (ut.kind == TY_F32) a.movss_xm(XMM0, RBP, ret_slot);
+        else a.movsd_xm(XMM0, RBP, ret_slot);
+    } else {
+        a.mov_rm64(RAX, RBP, ret_slot);
+        if (sz < 8u) {
+            if (ut.kind == TY_I8) a.movsx_rr8(RAX, RAX);
+            else if (ut.kind == TY_U8 || ut.kind == TY_BOOL) a.movzx_rr8(RAX, RAX);
+            else if (ut.kind == TY_I16) a.movsx_rr16(RAX, RAX);
+            else if (ut.kind == TY_U16) a.movzx_rr16(RAX, RAX);
+            else if (ut.kind == TY_U32 || (ut.kind == TY_ENUM && ut.is_unsigned)) a.mov_rr32(RAX, RAX);
+            else a.movsxd_rr(RAX, RAX);
+        }
+    }
+    return utid;
+}
+
 
 // Find or synthesize an extern function symbol by C-string name (for __builtin_memcpy etc.)
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
-__device__ __noinline__ int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t) {
+__device__ __noinline__ int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t, bool is_var) {
     uint64_t h = fnv1a_hash(cname, clen);
     int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cname, clen);
-    if (sid >= 0) return sid;
+    if (sid >= 0) {
+        if (env->syms[sid].type_id >= env->max_types) {
+            TypeRec ft{};
+            ft.kind = TY_FUNC; ft.is_complete = 1; ft.size = 8; ft.align = 8; ft.base = ret_t;
+            ft.is_variadic = is_var ? 1 : 0;
+            uint32_t ftid = tu_alloc_type(*env, ft);
+            atomicCAS(&env->syms[sid].type_id, UINT32_MAX, ftid);
+        }
+        return sid;
+    }
     uint32_t soff = atomicAdd(&env->synth_used, clen + 1);
     if (soff + clen < env->synth_cap) {
         for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
@@ -15,6 +247,7 @@ __device__ __noinline__ int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     }
     TypeRec ft{};
     ft.kind = TY_FUNC; ft.is_complete = 1; ft.size = 8; ft.align = 8; ft.base = ret_t;
+    ft.is_variadic = is_var ? 1 : 0;
     uint32_t ftid = tu_alloc_type(*env, ft);
     SymRec sr{};
     sr.name_hash = h; sr.name_off = soff | 0x80000000u; sr.name_len = clen;
@@ -54,7 +287,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg) {
     uint8_t tk = env->types[tid].kind;
-    if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
+    if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR || tk == TY_NULLPTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
     if (tk == TY_I32) { if (seg) a.set_next_seg(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
     if (tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_rm32(RAX, base_reg, disp); return; }
     emit_load_slow(tid, base_reg, disp, seg);
@@ -99,13 +332,148 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg) {
     uint8_t tk = env->types[tid].kind;
-    if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
+    if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR || tk == TY_NULLPTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
     if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
     emit_store_slow(tid, base_reg, disp, seg);
 }
 
 
-// Extract bitfield after loading storage unit into RAX
+// C99 §6.3.1.1p2 bitfield integer promotion:
+// width < 32 -> signed int (even if declared unsigned/long!); width == 32 -> int/unsigned int; width > 32 -> i64/u64.
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::bitfield_promoted_tid(uint32_t tid, uint8_t bw) const {
+    if (bw == 0) return tid;
+    if (env->types[tid].kind == TY_BOOL) return TID_I32;
+    if (bw < 32u) return TID_I32;
+    if (bw == 32u) return env->types[tid].is_unsigned ? TID_U32 : TID_I32;
+    return env->types[tid].is_unsigned ? TID_U64 : TID_I64;
+}
+
+
+// Load exact `nbytes` (1..8) little-endian bytes from [breg + disp] zero-extended into `dst` (clobbers `tmp`).
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_load_raw_nbytes(
+    uint8_t dst, uint8_t breg, int32_t disp, uint32_t nbytes, uint8_t seg, uint8_t tmp)
+{
+    switch (nbytes) {
+        case 1:
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm8(dst, breg, disp);
+            break;
+        case 2:
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm16(dst, breg, disp);
+            break;
+        case 3:
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm16(dst, breg, disp);
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm8(tmp, breg, disp + 2);
+            a.shl_i64(tmp, 16);
+            a.or_rr64(dst, tmp);
+            break;
+        case 4:
+            if (seg) a.set_next_seg(seg);
+            a.mov_rm32(dst, breg, disp);
+            break;
+        case 5:
+            if (seg) a.set_next_seg(seg);
+            a.mov_rm32(dst, breg, disp);
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm8(tmp, breg, disp + 4);
+            a.shl_i64(tmp, 32);
+            a.or_rr64(dst, tmp);
+            break;
+        case 6:
+            if (seg) a.set_next_seg(seg);
+            a.mov_rm32(dst, breg, disp);
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm16(tmp, breg, disp + 4);
+            a.shl_i64(tmp, 32);
+            a.or_rr64(dst, tmp);
+            break;
+        case 7:
+            if (seg) a.set_next_seg(seg);
+            a.mov_rm32(dst, breg, disp);
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm16(tmp, breg, disp + 4);
+            a.shl_i64(tmp, 32);
+            a.or_rr64(dst, tmp);
+            if (seg) a.set_next_seg(seg);
+            a.movzx_rm8(tmp, breg, disp + 6);
+            a.shl_i64(tmp, 48);
+            a.or_rr64(dst, tmp);
+            break;
+        default:
+            if (seg) a.set_next_seg(seg);
+            a.mov_rm64(dst, breg, disp);
+            break;
+    }
+}
+
+
+// Store exact `nbytes` (1..8) little-endian bytes from `src` to [breg + disp] (clobbers `tmp`).
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_store_raw_nbytes(
+    uint8_t src, uint8_t breg, int32_t disp, uint32_t nbytes, uint8_t seg, uint8_t tmp)
+{
+    switch (nbytes) {
+        case 1:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr8(breg, disp, src);
+            break;
+        case 2:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr16(breg, disp, src);
+            break;
+        case 3:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr16(breg, disp, src);
+            a.mov_rr64(tmp, src);
+            a.shr_i64(tmp, 16);
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr8(breg, disp + 2, tmp);
+            break;
+        case 4:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr32(breg, disp, src);
+            break;
+        case 5:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr32(breg, disp, src);
+            a.mov_rr64(tmp, src);
+            a.shr_i64(tmp, 32);
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr8(breg, disp + 4, tmp);
+            break;
+        case 6:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr32(breg, disp, src);
+            a.mov_rr64(tmp, src);
+            a.shr_i64(tmp, 32);
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr16(breg, disp + 4, tmp);
+            break;
+        case 7:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr32(breg, disp, src);
+            a.mov_rr64(tmp, src);
+            a.shr_i64(tmp, 32);
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr16(breg, disp + 4, tmp);
+            a.shr_i64(tmp, 16);
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr8(breg, disp + 6, tmp);
+            break;
+        default:
+            if (seg) a.set_next_seg(seg);
+            a.mov_mr64(breg, disp, src);
+            break;
+    }
+}
+
+
+// Extract bitfield after loading storage unit into RAX (requires bit_off + bit_width <= 64)
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_bitfield_extract(uint32_t tid, uint8_t bit_off, uint8_t bit_width) {
     if (bit_width == 0 || bit_width >= 64) return;
@@ -124,29 +492,87 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 }
 
 
-// Store RAX into bitfield at [dst_reg] (uses R11 for dst addr; clobbers RCX, RDX, R10, R11)
+// Load & extract bitfield directly from [base_reg + disp] into RAX (handles packed/straddling 1..9 byte bitfields!)
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_bitfield_load_mem(
+    uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t bit_off, uint8_t bit_width, uint8_t seg)
+{
+    if (bit_width == 0) { emit_load(tid, base_reg, disp, seg); return; }
+    uint8_t breg = base_reg;
+    if (breg == RAX || breg == RCX) {
+        a.mov_rr64(R11, breg);
+        breg = R11;
+    }
+    int32_t  eff_disp   = disp + (int32_t)(bit_off >> 3);
+    uint8_t  rem_bit    = bit_off & 7u;
+    uint32_t need_bits  = (uint32_t)rem_bit + (uint32_t)bit_width;
+    uint32_t need_bytes = (need_bits + 7u) >> 3;
+    if (need_bytes <= 8u) {
+        emit_load_raw_nbytes(RAX, breg, eff_disp, need_bytes, seg, RCX);
+        emit_bitfield_extract(tid, rem_bit, bit_width);
+    } else {
+        // 9-byte straddle: rem_bit in 1..7, rem_bit + bit_width in 65..71
+        if (seg) a.set_next_seg(seg);
+        a.mov_rm64(RAX, breg, eff_disp);
+        a.shr_i64(RAX, rem_bit);
+        if (seg) a.set_next_seg(seg);
+        a.movzx_rm8(RCX, breg, eff_disp + 8);
+        a.shl_i64(RCX, (uint8_t)(64u - rem_bit));
+        a.or_rr64(RAX, RCX);
+        emit_bitfield_extract(tid, 0, bit_width);
+    }
+}
+
+
+// Store RAX into bitfield at [dst_reg] (handles packed/straddling 1..9 byte bitfields; clobbers RCX, RDX, R10, R11)
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_bitfield_store(uint32_t tid, uint8_t dst_reg, uint8_t bit_off, uint8_t bit_width, uint8_t seg) {
     a.mov_rr64(R11, dst_reg);     // preserve dst address in R11!
+    if (env->types[tid].kind == TY_BOOL) {
+        a.test_rr64(RAX, RAX);
+        a.setcc(CC_NE, RAX);
+    }
     uint64_t mask = (bit_width >= 64) ? ~0ULL : ((1ULL << bit_width) - 1ULL);
-    a.mov_ri64(RCX, mask);
-    a.and_rr64(RAX, RCX);         // val & mask
-    a.mov_rr64(R10, RAX);         // save masked value
-    if (bit_off > 0) a.shl_i64(R10, bit_off);
-    // Load existing storage unit into RDX
-    a.push(RAX);
-    emit_load(tid, R11, 0, seg);
-    a.mov_rr64(RDX, RAX);
-    a.pop(RAX);
-    uint64_t clear_mask = ~(mask << bit_off);
-    a.mov_ri64(RCX, clear_mask);
-    a.and_rr64(RDX, RCX);
-    a.or_rr64(RDX, R10);
-    a.push(RAX);
-    a.mov_rr64(RAX, RDX);
-    uint32_t raw_tid = (env->types[tid].kind == TY_BOOL) ? TID_U8 : tid;
-    emit_store(raw_tid, R11, 0, seg);
-    a.pop(RAX);
+    if (bit_width < 64) {
+        a.mov_ri64(RCX, mask);
+        a.and_rr64(RAX, RCX);     // val & mask
+    }
+    int32_t  eff_disp   = (int32_t)(bit_off >> 3);
+    uint8_t  rem_bit    = bit_off & 7u;
+    uint32_t need_bits  = (uint32_t)rem_bit + (uint32_t)bit_width;
+    uint32_t need_bytes = (need_bits + 7u) >> 3;
+
+    if (need_bytes <= 8u) {
+        a.mov_rr64(R10, RAX);
+        if (rem_bit > 0) a.shl_i64(R10, rem_bit);
+        emit_load_raw_nbytes(RDX, R11, eff_disp, need_bytes, seg, RCX);
+        uint64_t clear_mask = ~(mask << rem_bit);
+        a.mov_ri64(RCX, clear_mask);
+        a.and_rr64(RDX, RCX);
+        a.or_rr64(RDX, R10);
+        emit_store_raw_nbytes(RDX, R11, eff_disp, need_bytes, seg, RCX);
+    } else {
+        // 9-byte straddle: rem_bit in 1..7, need_bits in 65..71
+        a.mov_rr64(R10, RAX);
+        a.shl_i64(R10, rem_bit);
+        if (seg) a.set_next_seg(seg);
+        a.mov_rm64(RDX, R11, eff_disp);
+        a.mov_ri64(RCX, (1ULL << rem_bit) - 1ULL);
+        a.and_rr64(RDX, RCX);
+        a.or_rr64(RDX, R10);
+        if (seg) a.set_next_seg(seg);
+        a.mov_mr64(R11, eff_disp, RDX);
+
+        uint32_t hi_bits = need_bits - 64u;
+        a.mov_rr64(R10, RAX);
+        a.shr_i64(R10, (uint8_t)(64u - rem_bit));
+        if (seg) a.set_next_seg(seg);
+        a.movzx_rm8(RDX, R11, eff_disp + 8);
+        a.and_ri64(RDX, (int32_t)(~((1u << hi_bits) - 1u)));
+        a.or_rr64(RDX, R10);
+        if (seg) a.set_next_seg(seg);
+        a.mov_mr8(R11, eff_disp + 8, RDX);
+    }
     // Sign-extend return value if signed bitfield
     if (!env->types[tid].is_unsigned && env->types[tid].kind != TY_BOOL && bit_width < 64) {
         uint8_t sh = (uint8_t)(64 - bit_width);
@@ -156,15 +582,333 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 }
 
 
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::char_lit_type(uint16_t fl) const {
+    if (fl & TF_CHAR16) return TID_U16;
+    if (fl & TF_CHAR32) return TID_U32;
+    if (fl & TF_WIDE)   return TID_I32;
+    if (fl & TF_UTF8)   return TID_U8;
+    return TID_I32;
+}
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ uint16_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::scan_str_concat_kind(uint32_t start_pos) const {
+    uint16_t fl = 0u;
+    uint32_t p = start_pos;
+    while (p < cur.end && __ldg(cur.kinds + p) == TK_STR) {
+        fl |= (__ldg(cur.ts->d_flags + p) & (TF_WIDE | TF_UTF8 | TF_CHAR16 | TF_CHAR32));
+        p++;
+    }
+    return fl;
+}
+
+// Emit concatenated UTF-16 string literal(s) (`u"..."`) into .rodata as 16-bit char16_t array (with surrogate pairs!)
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_utf16_str_rodata(uint32_t& out_len) {
+    uint32_t save = cur.pos;
+    uint32_t total = 0;
+    auto decode_cp = [](const char* s, uint32_t& i, uint32_t end) -> uint32_t {
+        if (s[i] == '\\' && i + 1 < end) {
+            i++;
+            if ((s[i] == 'u' || s[i] == 'U') && i + 1 < end) {
+                uint32_t nhex = (s[i] == 'u') ? 4u : 8u;
+                i++;
+                uint32_t cp = 0;
+                for (uint32_t h = 0; h < nhex && i < end; h++, i++) {
+                    char c = s[i];
+                    uint32_t d = (c >= '0' && c <= '9') ? (uint32_t)(c - '0') :
+                                 (c >= 'a' && c <= 'f') ? (uint32_t)(c - 'a' + 10) :
+                                 (c >= 'A' && c <= 'F') ? (uint32_t)(c - 'A' + 10) : 0u;
+                    cp = (cp << 4) | d;
+                }
+                return cp;
+            }
+            return (uint32_t)(uint8_t)decode_escape_char(s, i, end);
+        }
+        uint8_t b0 = (uint8_t)s[i++];
+        if (b0 < 0x80u) return b0;
+        if ((b0 & 0xE0u) == 0xC0u && i < end) {
+            uint8_t b1 = (uint8_t)s[i++];
+            return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        }
+        if ((b0 & 0xF0u) == 0xE0u && i + 1u < end) {
+            uint8_t b1 = (uint8_t)s[i++], b2 = (uint8_t)s[i++];
+            return ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        }
+        if ((b0 & 0xF8u) == 0xF0u && i + 2u < end) {
+            uint8_t b1 = (uint8_t)s[i++], b2 = (uint8_t)s[i++], b3 = (uint8_t)s[i++];
+            return ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                   ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+        }
+        return b0;
+    };
+    while (cur.kind() == TK_STR) {
+        const char* s = cur.tok_str();
+        uint32_t l = cur.tok_len();
+        uint32_t i = 0;
+        while (i < l && s[i] != '"') i++;
+        if (i < l) i++;
+        uint32_t end_s = (l > 0) ? (l - 1u) : 0u;
+        while (i < end_s) {
+            uint32_t cp = decode_cp(s, i, end_s);
+            total += (cp > 0xFFFFu) ? 2u : 1u;
+        }
+        cur.pos++;
+    }
+    uint32_t roff = tu_alloc_rodata(*env, (total + 1u) * 2u, 2u);
+    cur.pos = save;
+    uint32_t w = 0;
+    auto put16 = [&](uint16_t u) {
+        if (roff + (w + 1u) * 2u <= env->rodata_cap) {
+            env->rodata[roff + w * 2u + 0] = (uint8_t)(u & 0xFFu);
+            env->rodata[roff + w * 2u + 1] = (uint8_t)((u >> 8) & 0xFFu);
+        }
+        w++;
+    };
+    while (cur.kind() == TK_STR) {
+        const char* s = cur.tok_str();
+        uint32_t l = cur.tok_len();
+        uint32_t i = 0;
+        while (i < l && s[i] != '"') i++;
+        if (i < l) i++;
+        uint32_t end_s = (l > 0) ? (l - 1u) : 0u;
+        while (i < end_s) {
+            uint32_t cp = decode_cp(s, i, end_s);
+            if (cp > 0xFFFFu && cp <= 0x10FFFFu) {
+                uint32_t v = cp - 0x10000u;
+                put16((uint16_t)(0xD800u + (v >> 10)));
+                put16((uint16_t)(0xDC00u + (v & 0x3FFu)));
+            } else {
+                put16((uint16_t)(cp & 0xFFFFu));
+            }
+        }
+        cur.pos++;
+    }
+    put16(0u);
+    out_len = total + 1u;
+    return roff;
+}
+
+// Emit concatenated UTF-8 string literal(s) (`u8"..."`) into .rodata (encodes \uXXXX / \UXXXXXXXX as UTF-8 bytes)
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_utf8_str_rodata(uint32_t& out_len) {
+    uint32_t save = cur.pos;
+    uint32_t total = 0;
+    auto parse_ucn = [](const char* s, uint32_t& i, uint32_t end, uint32_t nhex) -> uint32_t {
+        uint32_t cp = 0;
+        for (uint32_t h = 0; h < nhex && i < end; h++, i++) {
+            char c = s[i];
+            uint32_t d = (c >= '0' && c <= '9') ? (uint32_t)(c - '0') :
+                         (c >= 'a' && c <= 'f') ? (uint32_t)(c - 'a' + 10) :
+                         (c >= 'A' && c <= 'F') ? (uint32_t)(c - 'A' + 10) : 0u;
+            cp = (cp << 4) | d;
+        }
+        return cp;
+    };
+    while (cur.kind() == TK_STR) {
+        const char* s = cur.tok_str();
+        uint32_t l = cur.tok_len();
+        uint32_t i = 0;
+        while (i < l && s[i] != '"') i++;
+        if (i < l) i++;
+        uint32_t end_s = (l > 0) ? (l - 1u) : 0u;
+        while (i < end_s) {
+            if (s[i] == '\\' && i + 1 < end_s) {
+                i++;
+                if ((s[i] == 'u' || s[i] == 'U') && i + 1 < end_s) {
+                    uint32_t nhex = (s[i] == 'u') ? 4u : 8u;
+                    i++;
+                    uint32_t cp = parse_ucn(s, i, end_s, nhex);
+                    if (cp < 0x80u) total += 1u;
+                    else if (cp < 0x800u) total += 2u;
+                    else if (cp < 0x10000u) total += 3u;
+                    else total += 4u;
+                } else {
+                    (void)decode_escape_char(s, i, end_s);
+                    total += 1u;
+                }
+            } else {
+                i++;
+                total += 1u;
+            }
+        }
+        cur.pos++;
+    }
+    uint32_t roff = tu_alloc_rodata(*env, total + 1u, 1u);
+    cur.pos = save;
+    uint32_t w = 0;
+    auto put8 = [&](uint8_t b) {
+        if (roff + w < env->rodata_cap) env->rodata[roff + w] = b;
+        w++;
+    };
+    while (cur.kind() == TK_STR) {
+        const char* s = cur.tok_str();
+        uint32_t l = cur.tok_len();
+        uint32_t i = 0;
+        while (i < l && s[i] != '"') i++;
+        if (i < l) i++;
+        uint32_t end_s = (l > 0) ? (l - 1u) : 0u;
+        while (i < end_s) {
+            if (s[i] == '\\' && i + 1 < end_s) {
+                i++;
+                if ((s[i] == 'u' || s[i] == 'U') && i + 1 < end_s) {
+                    uint32_t nhex = (s[i] == 'u') ? 4u : 8u;
+                    i++;
+                    uint32_t cp = parse_ucn(s, i, end_s, nhex);
+                    if (cp < 0x80u) put8((uint8_t)cp);
+                    else if (cp < 0x800u) {
+                        put8((uint8_t)(0xC0u | (cp >> 6)));
+                        put8((uint8_t)(0x80u | (cp & 0x3Fu)));
+                    } else if (cp < 0x10000u) {
+                        put8((uint8_t)(0xE0u | (cp >> 12)));
+                        put8((uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)));
+                        put8((uint8_t)(0x80u | (cp & 0x3Fu)));
+                    } else {
+                        put8((uint8_t)(0xF0u | (cp >> 18)));
+                        put8((uint8_t)(0x80u | ((cp >> 12) & 0x3Fu)));
+                        put8((uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)));
+                        put8((uint8_t)(0x80u | (cp & 0x3Fu)));
+                    }
+                } else {
+                    put8((uint8_t)decode_escape_char(s, i, end_s));
+                }
+            } else {
+                put8((uint8_t)s[i++]);
+            }
+        }
+        cur.pos++;
+    }
+    put8(0u);
+    out_len = total + 1u;
+    return roff;
+}
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_str_lit_expr() {
+    uint16_t sfl = scan_str_concat_kind(cur.pos);
+    if (sfl & TF_CHAR32) {
+        uint32_t wlen = 0;
+        uint32_t roff = emit_wide_str_rodata(wlen);
+        a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
+        return {tu_make_array(*env, TID_U32, wlen, true), true, 0, 0};
+    }
+    if (sfl & TF_WIDE) {
+        uint32_t wlen = 0;
+        uint32_t roff = emit_wide_str_rodata(wlen);
+        a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
+        return {tu_make_array(*env, TID_I32, wlen, true), true, 0, 0};
+    }
+    if (sfl & TF_CHAR16) {
+        uint32_t ulen = 0;
+        uint32_t roff = emit_utf16_str_rodata(ulen);
+        a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
+        return {tu_make_array(*env, TID_U16, ulen, true), true, 0, 0};
+    }
+    if (sfl & TF_UTF8) {
+        uint32_t slen = 0;
+        uint32_t roff = emit_utf8_str_rodata(slen);
+        a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
+        uint32_t elem_t = cf_is_c23(env->compile_flags) ? TID_U8 : ((env->compile_flags & CF_UNSIGNED_CHAR) ? TID_U8 : TID_I8);
+        return {tu_make_array(*env, elem_t, slen, true), true, 0, 0};
+    }
+    uint32_t slen = 0;
+    uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+    a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
+    uint32_t elem_t = (env->compile_flags & CF_UNSIGNED_CHAR) ? TID_U8 : TID_I8;
+    return {tu_make_array(*env, elem_t, slen, true), true, 0, 0};
+}
+
+
+// Emit concatenated wide string literal(s) (`L"..."`) into .rodata as 32-bit wchar_t array (returns rodata offset & wchar count incl NUL)
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_wide_str_rodata(uint32_t& out_len) {
+    uint32_t save = cur.pos;
+    uint32_t total = 0;
+    auto decode_cp = [](const char* s, uint32_t& i, uint32_t end) -> uint32_t {
+        if (s[i] == '\\' && i + 1 < end) {
+            i++;
+            if ((s[i] == 'u' || s[i] == 'U') && i + 1 < end) {
+                uint32_t nhex = (s[i] == 'u') ? 4u : 8u;
+                i++;
+                uint32_t cp = 0;
+                for (uint32_t h = 0; h < nhex && i < end; h++, i++) {
+                    char c = s[i];
+                    uint32_t d = (c >= '0' && c <= '9') ? (uint32_t)(c - '0') :
+                                 (c >= 'a' && c <= 'f') ? (uint32_t)(c - 'a' + 10) :
+                                 (c >= 'A' && c <= 'F') ? (uint32_t)(c - 'A' + 10) : 0u;
+                    cp = (cp << 4) | d;
+                }
+                return cp;
+            }
+            return (uint32_t)(uint8_t)decode_escape_char(s, i, end);
+        }
+        uint8_t b0 = (uint8_t)s[i++];
+        if (b0 < 0x80u) return b0;
+        if ((b0 & 0xE0u) == 0xC0u && i < end) {
+            uint8_t b1 = (uint8_t)s[i++];
+            return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        }
+        if ((b0 & 0xF0u) == 0xE0u && i + 1u < end) {
+            uint8_t b1 = (uint8_t)s[i++], b2 = (uint8_t)s[i++];
+            return ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        }
+        if ((b0 & 0xF8u) == 0xF0u && i + 2u < end) {
+            uint8_t b1 = (uint8_t)s[i++], b2 = (uint8_t)s[i++], b3 = (uint8_t)s[i++];
+            return ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                   ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+        }
+        return b0;
+    };
+    while (cur.kind() == TK_STR) {
+        const char* s = cur.tok_str();
+        uint32_t l = cur.tok_len();
+        uint32_t i = 0;
+        while (i < l && s[i] != '"') i++;
+        if (i < l) i++;
+        uint32_t end_s = (l > 0) ? (l - 1u) : 0u;
+        while (i < end_s) { decode_cp(s, i, end_s); total++; }
+        cur.pos++;
+    }
+    uint32_t roff = tu_alloc_rodata(*env, (total + 1u) * 4u, 4u);
+    cur.pos = save;
+    uint32_t w = 0;
+    while (cur.kind() == TK_STR) {
+        const char* s = cur.tok_str();
+        uint32_t l = cur.tok_len();
+        uint32_t i = 0;
+        while (i < l && s[i] != '"') i++;
+        if (i < l) i++;
+        uint32_t end_s = (l > 0) ? (l - 1u) : 0u;
+        while (i < end_s) {
+            uint32_t cp = decode_cp(s, i, end_s);
+            if (roff + (w + 1u) * 4u <= env->rodata_cap) {
+                env->rodata[roff + w * 4u + 0] = (uint8_t)(cp & 0xFFu);
+                env->rodata[roff + w * 4u + 1] = (uint8_t)((cp >> 8) & 0xFFu);
+                env->rodata[roff + w * 4u + 2] = (uint8_t)((cp >> 16) & 0xFFu);
+                env->rodata[roff + w * 4u + 3] = (uint8_t)((cp >> 24) & 0xFFu);
+            }
+            w++;
+        }
+        cur.pos++;
+    }
+    if (roff + (w + 1u) * 4u <= env->rodata_cap) {
+        env->rodata[roff + w * 4u + 0] = 0; env->rodata[roff + w * 4u + 1] = 0;
+        env->rodata[roff + w * 4u + 2] = 0; env->rodata[roff + w * 4u + 3] = 0;
+    }
+    out_len = total + 1u;
+    return roff;
+}
+
+
 // Type conversion: convert value currently in RAX / XMM0 from `from_tid` to `to_tid`
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_cast(uint32_t from_tid, uint32_t to_tid) {
     if (from_tid == to_tid) return;
     uint8_t tk = env->types[to_tid].kind;
     if (tk == TY_VOID) return;
-    if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) {
+    if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR || tk == TY_NULLPTR) {
         uint8_t fk = env->types[from_tid].kind;
-        if ((fk >= TY_BOOL && fk <= TY_U64) || fk == TY_PTR || fk == TY_ENUM) return;
+        if ((fk >= TY_BOOL && fk <= TY_U64) || fk == TY_PTR || fk == TY_ENUM || fk == TY_NULLPTR) return;
     }
     emit_cast_slow(from_tid, to_tid);
 }
@@ -175,14 +919,20 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     const TypeRec& f = env->types[from_tid];
     const TypeRec& t = env->types[to_tid];
     if (t.kind == TY_VOID) return;
+    if (t.kind == TY_NULLPTR) { a.xor_rr32(RAX, RAX); return; }
+    if (f.kind == TY_NULLPTR) {
+        if (t.kind == TY_BOOL || t.kind == TY_PTR) { a.xor_rr32(RAX, RAX); return; }
+        return;
+    }
     bool f128 = (f.kind == TY_I128 || f.kind == TY_U128);
     bool t128 = (t.kind == TY_I128 || t.kind == TY_U128);
     if (f128 && t128) return;
     if (t128 && !f128) {
-        emit_cast(from_tid, (t.kind == TY_U128) ? TID_U64 : TID_I64);
+        bool src_unsigned = (f.is_unsigned != 0 || f.kind == TY_BOOL || f.kind == TY_PTR);
+        emit_cast(from_tid, src_unsigned ? TID_U64 : TID_I64);
         int32_t s = alloc_stack(16, 16);
         a.mov_mr64(RBP, s, RAX);
-        if (t.kind == TY_U128) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
+        if (src_unsigned) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
         else { a.cqo(); a.mov_mr64(RBP, s + 8, RDX); }
         a.lea(RAX, RBP, s, 16);
         return;
@@ -197,7 +947,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             return;
         }
         a.mov_rm64(RAX, RAX, 0);
-        emit_cast(TID_U64, to_tid);
+        emit_cast((f.kind == TY_I128) ? TID_I64 : TID_U64, to_tid);
         return;
     }
     if (ty_is_agg(t) || t.kind == TY_ARRAY) return;
@@ -345,10 +1095,21 @@ __device__ __forceinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNE
 }
 
 
-// Emit symbol address into `dst_reg` (PIE-safe GOTPCREL for userspace, direct PC32 under -mcmodel=kernel/-fno-PIE!)
+// Emit symbol address into `dst_reg` (PIE-safe GOTPCREL for userspace, direct PC32 under -mcmodel=kernel/-fno-PIE, LE/IE TLS for SYMF_TLS!)
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_sym_addr(uint8_t dst_reg, uint32_t sid) {
     const SymRec& s = env->syms[sid];
+    if ((s.sym_flags & SYMF_TLS) != 0u) {
+        bool is_ie = !(s.is_defined && (s.linkage == LINK_STATIC || s.linkage == LINK_LOCAL || is_kernel_model()));
+        if (dst_reg != RAX) {
+            a.push(RAX);
+            emit_lea_tls(dst_reg, is_ie ? 1u : 0u, sid, 0);
+            a.pop(RAX);
+        } else {
+            emit_lea_tls(RAX, is_ie ? 1u : 0u, sid, 0);
+        }
+        return;
+    }
     if (is_kernel_model()) {
         // -mcmodel=kernel: sign-extended 32-bit absolute virtual address (`movq $sym, %dst`, R_X86_64_32S)!
         // Required by early boot (.head.text __startup_64) where RIP is physical while _text/_end are virtual!

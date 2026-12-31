@@ -4,11 +4,29 @@
 
 // Codegen / ABI compile flags (passed via CLI -> TuEnv::compile_flags)
 enum CompileFlags : uint32_t {
-    CF_NONE          = 0,
-    CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
-    CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
-    CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_NONE            = 0,
+    CF_KERNEL_MODEL    = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
+    CF_NO_SSE          = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
+    CF_UNSIGNED_CHAR   = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_STRICT_C99      = 1u << 3, // -std=c99 / -std=c11 / -std=c17 / -std=c23 / -ansi (strict ISO C, non-GNU)
+    CF_PEDANTIC_ERRORS = 1u << 4, // -pedantic-errors: ISO C constraint extensions become hard errors
+    CF_WERROR          = 1u << 5, // -Werror: warnings promoted to errors
+    CF_SYNTAX_ONLY     = 1u << 6, // -fsyntax-only: run frontend + decl + codegen checks, skip ELF/link
+    CF_STD_C11         = 1u << 7, // -std=c11 / -std=gnu11 (__STDC_VERSION__ == 201112L)
+    CF_STD_C17         = 1u << 8, // -std=c17 / -std=gnu17 (__STDC_VERSION__ == 201710L)
+    CF_STD_C23         = 1u << 9, // -std=c23 / -std=gnu23 (__STDC_VERSION__ == 202311L + C23 keywords)
+    CF_STD_C89         = 1u << 10,// -std=c89 / -std=c90 / -ansi (omit __STDC_VERSION__)
+    CF_STD_MASK        = CF_STD_C11 | CF_STD_C17 | CF_STD_C23 | CF_STD_C89,
 };
+
+#ifdef __CUDACC__
+#define GPUCC_CF_HD __host__ __device__
+#else
+#define GPUCC_CF_HD
+#endif
+GPUCC_CF_HD constexpr inline bool cf_is_c11_plus(uint32_t fl) { return (fl & (CF_STD_C11 | CF_STD_C17 | CF_STD_C23)) != 0u; }
+GPUCC_CF_HD constexpr inline bool cf_is_c17_plus(uint32_t fl) { return (fl & (CF_STD_C17 | CF_STD_C23)) != 0u; }
+GPUCC_CF_HD constexpr inline bool cf_is_c23(uint32_t fl)      { return (fl & CF_STD_C23) != 0u; }
 
 // ============================================================
 // Token Kinds (C99 + essential glibc/GNU compatibility tokens)
@@ -116,6 +134,14 @@ enum TokKind : uint8_t {
     TK_FLOAT32X,       // _Float32x
     TK_FLOAT64X,       // _Float64x
 
+    // C11 / C23 Keywords
+    TK_ATOMIC,         // _Atomic
+    TK_TYPEOF_UNQUAL,  // typeof_unqual / __typeof_unqual__
+    TK_NULLPTR,        // nullptr (C23) / __nullptr
+    TK_CONSTEXPR,      // constexpr (C23)
+    TK_TRUE,           // true (C23)
+    TK_FALSE,          // false (C23)
+
     // Punctuators & Operators
     TK_LPAREN,      // (
     TK_RPAREN,      // )
@@ -165,6 +191,7 @@ enum TokKind : uint8_t {
     TK_COMMA,       // ,
     TK_HASH,        // #
     TK_HASHHASH,    // ##
+    TK_INVALID,     // invalid / stray lexical token (diagnostic already emitted by lexer)
 
     TK_COUNT
 };
@@ -177,8 +204,12 @@ enum TokFlags : uint16_t {
     TF_LLONG    = 1 << 2,
     TF_FLOAT32  = 1 << 3,
     TF_LDOUBLE  = 1 << 4,
-    TF_WIDE     = 1 << 5,
+    TF_WIDE     = 1 << 5, // L"..." / L'c' (wchar_t = int32_t)
     TF_HEX      = 1 << 6,
+    TF_UTF8     = 1 << 7, // u8"..." / u8'c'
+    TF_CHAR16   = 1 << 8, // u"..." / u'c' (char16_t = uint16_t)
+    TF_CHAR32   = 1 << 9, // U"..." / U'c' (char32_t = uint32_t)
+    TF_BINARY   = 1 << 10,// 0b... / 0B... binary integer literal
 };
 
 // ============================================================

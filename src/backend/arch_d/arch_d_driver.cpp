@@ -10,6 +10,7 @@
 #include "backend/codegen/mini_gas_pack.hpp"
 #include "backend/ir/ir_passes.hpp"
 #include "backend/elf/elf_emit.hpp"
+#include "host/verify/ir_elf_verify.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -36,6 +37,7 @@ struct ArchDWaveState {
     uint32_t              compile_flags = 0;
     const GpuPchContext*  pch = nullptr;
     const int8_t*         d_tu_pch_id = nullptr;
+    GpuDiagArena          diag{};
     bool                  use_pch = false;
     bool                  tr = false;
     uint32_t              sm_cnt = 0;
@@ -93,7 +95,65 @@ static void read_sym_name_for_trace(
     } else if (nl > 0 && (sr.name_off & 0x40000000u) && S.pch_ts.d_src) {
         CUDA_CHECK(cudaMemcpy(buf, S.pch_ts.d_src + (sr.name_off & 0x3FFFFFFFu), nl, cudaMemcpyDeviceToHost));
         buf[nl] = 0;
+    } else if (nl > 0 && (sr.name_off & 0x80000000u) && S.h_envs[tu_id].synth_names) {
+        uint32_t off = sr.name_off & 0x3FFFFFFFu;
+        if (off + nl <= S.h_envs[tu_id].synth_cap) {
+            CUDA_CHECK(cudaMemcpy(buf, S.h_envs[tu_id].synth_names + off, nl, cudaMemcpyDeviceToHost));
+            buf[nl] = 0;
+        }
     }
+}
+
+static void run_ir_dump_and_verify(const ArchDWaveState& S, BackendOpts& bopt) {
+    if (S.total_funcs == 0) {
+        if (bopt.dump_ir) fflush(stdout);
+        return;
+    }
+
+    std::vector<FuncJob> h_jobs(S.total_funcs);
+    std::vector<IrFuncMeta> h_meta(S.total_funcs);
+    CUDA_CHECK(cudaMemcpy(h_jobs.data(), S.d_jobs, sizeof(FuncJob) * S.total_funcs, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_meta.data(), S.d_meta, sizeof(IrFuncMeta) * S.total_funcs, cudaMemcpyDeviceToHost));
+
+    std::vector<IrOp> h_ops;
+    for (uint32_t jid = 0; jid < S.total_funcs; jid++) {
+        const FuncJob& fj = h_jobs[jid];
+        const IrFuncMeta& fm = h_meta[jid];
+        if (fj.func_flags & 16u) continue; // dead function eliminated post-IR
+
+        char fnm[128] = "<anon>";
+        read_sym_name_for_trace(S, fj.tu_id, fj.sym_id, fnm, sizeof(fnm));
+
+        bool in_bounds = (fm.ir_off <= S.ir_arena_cap && fm.ir_len <= S.ir_arena_cap - fm.ir_off);
+        h_ops.clear();
+        if (in_bounds && fm.ir_len > 0) {
+            h_ops.resize(fm.ir_len);
+            CUDA_CHECK(cudaMemcpy(h_ops.data(), S.d_ir_arena + fm.ir_off,
+                                  sizeof(IrOp) * fm.ir_len, cudaMemcpyDeviceToHost));
+        }
+
+        if (bopt.verify_ir) {
+            std::string err;
+            const IrOp* ops_ptr = (fm.ir_len > 0 && h_ops.size() == fm.ir_len) ? h_ops.data() : nullptr;
+            if (!verify_ir_function(fnm, fm, S.ir_arena_cap, ops_ptr, err)) {
+                fprintf(stderr, "[GPUCC_VERIFY_FAIL] %s\n", err.c_str());
+                fflush(stderr);
+                bopt.verify_failed = true;
+            }
+        }
+
+        if (bopt.dump_ir && fm.ir_len > 0 && h_ops.size() == fm.ir_len) {
+            printf("=== FUNC %s (tu=%u ir_len=%u callee_mask=0x%x) ===\n",
+                   fnm, fj.tu_id, fm.ir_len, (unsigned)fm.used_callee_mask);
+            for (uint32_t k = 0; k < fm.ir_len; k++) {
+                const IrOp& o = h_ops[k];
+                printf("  %04u: %s r1=%u r2=%u flags=0x%02x aux=%u imm=0x%llx\n",
+                       k, ir_opcode_name(o.op), (unsigned)o.r1, (unsigned)o.r2,
+                       (unsigned)o.flags, o.aux, (unsigned long long)o.imm);
+            }
+        }
+    }
+    if (bopt.dump_ir) fflush(stdout);
 }
 
 static void init_tu_envs(ArchDWaveState& S) {
@@ -133,6 +193,7 @@ static void init_tu_envs(ArchDWaveState& S) {
     char*           d_all_asm_txt = S.P.asm_text.ensure<char>((size_t)S.num_tus * MAX_ASM_TXT_TU);
     S.d_envs                      = S.P.envs.ensure<TuEnv>(S.num_tus);
 
+    CUDA_CHECK(cudaMemsetAsync(d_all_rodata, 0x00, (size_t)S.num_tus * MAX_RODATA_TU));
     if (!S.use_pch) {
         CUDA_CHECK(cudaMemsetAsync(d_all_shash, 0xFF, (size_t)S.num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
         CUDA_CHECK(cudaMemsetAsync(d_all_thash, 0xFF, (size_t)S.num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
@@ -161,6 +222,10 @@ static void init_tu_envs(ArchDWaveState& S) {
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = S.ts.d_src;
         e.pch_src         = S.pch_ts.d_src;
+        e.tu_id           = t;
+        e.diags           = S.diag.d_recs;
+        e.diag_cnt        = S.diag.d_cnt;
+        e.diag_cap        = S.diag.cap;
     }
     CUDA_CHECK(cudaMemcpy(S.d_envs, S.h_envs.data(), sizeof(TuEnv) * S.num_tus, cudaMemcpyHostToDevice));
 }
@@ -309,15 +374,15 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
         uint32_t* d_pin = d_pend_a;
         uint32_t* d_pout = d_pend_b;
         uint32_t* d_pcnt = S.d_bumps + 21;
-        for (uint32_t lp = 1u; lp < 10u && h_pend > 0u; lp++) {
+        for (uint32_t lp = 1u; lp < 32u && h_pend > 0u; lp++) {
             layout_passes++;
             CUDA_CHECK(cudaMemsetAsync(d_pcnt, 0, sizeof(uint32_t)));
             uint32_t lg = (h_pend + 127u) / 128u;
             if (lg > S.sm_cnt * 4u) lg = S.sm_cnt * 4u;
             arch_d::launch_layout_deferred_structs_list(
-                lg, d_def_structs, d_pin, h_pend, max_def_structs, S.d_envs, lp + 2u, (lp == 9u) ? 1u : 0u,
-                (lp == 9u) ? nullptr : d_pout, (lp == 9u) ? nullptr : d_pcnt);
-            if (lp == 9u) break;
+                lg, d_def_structs, d_pin, h_pend, max_def_structs, S.d_envs, lp + 2u, (lp == 31u) ? 1u : 0u,
+                (lp == 31u) ? nullptr : d_pout, (lp == 31u) ? nullptr : d_pcnt);
+            if (lp == 31u) break;
             CUDA_CHECK(cudaMemcpy(&h_pend, d_pcnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (h_pend > max_def_structs) h_pend = max_def_structs;
             std::swap(d_pin, d_pout);
@@ -548,6 +613,11 @@ static void run_d0_bfs_classify_sort(ArchDWaveState& S, CompileProfile& prof) {
         CUDA_CHECK(cudaEventRecord(se_3)); CUDA_CHECK(cudaEventRecord(se_4));
         CUDA_CHECK(cudaEventRecord(se_5));
     }
+    if (S.h_n_def_pre > 0u && S.diag.d_recs != nullptr) {
+        uint32_t n_chunks = (S.h_n_def_pre + 31u) >> 5;
+        uint32_t fg = (n_chunks < S.sm_cnt * 16u) ? n_chunks : (S.sm_cnt * 16u);
+        arch_d::launch_check_func_redecls(fg, S.ts, S.d_deferred, S.h_n_def_pre, S.d_envs);
+    }
     prof.total_funcs = S.total_funcs;
 
     if (S.total_funcs > 1) {
@@ -608,6 +678,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
 
     S.d_ir_arena = S.P.ir_arena.ensure<IrOp>(S.ir_arena_cap);
     S.d_meta     = S.P.meta.ensure<IrFuncMeta>(job_alloc);
+    CUDA_CHECK(cudaMemsetAsync(S.d_meta, 0, sizeof(IrFuncMeta) * job_alloc));
     CUDA_CHECK(cudaMemsetAsync(S.d_bumps, 0, sizeof(uint32_t) * 6));
     CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 9, 0, sizeof(uint32_t)));
 
@@ -1294,12 +1365,14 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint32_t compile_flags,
     const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id)
+    const int8_t* d_tu_pch_id,
+    BackendOpts* bopt)
 {
     arch_d::g_arch_d_pool.init_events();
 
     ArchDWaveState S{
         ts, {}, d_tus, num_tus, compile_flags, pch, d_tu_pch_id,
+        bopt ? bopt->diag : GpuDiagArena{},
         (pch && pch->num_pchs > 0 && d_tu_pch_id != nullptr),
         (getenv("GPUCC_TRACE") != nullptr),
         (uint32_t)gpu_dev_info().sm_count,
@@ -1311,7 +1384,36 @@ void gpu_run_backend_arch_d(
     run_d0_decl_pass(S, prof, out);
     run_d0_bfs_classify_sort(S, prof);
     run_d1_parse_to_ir(S, prof);
+
+    if (bopt && bopt->diag.d_cnt) {
+        uint32_t h_dcnt = 0;
+        CUDA_CHECK(cudaMemcpy(&h_dcnt, bopt->diag.d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (h_dcnt > 0u && bopt->diag.d_recs && bopt->diag.cap > 0u) {
+            uint32_t n = (h_dcnt < bopt->diag.cap) ? h_dcnt : bopt->diag.cap;
+            std::vector<GpuDiagRec> h_recs(n);
+            CUDA_CHECK(cudaMemcpy(h_recs.data(), bopt->diag.d_recs, sizeof(GpuDiagRec) * n, cudaMemcpyDeviceToHost));
+            for (uint32_t i = 0; i < n; i++) {
+                if (h_recs[i].severity == DIAG_ERROR) {
+                    bopt->has_errors = true;
+                    break;
+                }
+            }
+        }
+    }
+    if ((bopt && bopt->has_errors) || (compile_flags & CF_SYNTAX_ONLY)) {
+        out.total_bytes = 0;
+        out.tu_off.assign(num_tus, 0);
+        out.tu_size.assign(num_tus, 0);
+        out.tu_text_size.assign(num_tus, 0);
+        return;
+    }
+
     run_d2_d3_opt_and_lower(S, prof);
+
+    if (bopt && (bopt->dump_ir || bopt->verify_ir)) {
+        run_ir_dump_and_verify(S, *bopt);
+        if (bopt->verify_failed || bopt->skip_elf) return;
+    }
 
     host_asm::MiniGasWavePack mini_pack;
     std::vector<host_asm::TuAsmInput> full_asm_inputs;

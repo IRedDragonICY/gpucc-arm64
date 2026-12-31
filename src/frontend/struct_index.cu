@@ -261,10 +261,69 @@ __global__ void k_link_matched_braces(
     }
 }
 
+__global__ void k_idx_check_unmatched_braces(
+    const uint32_t* __restrict__ d_brace_toks,
+    uint32_t num_braces,
+    const uint8_t* __restrict__ d_kind,
+    const uint32_t* __restrict__ d_match,
+    const uint32_t* __restrict__ d_eof_idx,
+    uint32_t total_eofs,
+    uint32_t num_tus,
+    uint32_t* __restrict__ d_tu_bad_brace)
+{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_braces) return;
+    uint32_t g = d_brace_toks[i];
+    if (d_match[g] != UINT32_MAX) return; // 100% happy-path fast exit!
+
+    // Cold error path: find owning TU via binary search over sorted TK_EOF indices
+    uint32_t lo = 0u, hi = total_eofs;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (d_eof_idx[mid] < g) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo >= num_tus) return;
+    if (d_kind[g] == TK_RBRACE) {
+        atomicMin(&d_tu_bad_brace[lo], g);
+    } else {
+        atomicMin(&d_tu_bad_brace[num_tus + lo], g);
+    }
+}
+
+__global__ void k_idx_emit_brace_diags(
+    const uint32_t* __restrict__ d_tu_bad_brace,
+    uint32_t num_tus,
+    const TuDesc* __restrict__ d_tus,
+    const uint32_t* __restrict__ d_off,
+    uint32_t total_tokens,
+    GpuDiagArena diag)
+{
+    uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tu >= num_tus) return;
+    uint32_t rb = d_tu_bad_brace[tu];
+    uint32_t lb = d_tu_bad_brace[num_tus + tu];
+    if (rb == UINT32_MAX && lb == UINT32_MAX) return;
+
+    if (rb != UINT32_MAX && rb < total_tokens) {
+        diag_emit_tok(diag.d_recs, diag.d_cnt, diag.cap, tu, DIAG_ERROR, DSTG_BRACE,
+                      d_off[rb], 1u,
+                      "expected identifier or '(' before '}' token: extraneous closing brace");
+    } else if (lb != UINT32_MAX) {
+        uint32_t ts_s = d_tus[tu].tok_start;
+        uint32_t ts_c = d_tus[tu].tok_count;
+        uint32_t eof_g = (ts_c > 0u && ts_s + ts_c - 1u < total_tokens) ? (ts_s + ts_c - 1u) : lb;
+        uint32_t eof_off = (eof_g < total_tokens) ? d_off[eof_g] : 0u;
+        diag_emit_tok(diag.d_recs, diag.d_cnt, diag.cap, tu, DIAG_ERROR, DSTG_BRACE,
+                      eof_off, 1u,
+                      "expected '}' at end of input");
+    }
+}
+
 struct GpuIdxCache {
     DevBuf blk_delta, blk_delta_pre, blk_bcnt, blk_bcnt_pre;
     DevBuf eof_raw, eof_sorted, num_eofs, tu_base_depth, cub_tmp;
-    DevBuf keys_in, keys_out, vals_in, vals_out, sort_tmp;
+    DevBuf keys_in, keys_out, vals_in, vals_out, sort_tmp, tu_bad_brace;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     void init_events() {
         if (!e0) CUDA_CHECK(cudaEventCreate(&e0));
@@ -274,6 +333,7 @@ struct GpuIdxCache {
         blk_delta.release(); blk_delta_pre.release(); blk_bcnt.release(); blk_bcnt_pre.release();
         eof_raw.release(); eof_sorted.release(); num_eofs.release(); tu_base_depth.release(); cub_tmp.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release(); sort_tmp.release();
+        tu_bad_brace.release();
         if (e0) { cudaEventDestroy(e0); e0 = nullptr; }
         if (e1) { cudaEventDestroy(e1); e1 = nullptr; }
     }
@@ -290,7 +350,8 @@ void idx_release_cache() {
 void run_gpu_structural_indexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_ms)
+    double& out_ms,
+    const GpuDiagArena* diag)
 {
     uint32_t N = ts.total_tokens;
     if (N == 0) { out_ms = 0; return; }
@@ -390,6 +451,15 @@ void run_gpu_structural_indexer(
             k_link_matched_braces<uint64_t><<<(num_braces + 255u) / 256u, 256u>>>(
                 d_keys_out, d_vals_out, num_braces, ts.d_kind, ts.d_match);
         }
+    }
+
+    if (diag && diag->d_recs && num_braces > 0u && num_tus > 0u) {
+        uint32_t* d_tu_bad = I.tu_bad_brace.ensure<uint32_t>(num_tus * 2u);
+        CUDA_CHECK(cudaMemsetAsync(d_tu_bad, 0xFF, sizeof(uint32_t) * num_tus * 2u));
+        k_idx_check_unmatched_braces<<<(num_braces + 255u) / 256u, 256u>>>(
+            d_vals_in, num_braces, ts.d_kind, ts.d_match, d_eofs_final, total_eofs, num_tus, d_tu_bad);
+        k_idx_emit_brace_diags<<<(num_tus + 63u) / 64u, 64u>>>(
+            d_tu_bad, num_tus, d_tus, ts.d_off, N, *diag);
     }
 
     CUDA_CHECK(cudaEventRecord(I.e1));

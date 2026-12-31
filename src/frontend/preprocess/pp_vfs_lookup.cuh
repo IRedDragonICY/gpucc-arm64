@@ -94,26 +94,13 @@ inline __device__ __noinline__ int32_t vfs_resolve_include(
 // ============================================================
 // Macro Table Operations (Epoch-Aware, Compact Shared VfsMacroDef)
 // ============================================================
-// Fast 4-byte funnel-shifted read-only global string compare (4x fewer __ldg serial latencies on long macro names!)
+// Strictly in-bounds 4-byte read-only global string compare (ZERO out-of-bounds/uninit loads!)
 __device__ __forceinline__ bool pp_streq_global(const char* a, const char* b, uint32_t len) {
     uint32_t i = 0;
-    if (len >= 4u) {
+    if (len >= 4u && (((uintptr_t)a | (uintptr_t)b) & 3u) == 0u) {
         uint32_t end4 = len & ~3u;
-        uint32_t am = (uint32_t)((uintptr_t)a & 3u);
-        uint32_t bm = (uint32_t)((uintptr_t)b & 3u);
-        const uint32_t* ap = (const uint32_t*)((uintptr_t)a & ~uintptr_t(3u));
-        const uint32_t* bp = (const uint32_t*)((uintptr_t)b & ~uintptr_t(3u));
-        uint32_t ash = am << 3, bsh = bm << 3;
-        uint32_t aw0 = __ldg(ap++);
-        uint32_t bw0 = __ldg(bp++);
         for (; i < end4; i += 4u) {
-            uint32_t wa = aw0;
-            if (am) { uint32_t aw1 = __ldg(ap++); wa = __funnelshift_r(aw0, aw1, ash); aw0 = aw1; }
-            else if (i + 4u < end4) aw0 = __ldg(ap++);
-            uint32_t wb = bw0;
-            if (bm) { uint32_t bw1 = __ldg(bp++); wb = __funnelshift_r(bw0, bw1, bsh); bw0 = bw1; }
-            else if (i + 4u < end4) bw0 = __ldg(bp++);
-            if (wa != wb) return false;
+            if (__ldg((const uint32_t*)(a + i)) != __ldg((const uint32_t*)(b + i))) return false;
         }
     }
     for (; i < len; i++) {
@@ -122,26 +109,13 @@ __device__ __forceinline__ bool pp_streq_global(const char* a, const char* b, ui
     return true;
 }
 
-// Fast 4-byte funnel-shifted generic string compare (works on both global and local/stack pointers!)
+// Strictly in-bounds 4-byte generic string compare (works on global & local/stack pointers, initcheck-clean!)
 __device__ __forceinline__ bool pp_streq_fast(const char* a, const char* b, uint32_t len) {
     uint32_t i = 0;
-    if (len >= 4u) {
+    if (len >= 4u && (((uintptr_t)a | (uintptr_t)b) & 3u) == 0u) {
         uint32_t end4 = len & ~3u;
-        uint32_t am = (uint32_t)((uintptr_t)a & 3u);
-        uint32_t bm = (uint32_t)((uintptr_t)b & 3u);
-        const uint32_t* ap = (const uint32_t*)((uintptr_t)a & ~uintptr_t(3u));
-        const uint32_t* bp = (const uint32_t*)((uintptr_t)b & ~uintptr_t(3u));
-        uint32_t ash = am << 3, bsh = bm << 3;
-        uint32_t aw0 = *ap++;
-        uint32_t bw0 = *bp++;
         for (; i < end4; i += 4u) {
-            uint32_t wa = aw0;
-            if (am) { uint32_t aw1 = *ap++; wa = __funnelshift_r(aw0, aw1, ash); aw0 = aw1; }
-            else if (i + 4u < end4) aw0 = *ap++;
-            uint32_t wb = bw0;
-            if (bm) { uint32_t bw1 = *bp++; wb = __funnelshift_r(bw0, bw1, bsh); bw0 = bw1; }
-            else if (i + 4u < end4) bw0 = *bp++;
-            if (wa != wb) return false;
+            if (*(const uint32_t*)(a + i) != *(const uint32_t*)(b + i)) return false;
         }
     }
     for (; i < len; i++) {
@@ -244,18 +218,30 @@ inline __device__ __noinline__ void pp_copy_long(char* d, const char* s, uint32_
     while (i < take && (((uintptr_t)(d + i)) & 3u) != 0u) { d[i] = s[i]; i++; }
     uint32_t rem = take - i;
     if (rem >= 4u) {
-        uint32_t end4 = i + (rem & ~3u);
         uint32_t s_mis = (uint32_t)(((uintptr_t)(s + i)) & 3u);
         if (s_mis == 0u) {
+            uint32_t end4 = i + (rem & ~3u);
             for (; i < end4; i += 4u) *(uint32_t*)(d + i) = *(const uint32_t*)(s + i);
         } else {
-            const uint32_t* sp = (const uint32_t*)(((uintptr_t)(s + i)) & ~uintptr_t(3u));
-            uint32_t sh = s_mis << 3;
-            uint32_t w0 = *sp++;
-            for (; i < end4; i += 4u) {
-                uint32_t w1 = *sp++;
-                *(uint32_t*)(d + i) = __funnelshift_r(w0, w1, sh);
-                w0 = w1;
+            // Ensure aligned-down source word starts >= s and last loaded word ends < s + take!
+            if (i < s_mis && i + 4u <= take) {
+                for (uint32_t q = 0; q < 4u; q++) d[i + q] = s[i + q];
+                i += 4u;
+            }
+            if (i >= s_mis) {
+                uint32_t avail_s = take - (i - s_mis);
+                uint32_t n_words = avail_s >> 2;
+                if (n_words >= 2u) {
+                    uint32_t n4 = n_words - 1u;
+                    const uint32_t* sp = (const uint32_t*)(((uintptr_t)(s + i)) & ~uintptr_t(3u));
+                    uint32_t sh = s_mis << 3;
+                    uint32_t w0 = *sp++;
+                    for (uint32_t j = 0; j < n4; j++, i += 4u) {
+                        uint32_t w1 = *sp++;
+                        *(uint32_t*)(d + i) = __funnelshift_r(w0, w1, sh);
+                        w0 = w1;
+                    }
+                }
             }
         }
     }
@@ -337,6 +323,57 @@ struct PpIfVal {
     bool    is_u;
 };
 
+// Parse a C99/C11/C23 character constant ('...', L'...', u'...', U'...', u8'...') starting at s[p].
+// Advances p past the closing '\'' and returns true on success.
+// Narrow '...' preserves 8-bit char semantics; wide L'...' / u'...' / U'...' decodes full 32-bit
+// escapes (\400 -> 256, \x..., \uXXXX, \UXXXXXXXX) and UTF-8 codepoints without 8-bit truncation.
+__device__ __forceinline__ bool pp_parse_char_lit(
+    const char* s, uint32_t& p, uint32_t end, PpIfVal& out)
+{
+    uint32_t cur = p;
+    bool is_wide = false;
+    bool is_u16 = false;
+    bool is_unsigned = false;
+    if (cur < end && s[cur] == '\'') {
+        cur++;
+    } else if (cur + 1u < end && s[cur + 1u] == '\'' &&
+               (s[cur] == 'L' || s[cur] == 'u' || s[cur] == 'U')) {
+        is_wide = true;
+        is_u16 = (s[cur] == 'u');
+        is_unsigned = (s[cur] == 'u' || s[cur] == 'U');
+        cur += 2u;
+    } else if (cur + 2u < end && s[cur] == 'u' && s[cur + 1u] == '8' && s[cur + 2u] == '\'') {
+        is_wide = false;
+        is_unsigned = true;
+        cur += 3u;
+    } else {
+        return false;
+    }
+
+    if (cur >= end || s[cur] == '\'') return false;
+
+    int64_t cv = 0;
+    if (is_wide) {
+        int32_t cp = 0;
+        while (cur < end && s[cur] != '\'') {
+            cp = decode_utf8_or_escape(s, cur, end, true);
+        }
+        if (is_u16) cv = (int64_t)(uint16_t)cp;
+        else if (is_unsigned) cv = (int64_t)(uint32_t)cp;
+        else cv = (int64_t)cp;
+    } else {
+        while (cur < end && s[cur] != '\'') {
+            int32_t ch = decode_utf8_or_escape(s, cur, end, false);
+            cv = (cv << 8) | (int64_t)(ch & 0xFF);
+        }
+    }
+    if (cur >= end || s[cur] != '\'') return false;
+    cur++;
+    p = cur;
+    out = {cv, is_unsigned};
+    return true;
+}
+
 inline __device__ __noinline__ bool pp_parse_simple_int_lit(const char* s, uint32_t n, PpIfVal& out) {
     uint32_t p = 0, e = n;
     while (p < e && is_space_ch((unsigned char)s[p])) p++;
@@ -351,27 +388,55 @@ inline __device__ __noinline__ bool pp_parse_simple_int_lit(const char* s, uint3
         uop = s[p++];
         while (p < e && is_space_ch((unsigned char)s[p])) p++;
     }
-    if (p >= e || !is_digit_ch((unsigned char)s[p])) return false;
+    if (p >= e) return false;
+    {
+        PpIfVal cv_lit{0, false};
+        uint32_t cp = p;
+        if (pp_parse_char_lit(s, cp, e, cv_lit) && cp == e) {
+            int64_t iv = cv_lit.val;
+            if (uop == '-') iv = -iv;
+            else if (uop == '~') iv = ~iv;
+            out = {iv, cv_lit.is_u};
+            return true;
+        }
+    }
+    if (!is_digit_ch((unsigned char)s[p])) return false;
     uint64_t v = 0; bool is_u = false;
     if (s[p] == '0' && p + 1 < e && (s[p+1] == 'x' || s[p+1] == 'X')) {
         p += 2;
-        while (p < e && is_xdigit_ch((unsigned char)s[p])) {
+        while (p < e) {
+            if (s[p] == '\'' && p + 1 < e && is_xdigit_ch((unsigned char)s[p + 1])) { p++; continue; }
+            if (!is_xdigit_ch((unsigned char)s[p])) break;
             char c = s[p++];
             uint64_t d = (c >= '0' && c <= '9') ? (c - '0') : (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
             v = (v << 4) | d;
         }
     } else if (s[p] == '0' && p + 1 < e && (s[p+1] == 'b' || s[p+1] == 'B')) {
         p += 2;
-        while (p < e && (s[p] == '0' || s[p] == '1')) v = (v << 1) | (s[p++] - '0');
+        while (p < e) {
+            if (s[p] == '\'' && p + 1 < e && (s[p + 1] == '0' || s[p + 1] == '1')) { p++; continue; }
+            if (s[p] != '0' && s[p] != '1') break;
+            v = (v << 1) | (s[p++] - '0');
+        }
     } else if (s[p] == '0') {
         p++;
-        while (p < e && s[p] >= '0' && s[p] <= '7') v = (v << 3) | (s[p++] - '0');
+        while (p < e) {
+            if (s[p] == '\'' && p + 1 < e && s[p + 1] >= '0' && s[p + 1] <= '7') { p++; continue; }
+            if (s[p] < '0' || s[p] > '7') break;
+            v = (v << 3) | (s[p++] - '0');
+        }
     } else {
-        while (p < e && is_digit_ch((unsigned char)s[p])) v = v * 10ULL + (s[p++] - '0');
+        while (p < e) {
+            if (s[p] == '\'' && p + 1 < e && is_digit_ch((unsigned char)s[p + 1])) { p++; continue; }
+            if (!is_digit_ch((unsigned char)s[p])) break;
+            v = v * 10ULL + (s[p++] - '0');
+        }
     }
-    while (p < e && (s[p] == 'u' || s[p] == 'U' || s[p] == 'l' || s[p] == 'L')) {
-        if (s[p] == 'u' || s[p] == 'U') is_u = true;
-        p++;
+    while (p < e) {
+        if (s[p] == 'u' || s[p] == 'U') { is_u = true; p++; }
+        else if (s[p] == 'l' || s[p] == 'L') { p++; }
+        else if (p + 1 < e && ((s[p] == 'w' && s[p + 1] == 'b') || (s[p] == 'W' && s[p + 1] == 'B'))) { p += 2; }
+        else break;
     }
     if (p != e) return false;
     if (!is_u && v > 0x7fffffffffffffffULL) is_u = true;
@@ -380,5 +445,77 @@ inline __device__ __noinline__ bool pp_parse_simple_int_lit(const char* s, uint3
     else if (uop == '~') iv = ~iv;
     out = {iv, is_u};
     return true;
+}
+
+// Evaluate C23 __has_c_attribute(attr) / __has_c_attribute(gnu::attr)
+inline __device__ __noinline__ int64_t pp_eval_has_c_attribute(const char* s, uint32_t len) {
+    uint32_t a = 0u, b = len;
+    while (a < b && is_space_ch((unsigned char)s[a])) a++;
+    while (b > a && is_space_ch((unsigned char)s[b - 1u])) b--;
+    if (a >= b) return 0;
+
+    auto strip_dunder = [](const char*& p, uint32_t& l) {
+        if (l >= 4u && p[0] == '_' && p[1] == '_' && p[l - 2u] == '_' && p[l - 1u] == '_') {
+            p += 2u; l -= 4u;
+        }
+    };
+
+    // Check for scope::attr
+    uint32_t col = b;
+    for (uint32_t q = a; q + 1u < b; q++) {
+        if (s[q] == ':' && s[q + 1u] == ':') { col = q; break; }
+    }
+    if (col < b) {
+        uint32_t ps = a, pe = col;
+        while (pe > ps && is_space_ch((unsigned char)s[pe - 1u])) pe--;
+        uint32_t as = col + 2u, ae = b;
+        while (as < ae && is_space_ch((unsigned char)s[as])) as++;
+        const char* pp = s + ps; uint32_t pl = pe - ps;
+        const char* ap = s + as; uint32_t al = ae - as;
+        strip_dunder(pp, pl);
+        strip_dunder(ap, al);
+        if (pl == 3u && dev_streq_cstr(pp, 3u, "gnu")) {
+            if (dev_streq_cstr(ap, al, "aligned") ||
+                dev_streq_cstr(ap, al, "packed") ||
+                dev_streq_cstr(ap, al, "unused") ||
+                dev_streq_cstr(ap, al, "weak") ||
+                dev_streq_cstr(ap, al, "section") ||
+                dev_streq_cstr(ap, al, "always_inline") ||
+                dev_streq_cstr(ap, al, "noinline") ||
+                dev_streq_cstr(ap, al, "noreturn") ||
+                dev_streq_cstr(ap, al, "format") ||
+                dev_streq_cstr(ap, al, "deprecated") ||
+                dev_streq_cstr(ap, al, "fallthrough") ||
+                dev_streq_cstr(ap, al, "warn_unused_result") ||
+                dev_streq_cstr(ap, al, "visibility") ||
+                dev_streq_cstr(ap, al, "constructor") ||
+                dev_streq_cstr(ap, al, "destructor") ||
+                dev_streq_cstr(ap, al, "cleanup") ||
+                dev_streq_cstr(ap, al, "may_alias") ||
+                dev_streq_cstr(ap, al, "pure") ||
+                dev_streq_cstr(ap, al, "const") ||
+                dev_streq_cstr(ap, al, "used")) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    const char* ap = s + a;
+    uint32_t al = b - a;
+    strip_dunder(ap, al);
+    if (dev_streq_cstr(ap, al, "deprecated") ||
+        dev_streq_cstr(ap, al, "fallthrough") ||
+        dev_streq_cstr(ap, al, "maybe_unused") ||
+        dev_streq_cstr(ap, al, "nodiscard")) {
+        return 202003LL;
+    }
+    if (dev_streq_cstr(ap, al, "noreturn") || dev_streq_cstr(ap, al, "_Noreturn")) {
+        return 202202LL;
+    }
+    if (dev_streq_cstr(ap, al, "unsequenced") || dev_streq_cstr(ap, al, "reproducible")) {
+        return 202207LL;
+    }
+    return 0;
 }
 

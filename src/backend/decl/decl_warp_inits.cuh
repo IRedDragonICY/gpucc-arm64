@@ -36,7 +36,7 @@ struct WarpDeclSmem {
     uint32_t gs_fidx, gs_nfields, gs_fstart, gs_end_rb;
     uint32_t gs_cur_lb, gs_cur_rb, gs_cur_foff, gs_cur_ftid;
     uint16_t st_flags, st_align_ov, st_dflags;
-    uint8_t  state, st_vsec, st_in_decl_list, st_is_incomp, st_tried_expr, st_skip_defer, gs_pure_lit, pad0;
+    uint8_t  state, st_vsec, st_in_decl_list, st_is_incomp, st_tried_expr, st_skip_defer, gs_pure_lit, st_base_cm;
     DeclAttrInfo st_base_attr;
 };
 
@@ -392,8 +392,9 @@ static __device__ __noinline__ void warp_exec_int_expr_array(
             ConstEval cev{ec, env, 1, nullptr};
             if (!cev.try_fast_eval_int_const(val, false) || ec.pos != ee) {
                 ec.pos = es;
+                cev.failed = false;
                 val = cev.eval_cond();
-                lane_ok = (ec.pos == ee);
+                lane_ok = (ec.pos == ee && !cev.failed);
             }
         }
         if (__ballot_sync(0xFFFFFFFFu, !lane_ok) != 0u) { ok = 0; break; }
@@ -404,6 +405,7 @@ static __device__ __noinline__ void warp_exec_int_expr_array(
             }
         }
         base_idx += batch_n;
+        __syncwarp();
     }
     if (lane == 0) {
         if (!keep_mt) {
@@ -994,8 +996,9 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                             ConstEval vcev{vc, env, 1, nullptr};
                             if (!vcev.try_fast_eval_int_const(my_val, false) || vc.pos != ee) {
                                 vc.pos = my_vs;
+                                vcev.failed = false;
                                 my_val = vcev.eval_cond();
-                                if (vc.pos != ee) lane_ok = false;
+                                if (vc.pos != ee || vcev.failed) lane_ok = false;
                             }
                         } else {
                             // Verify every token in [my_vs, ee) is TK_STR (or single 0 for char* NULL)!
@@ -1525,7 +1528,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                 for (uint32_t k = 0; k < et.members_count; k++) {
                     const FieldRec& f = env.fields[et.members_start + k];
                     const TypeRec& ft = env.types[f.type_id];
-                    if (f.bit_width > 0 || (!ty_is_int(ft) && !ty_is_float(ft)) || ft.size == 0 || ft.size > 8) {
+                    if (f.is_anon || f.name_len == 0 || f.bit_width > 0 || (!ty_is_int(ft) && !ty_is_float(ft)) || ft.size == 0 || ft.size > 8) {
                         f_ok = false; break;
                     }
                     ws.foff[k] = f.offset; ws.fkind[k] = ft.kind; ws.fsz[k] = (uint8_t)ft.size;

@@ -66,6 +66,7 @@ static constexpr uint64_t SHF_WRITE     = 0x1;
 static constexpr uint64_t SHF_ALLOC     = 0x2;
 static constexpr uint64_t SHF_EXECINSTR = 0x4;
 static constexpr uint64_t SHF_INFO_LINK = 0x40;
+static constexpr uint64_t SHF_TLS       = 0x400;
 
 static constexpr uint16_t SHN_UNDEF     = 0;
 static constexpr uint16_t SHN_LORESERVE = 0xff00;
@@ -78,6 +79,7 @@ static constexpr uint8_t  STT_NOTYPE  = 0;
 static constexpr uint8_t  STT_OBJECT  = 1;
 static constexpr uint8_t  STT_FUNC    = 2;
 static constexpr uint8_t  STT_SECTION = 3;
+static constexpr uint8_t  STT_TLS     = 6;
 
 static constexpr uint16_t ET_REL    = 1;
 static constexpr uint16_t EM_X86_64 = 62;

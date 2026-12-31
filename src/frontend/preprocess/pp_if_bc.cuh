@@ -404,9 +404,11 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
             case IBC_PUSH_DEFINED: {
                 if (sp >= 16) return false;
                 bool is_def = (pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val) >= 0);
-                if (!is_def && inst.len == 8u &&
-                    (dev_streq_cstr(vfs_data + inst.aux, 8u, "__LINE__") ||
-                     dev_streq_cstr(vfs_data + inst.aux, 8u, "__FILE__"))) {
+                if (!is_def &&
+                    ((inst.len == 8u &&
+                      (dev_streq_cstr(vfs_data + inst.aux, 8u, "__LINE__") ||
+                       dev_streq_cstr(vfs_data + inst.aux, 8u, "__FILE__"))) ||
+                     (inst.len == 17u && dev_streq_cstr(vfs_data + inst.aux, 17u, "__has_c_attribute")))) {
                     is_def = true;
                 }
                 if (inst.flags & 1u) is_def = !is_def;
@@ -419,7 +421,9 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
                 if (sp >= 16) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
-                    vals[sp] = 0; is_u &= ~(1u << sp); sp++;
+                    int64_t uv = (cf_is_c23(sh.compile_flags) && inst.len == 4u &&
+                                  dev_streq_cstr(vfs_data + inst.aux, 4u, "true")) ? 1 : 0;
+                    vals[sp] = uv; is_u &= ~(1u << sp); sp++;
                 } else {
                     const VfsMacroDef& dm = sh.defs[st.macros[mid].def_id];
                     if (dm.num_params >= 0) {
@@ -484,7 +488,9 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
                 if (sp >= 16) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
-                    vals[sp] = 0; is_u &= ~(1u << sp); sp++;
+                    int64_t uv = (cf_is_c23(sh.compile_flags) && inst.len == 4u &&
+                                  dev_streq_cstr(vfs_data + inst.aux, 4u, "true")) ? 1 : 0;
+                    vals[sp] = uv; is_u &= ~(1u << sp); sp++;
                 } else {
                     const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                     if ((m.flags & VMD_FUNC_CONST) && (m.extra_flags & VMDX_FUNC_CONST_INT)) {

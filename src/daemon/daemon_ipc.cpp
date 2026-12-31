@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cuda_runtime.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -41,6 +42,19 @@ bool read_str_fd(int fd, std::string& out) {
     return true;
 }
 
+int read_str_fd_timeout(int fd, std::string& out, int64_t deadline_ms) {
+    uint32_t len = 0;
+    int r = gpucc_read_u32_fd_timeout(fd, &len, deadline_ms);
+    if (r != 1) return r;
+    if (len > (64u << 20)) return 0;
+    out.resize(len);
+    if (len > 0) {
+        r = gpucc_read_all_fd_timeout(fd, &out[0], len, deadline_ms);
+        if (r != 1) return r;
+    }
+    return 1;
+}
+
 } // namespace
 
 std::string default_daemon_sock() {
@@ -50,36 +64,29 @@ std::string default_daemon_sock() {
 }
 
 int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd) {
-    int fd = gpucc_connect_daemon_sock(sock_path.c_str());
-    if (fd < 0 && !stop_cmd) {
-        char exe_path[4096];
-        ssize_t el = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-        if (el > 0) {
-            exe_path[el] = '\0';
-            pid_t pid = ::fork();
-            if (pid == 0) {
-                ::setsid();
-                int devnull = ::open("/dev/null", O_RDWR);
-                if (devnull >= 0) {
-                    ::dup2(devnull, STDIN_FILENO);
-                    ::dup2(devnull, STDOUT_FILENO);
-                    ::dup2(devnull, STDERR_FILENO);
-                    if (devnull > 2) ::close(devnull);
-                }
-                ::unsetenv("GPUCC_DAEMON");
-                char* dargv[] = { exe_path, (char*)"--daemon", (char*)"--daemon-sock", (char*)sock_path.c_str(), nullptr };
-                ::execv(exe_path, dargv);
-                _exit(127);
-            }
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = gpucc_connect_daemon_sock(sock_path.c_str());
-                if (fd >= 0) break;
-            }
+    int timeout_ms = gpucc_default_timeout_ms();
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
+            timeout_ms = gpucc_parse_timeout_ms(argv[++i]);
+        } else if (strncmp(argv[i], "--timeout-ms=", 13) == 0) {
+            timeout_ms = gpucc_parse_timeout_ms(argv[i] + 13);
         }
     }
+
+    int fd = -1;
+    if (stop_cmd) {
+        fd = gpucc_connect_daemon_sock(sock_path.c_str());
+    } else {
+        char exe_path[4096];
+        ssize_t el = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+        if (el > 0) exe_path[el] = '\0';
+        fd = gpucc_connect_or_spawn_daemon(sock_path.c_str(), (el > 0) ? exe_path : nullptr);
+    }
     if (fd < 0) {
-        if (stop_cmd) return 0;
+        if (stop_cmd) {
+            gpucc_unlink_daemon_lock(sock_path.c_str());
+            return 0;
+        }
         fprintf(stderr, "gpucc --client: cannot connect to daemon at %s\n", sock_path.c_str());
         return 1;
     }
@@ -105,15 +112,29 @@ int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool 
         for (int i = 0; i < argc; i++) write_str(req, argv[i]);
     }
 
-    if (!gpucc_write_all_fd(fd, req.data(), req.size())) {
+    int64_t deadline_ms = (timeout_ms > 0) ? (gpucc_now_ms() + (int64_t)timeout_ms) : 0;
+
+    int wr = gpucc_write_all_fd_timeout(fd, req.data(), req.size(), deadline_ms);
+    if (wr != 1) {
         ::close(fd);
+        if (wr < 0) {
+            gpucc_kill_wedged_daemon(sock_path.c_str(), timeout_ms);
+            _exit(124);
+        }
         return 1;
     }
 
     uint32_t rc_u = 1;
     std::string out_s, err_s;
-    if (!read_u32_fd(fd, rc_u) || !read_str_fd(fd, out_s) || !read_str_fd(fd, err_s)) {
+    int r1 = gpucc_read_u32_fd_timeout(fd, &rc_u, deadline_ms);
+    int r2 = (r1 == 1) ? read_str_fd_timeout(fd, out_s, deadline_ms) : r1;
+    int r3 = (r2 == 1) ? read_str_fd_timeout(fd, err_s, deadline_ms) : r2;
+    if (r3 != 1) {
         ::close(fd);
+        if (r3 < 0) {
+            gpucc_kill_wedged_daemon(sock_path.c_str(), timeout_ms);
+            _exit(124);
+        }
         return 1;
     }
     ::close(fd);
@@ -129,7 +150,9 @@ int run_daemon_server(const std::string& sock_path) {
     DaemonState daemon;
     daemon.init_once();
 
+    std::string pid_path = sock_path + ".pid";
     ::unlink(sock_path.c_str());
+    ::unlink(pid_path.c_str());
     int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) { perror("gpucc --daemon socket"); return 1; }
     struct sockaddr_un addr{};
@@ -145,9 +168,20 @@ int run_daemon_server(const std::string& sock_path) {
         ::close(srv);
         return 1;
     }
+    {
+        int pfd = ::open(pid_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (pfd >= 0) {
+            char pbuf[32];
+            int plen = snprintf(pbuf, sizeof(pbuf), "%ld\n", (long)::getpid());
+            if (plen > 0) gpucc_write_all_fd(pfd, pbuf, (size_t)plen);
+            ::close(pfd);
+        }
+    }
     if (::listen(srv, 64) != 0) {
         perror("gpucc --daemon listen");
         ::close(srv);
+        ::unlink(sock_path.c_str());
+        ::unlink(pid_path.c_str());
         return 1;
     }
 
@@ -231,6 +265,17 @@ int run_daemon_server(const std::string& sock_path) {
         std::string out_s = read_memfd(mf_out);
         std::string err_s = read_memfd(mf_err);
 
+        cudaError_t cerr = cudaGetLastError();
+        if (cerr == cudaSuccess) cerr = cudaDeviceSynchronize();
+        bool fatal_cuda = (cerr != cudaSuccess);
+        if (fatal_cuda) {
+            char fbuf[256];
+            snprintf(fbuf, sizeof(fbuf), "[GPUCC_DAEMON_FATAL] Sticky CUDA error (%s); recycling daemon\n",
+                     cudaGetErrorString(cerr));
+            err_s.append(fbuf);
+            rc = 1;
+        }
+
         std::vector<uint8_t> resp;
         resp.reserve(16 + out_s.size() + err_s.size());
         write_u32(resp, (uint32_t)(int32_t)rc);
@@ -238,9 +283,18 @@ int run_daemon_server(const std::string& sock_path) {
         write_str(resp, err_s);
         gpucc_write_all_fd(cfd, resp.data(), resp.size());
         ::close(cfd);
+
+        if (fatal_cuda) {
+            ::close(srv);
+            ::unlink(sock_path.c_str());
+            ::unlink(pid_path.c_str());
+            _exit(1);
+        }
     }
 
     ::close(srv);
     ::unlink(sock_path.c_str());
+    ::unlink(pid_path.c_str());
+    gpucc_unlink_daemon_lock(sock_path.c_str());
     _exit(0);
 }

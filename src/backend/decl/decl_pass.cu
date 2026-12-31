@@ -517,6 +517,24 @@ __global__ __launch_bounds__(32, 10) void k_arch_d_decl_deferred_funcs_lazy(
     }
 }
 
+__global__ __launch_bounds__(32, 10) void k_arch_d_check_func_redecls(
+    TokenStreamSoA ts,
+    DeferredFuncDecl* __restrict__ d_deferred,
+    uint32_t n_def,
+    TuEnv* __restrict__ d_envs)
+{
+    __shared__ FuncParamRec s_pbuf[32 * 8];
+    uint32_t n_chunks = (n_def + 31u) >> 5;
+    FuncParamRec* my_pbuf = s_pbuf + threadIdx.x * 8u;
+    for (uint32_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
+        uint32_t i = (c << 5) + threadIdx.x;
+        if (i >= n_def) continue;
+        const DeferredFuncDecl df = d_deferred[i];
+        if (df.prev_ref == UINT32_MAX) continue;
+        check_deferred_func_redecl_dev(ts, df, d_envs[df.tu_id], my_pbuf, 8u, d_deferred);
+    }
+}
+
 // Multi-Warp Expansion for Giant Phase 3B-Init Arrays & Structs (>4096 tokens):
 // 1. Giant TY_STRUCT of braced array fields (e.g. FFmpeg `twinvqdec.c` `tab`, 195K tokens, 79 fields!) -> 1 warp per field across all 82 SMs!
 // 2. 2D int-expr arrays (e.g. Linux `crc32table_be[8][256]`) -> expand into R independent 1D row sub-jobs!
@@ -965,6 +983,14 @@ void launch_decl_deferred_funcs_lazy(
 {
     k_arch_d_decl_deferred_funcs_lazy<<<blocks, 32>>>(
         ts, d_deferred, d_live_def_idx, n_live_def, max_deferred, d_envs, d_flat_raw, d_foff);
+}
+
+void launch_check_func_redecls(
+    uint32_t blocks,
+    TokenStreamSoA ts, DeferredFuncDecl* d_deferred,
+    uint32_t n_def, TuEnv* d_envs)
+{
+    k_arch_d_check_func_redecls<<<blocks, 32>>>(ts, d_deferred, n_def, d_envs);
 }
 
 void launch_expand_big_inits(

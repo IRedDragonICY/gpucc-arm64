@@ -1,0 +1,6 @@
+{
+  "compiler": "gpucc-client",
+  "level": "diagnostic",
+  "count": 0,
+  "xfails": []
+}

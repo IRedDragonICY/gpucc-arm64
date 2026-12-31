@@ -1,0 +1,4 @@
+# Non-standard / UB / non-x86_64 / non-portable tests excluded from c-testsuite
+# Validated against gcc -std=gnu99 -O0 -w -lm AND clang -std=gnu99 -O0 -w -fsanitize=undefined -fno-sanitize-recover=undefined -lm
+# Active: 219 / 220 | Excluded: 1
+00210.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/c-testsuite/00210.c:31:13: runtime error: call to function actual_function through pointer to incorrect function type 'int (*)(voi

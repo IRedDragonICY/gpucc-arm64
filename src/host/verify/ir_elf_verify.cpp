@@ -1,0 +1,431 @@
+#include "host/verify/ir_elf_verify.hpp"
+#include "core/x86_defs.hpp"
+#include <cstdio>
+#include <cstring>
+
+const char* ir_opcode_name(uint8_t op) {
+    switch (op) {
+        case IR_NOP:               return "IR_NOP";
+        case IR_UD2:               return "IR_UD2";
+        case IR_RET:               return "IR_RET";
+        case IR_LEAVE:             return "IR_LEAVE";
+        case IR_PUSH:              return "IR_PUSH";
+        case IR_POP:               return "IR_POP";
+        case IR_MOV_RR64:          return "IR_MOV_RR64";
+        case IR_MOV_RR32:          return "IR_MOV_RR32";
+        case IR_MOV_RI64:          return "IR_MOV_RI64";
+        case IR_MOV_RI32:          return "IR_MOV_RI32";
+        case IR_MOV_RM64:          return "IR_MOV_RM64";
+        case IR_MOV_RM32:          return "IR_MOV_RM32";
+        case IR_MOVSXD_RM:         return "IR_MOVSXD_RM";
+        case IR_MOVSX_RM8:         return "IR_MOVSX_RM8";
+        case IR_MOVZX_RM8:         return "IR_MOVZX_RM8";
+        case IR_MOVSX_RM16:        return "IR_MOVSX_RM16";
+        case IR_MOVZX_RM16:        return "IR_MOVZX_RM16";
+        case IR_MOV_MR64:          return "IR_MOV_MR64";
+        case IR_MOV_MR32:          return "IR_MOV_MR32";
+        case IR_MOV_MR16:          return "IR_MOV_MR16";
+        case IR_MOV_MR8:           return "IR_MOV_MR8";
+        case IR_MOVSX_RR8:         return "IR_MOVSX_RR8";
+        case IR_MOVZX_RR8:         return "IR_MOVZX_RR8";
+        case IR_MOVSX_RR16:        return "IR_MOVSX_RR16";
+        case IR_MOVZX_RR16:        return "IR_MOVZX_RR16";
+        case IR_MOVSXD_RR:         return "IR_MOVSXD_RR";
+        case IR_LEA:               return "IR_LEA";
+        case IR_LEA_RIP_RELOC:     return "IR_LEA_RIP_RELOC";
+        case IR_MOV_RIP_GOT:       return "IR_MOV_RIP_GOT";
+        case IR_MOV_SYM_32S:       return "IR_MOV_SYM_32S";
+        case IR_ADD_RR64:          return "IR_ADD_RR64";
+        case IR_SUB_RR64:          return "IR_SUB_RR64";
+        case IR_AND_RR64:          return "IR_AND_RR64";
+        case IR_OR_RR64:           return "IR_OR_RR64";
+        case IR_XOR_RR64:          return "IR_XOR_RR64";
+        case IR_CMP_RR64:          return "IR_CMP_RR64";
+        case IR_TEST_RR64:         return "IR_TEST_RR64";
+        case IR_ADD_RR32:          return "IR_ADD_RR32";
+        case IR_SUB_RR32:          return "IR_SUB_RR32";
+        case IR_AND_RR32:          return "IR_AND_RR32";
+        case IR_OR_RR32:           return "IR_OR_RR32";
+        case IR_XOR_RR32:          return "IR_XOR_RR32";
+        case IR_CMP_RR32:          return "IR_CMP_RR32";
+        case IR_TEST_RR32:         return "IR_TEST_RR32";
+        case IR_ADD_RI64:          return "IR_ADD_RI64";
+        case IR_OR_RI64:           return "IR_OR_RI64";
+        case IR_AND_RI64:          return "IR_AND_RI64";
+        case IR_SUB_RI64:          return "IR_SUB_RI64";
+        case IR_XOR_RI64:          return "IR_XOR_RI64";
+        case IR_CMP_RI64:          return "IR_CMP_RI64";
+        case IR_ADD_RI32:          return "IR_ADD_RI32";
+        case IR_OR_RI32:           return "IR_OR_RI32";
+        case IR_AND_RI32:          return "IR_AND_RI32";
+        case IR_SUB_RI32:          return "IR_SUB_RI32";
+        case IR_XOR_RI32:          return "IR_XOR_RI32";
+        case IR_CMP_RI32:          return "IR_CMP_RI32";
+        case IR_IMUL_RR64:         return "IR_IMUL_RR64";
+        case IR_IMUL_RR32:         return "IR_IMUL_RR32";
+        case IR_IMUL_RRI64:        return "IR_IMUL_RRI64";
+        case IR_CQO:               return "IR_CQO";
+        case IR_CDQ:               return "IR_CDQ";
+        case IR_IDIV64:            return "IR_IDIV64";
+        case IR_DIV64:             return "IR_DIV64";
+        case IR_MUL64:             return "IR_MUL64";
+        case IR_IDIV32:            return "IR_IDIV32";
+        case IR_DIV32:             return "IR_DIV32";
+        case IR_NEG64:             return "IR_NEG64";
+        case IR_NOT64:             return "IR_NOT64";
+        case IR_NEG32:             return "IR_NEG32";
+        case IR_NOT32:             return "IR_NOT32";
+        case IR_SHL_CL64:          return "IR_SHL_CL64";
+        case IR_SHR_CL64:          return "IR_SHR_CL64";
+        case IR_SAR_CL64:          return "IR_SAR_CL64";
+        case IR_SHL_CL32:          return "IR_SHL_CL32";
+        case IR_SHR_CL32:          return "IR_SHR_CL32";
+        case IR_SAR_CL32:          return "IR_SAR_CL32";
+        case IR_SHL_I64:           return "IR_SHL_I64";
+        case IR_SHR_I64:           return "IR_SHR_I64";
+        case IR_SAR_I64:           return "IR_SAR_I64";
+        case IR_SETCC:             return "IR_SETCC";
+        case IR_JMP:               return "IR_JMP";
+        case IR_JCC:               return "IR_JCC";
+        case IR_CALL_SYM:          return "IR_CALL_SYM";
+        case IR_CALL_R64:          return "IR_CALL_R64";
+        case IR_REP_MOVSB:         return "IR_REP_MOVSB";
+        case IR_REP_STOSB:         return "IR_REP_STOSB";
+        case IR_BSWAP32:           return "IR_BSWAP32";
+        case IR_BSWAP64:           return "IR_BSWAP64";
+        case IR_BSR32:             return "IR_BSR32";
+        case IR_BSR64:             return "IR_BSR64";
+        case IR_BSF32:             return "IR_BSF32";
+        case IR_BSF64:             return "IR_BSF64";
+        case IR_POPCNT32:          return "IR_POPCNT32";
+        case IR_POPCNT64:          return "IR_POPCNT64";
+        case IR_MOVSD_RR:          return "IR_MOVSD_RR";
+        case IR_MOVSS_RR:          return "IR_MOVSS_RR";
+        case IR_MOVSD_XM:          return "IR_MOVSD_XM";
+        case IR_MOVSD_MX:          return "IR_MOVSD_MX";
+        case IR_MOVSS_XM:          return "IR_MOVSS_XM";
+        case IR_MOVSS_MX:          return "IR_MOVSS_MX";
+        case IR_MOVQ_XR:           return "IR_MOVQ_XR";
+        case IR_MOVQ_RX:           return "IR_MOVQ_RX";
+        case IR_MOVD_XR:           return "IR_MOVD_XR";
+        case IR_MOVD_RX:           return "IR_MOVD_RX";
+        case IR_ADDSD:             return "IR_ADDSD";
+        case IR_SUBSD:             return "IR_SUBSD";
+        case IR_MULSD:             return "IR_MULSD";
+        case IR_DIVSD:             return "IR_DIVSD";
+        case IR_ADDSS:             return "IR_ADDSS";
+        case IR_SUBSS:             return "IR_SUBSS";
+        case IR_MULSS:             return "IR_MULSS";
+        case IR_DIVSS:             return "IR_DIVSS";
+        case IR_UCOMISD:           return "IR_UCOMISD";
+        case IR_UCOMISS:           return "IR_UCOMISS";
+        case IR_PXOR_XX:           return "IR_PXOR_XX";
+        case IR_CVTSS2SD:          return "IR_CVTSS2SD";
+        case IR_CVTSD2SS:          return "IR_CVTSD2SS";
+        case IR_CVTSI2SD64:        return "IR_CVTSI2SD64";
+        case IR_CVTSI2SS64:        return "IR_CVTSI2SS64";
+        case IR_CVTTSD2SI64:       return "IR_CVTTSD2SI64";
+        case IR_CVTTSS2SI64:       return "IR_CVTTSS2SI64";
+        case IR_PROLOGUE_SUB_RSP:  return "IR_PROLOGUE_SUB_RSP";
+        case IR_ASM_BARRIER:       return "IR_ASM_BARRIER";
+        case IR_INLINE_ASM:        return "IR_INLINE_ASM";
+        case IR_CLABEL:            return "IR_CLABEL";
+        case IR_RAW_BYTES:         return "IR_RAW_BYTES";
+        case IR_MFENCE:            return "IR_MFENCE";
+        case IR_XCHG_MR:           return "IR_XCHG_MR";
+        case IR_LOCK_XADD_MR:      return "IR_LOCK_XADD_MR";
+        case IR_LOCK_CMPXCHG_MR:   return "IR_LOCK_CMPXCHG_MR";
+        case IR_LEA_TLS:           return "IR_LEA_TLS";
+        default:                   return "IR_UNKNOWN";
+    }
+}
+
+bool verify_ir_function(
+    const char* func_name,
+    const IrFuncMeta& meta,
+    uint32_t arena_cap,
+    const IrOp* ops,
+    std::string& err_out)
+{
+    const char* fn = (func_name && func_name[0]) ? func_name : "<unknown>";
+    char buf[256];
+
+    if (meta.ir_off > arena_cap || meta.ir_len > arena_cap - meta.ir_off) {
+        snprintf(buf, sizeof(buf),
+                 "IR func '%s': arena bounds out of range (ir_off=%u ir_len=%u arena_cap=%u)",
+                 fn, meta.ir_off, meta.ir_len, arena_cap);
+        err_out = buf;
+        return false;
+    }
+
+    if (meta.ir_len > 0 && ops == nullptr) {
+        snprintf(buf, sizeof(buf),
+                 "IR func '%s': null ops pointer with ir_len=%u",
+                 fn, meta.ir_len);
+        err_out = buf;
+        return false;
+    }
+
+    for (uint32_t k = 0; k < meta.ir_len; k++) {
+        const IrOp& op = ops[k];
+        if (op.op > IR_LEA_TLS) {
+            snprintf(buf, sizeof(buf),
+                     "IR func '%s' op[%u]: invalid opcode %u (max=%u)",
+                     fn, k, (unsigned)op.op, (unsigned)IR_LEA_TLS);
+            err_out = buf;
+            return false;
+        }
+        if (op.op == IR_XCHG_MR || op.op == IR_LOCK_XADD_MR || op.op == IR_LOCK_CMPXCHG_MR) {
+            if (op.aux != 1u && op.aux != 2u && op.aux != 4u && op.aux != 8u) {
+                snprintf(buf, sizeof(buf),
+                         "IR func '%s' op[%u]: %s invalid atomic width %u (expected 1/2/4/8)",
+                         fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                err_out = buf;
+                return false;
+            }
+        }
+        if (op.op == IR_LEA_TLS && op.r2 > 1u) {
+            snprintf(buf, sizeof(buf),
+                     "IR func '%s' op[%u]: IR_LEA_TLS invalid model r2=%u (expected 0=LE or 1=IE)",
+                     fn, k, (unsigned)op.r2);
+            err_out = buf;
+            return false;
+        }
+        if (op.op == IR_RAW_BYTES) {
+            if (op.r1 < 1 || op.r1 > 8) {
+                snprintf(buf, sizeof(buf),
+                         "IR func '%s' op[%u]: IR_RAW_BYTES invalid byte length r1=%u (expected 1..8)",
+                         fn, k, (unsigned)op.r1);
+                err_out = buf;
+                return false;
+            }
+        }
+        if (op.op == IR_JMP || op.op == IR_JCC) {
+            uint32_t tgt = (uint32_t)op.imm;
+            if ((op.imm >> 32) != 0 || tgt > meta.ir_len) {
+                snprintf(buf, sizeof(buf),
+                         "IR func '%s' op[%u]: %s jump target 0x%llx out of bounds (ir_len=%u)",
+                         fn, k, ir_opcode_name(op.op),
+                         (unsigned long long)op.imm, meta.ir_len);
+                err_out = buf;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool verify_elf64_obj(
+    const uint8_t* buf,
+    size_t size,
+    std::string& err_out)
+{
+    char msg[256];
+    if (!buf || size < sizeof(elf64::Ehdr)) {
+        snprintf(msg, sizeof(msg), "ELF64 buffer too small (%zu bytes)", size);
+        err_out = msg;
+        return false;
+    }
+
+    const auto* eh = reinterpret_cast<const elf64::Ehdr*>(buf);
+    if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
+        eh->e_ident[2] != 'L'  || eh->e_ident[3] != 'F') {
+        err_out = "ELF64 invalid magic bytes";
+        return false;
+    }
+    if (eh->e_ident[4] != 2) {
+        snprintf(msg, sizeof(msg), "ELF64 invalid class %u (expected ELFCLASS64=2)", (unsigned)eh->e_ident[4]);
+        err_out = msg;
+        return false;
+    }
+    if (eh->e_ident[5] != 1) {
+        snprintf(msg, sizeof(msg), "ELF64 invalid endianness %u (expected ELFDATA2LSB=1)", (unsigned)eh->e_ident[5]);
+        err_out = msg;
+        return false;
+    }
+    if (eh->e_type != elf64::ET_REL) {
+        snprintf(msg, sizeof(msg), "ELF64 invalid e_type %u (expected ET_REL=1)", (unsigned)eh->e_type);
+        err_out = msg;
+        return false;
+    }
+    if (eh->e_machine != elf64::EM_X86_64) {
+        snprintf(msg, sizeof(msg), "ELF64 invalid e_machine %u (expected EM_X86_64=62)", (unsigned)eh->e_machine);
+        err_out = msg;
+        return false;
+    }
+    if (eh->e_shnum == 0) {
+        err_out = "ELF64 has e_shnum == 0";
+        return false;
+    }
+    if (eh->e_shentsize != sizeof(elf64::Shdr)) {
+        snprintf(msg, sizeof(msg), "ELF64 invalid e_shentsize %u (expected %zu)",
+                 (unsigned)eh->e_shentsize, sizeof(elf64::Shdr));
+        err_out = msg;
+        return false;
+    }
+
+    size_t sht_bytes = (size_t)eh->e_shnum * sizeof(elf64::Shdr);
+    if (eh->e_shoff > size || sht_bytes > size - eh->e_shoff) {
+        snprintf(msg, sizeof(msg),
+                 "ELF64 section header table out of bounds (e_shoff=%llu shnum=%u size=%zu)",
+                 (unsigned long long)eh->e_shoff, (unsigned)eh->e_shnum, size);
+        err_out = msg;
+        return false;
+    }
+
+    const auto* sh = reinterpret_cast<const elf64::Shdr*>(buf + eh->e_shoff);
+    if (eh->e_shstrndx >= eh->e_shnum) {
+        snprintf(msg, sizeof(msg), "ELF64 e_shstrndx %u >= e_shnum %u",
+                 (unsigned)eh->e_shstrndx, (unsigned)eh->e_shnum);
+        err_out = msg;
+        return false;
+    }
+
+    const elf64::Shdr& shstr = sh[eh->e_shstrndx];
+    if (shstr.sh_type != elf64::SHT_STRTAB) {
+        snprintf(msg, sizeof(msg), "ELF64 shstrtab section %u has type %u (expected SHT_STRTAB)",
+                 (unsigned)eh->e_shstrndx, shstr.sh_type);
+        err_out = msg;
+        return false;
+    }
+    if (shstr.sh_offset > size || shstr.sh_size > size - shstr.sh_offset) {
+        snprintf(msg, sizeof(msg), "ELF64 shstrtab out of bounds (off=%llu sz=%llu file=%zu)",
+                 (unsigned long long)shstr.sh_offset, (unsigned long long)shstr.sh_size, size);
+        err_out = msg;
+        return false;
+    }
+
+    // Pass 1: Validate every section's file bounds and sh_name
+    for (uint16_t i = 0; i < eh->e_shnum; i++) {
+        if (shstr.sh_size > 0 && sh[i].sh_name >= shstr.sh_size) {
+            snprintf(msg, sizeof(msg), "ELF64 section %u sh_name %u >= shstrtab size %llu",
+                     (unsigned)i, sh[i].sh_name, (unsigned long long)shstr.sh_size);
+            err_out = msg;
+            return false;
+        }
+        if (sh[i].sh_type != elf64::SHT_NOBITS && sh[i].sh_type != elf64::SHT_NULL) {
+            if (sh[i].sh_offset > size || sh[i].sh_size > size - sh[i].sh_offset) {
+                snprintf(msg, sizeof(msg),
+                         "ELF64 section %u out of bounds (off=%llu sz=%llu file=%zu)",
+                         (unsigned)i, (unsigned long long)sh[i].sh_offset,
+                         (unsigned long long)sh[i].sh_size, size);
+                err_out = msg;
+                return false;
+            }
+        }
+    }
+
+    // Pass 2: Validate SHT_SYMTAB and SHT_RELA sections
+    for (uint16_t i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type == elf64::SHT_SYMTAB) {
+            if (sh[i].sh_entsize != sizeof(elf64::Sym)) {
+                snprintf(msg, sizeof(msg), "ELF64 symtab %u invalid sh_entsize %llu (expected %zu)",
+                         (unsigned)i, (unsigned long long)sh[i].sh_entsize, sizeof(elf64::Sym));
+                err_out = msg;
+                return false;
+            }
+            if (sh[i].sh_size % sizeof(elf64::Sym) != 0) {
+                snprintf(msg, sizeof(msg), "ELF64 symtab %u size %llu not multiple of %zu",
+                         (unsigned)i, (unsigned long long)sh[i].sh_size, sizeof(elf64::Sym));
+                err_out = msg;
+                return false;
+            }
+            if (sh[i].sh_link >= eh->e_shnum || sh[sh[i].sh_link].sh_type != elf64::SHT_STRTAB) {
+                snprintf(msg, sizeof(msg), "ELF64 symtab %u invalid sh_link %u",
+                         (unsigned)i, sh[i].sh_link);
+                err_out = msg;
+                return false;
+            }
+            uint64_t strtab_sz = sh[sh[i].sh_link].sh_size;
+            const auto* syms = reinterpret_cast<const elf64::Sym*>(buf + sh[i].sh_offset);
+            size_t num_syms = (size_t)(sh[i].sh_size / sizeof(elf64::Sym));
+            for (size_t s = 0; s < num_syms; s++) {
+                if (syms[s].st_name >= strtab_sz) {
+                    snprintf(msg, sizeof(msg),
+                             "ELF64 symtab %u sym[%zu] st_name %u >= strtab size %llu",
+                             (unsigned)i, s, syms[s].st_name, (unsigned long long)strtab_sz);
+                    err_out = msg;
+                    return false;
+                }
+                uint16_t shndx = syms[s].st_shndx;
+                if (shndx != elf64::SHN_UNDEF && shndx < elf64::SHN_LORESERVE && shndx >= eh->e_shnum) {
+                    snprintf(msg, sizeof(msg),
+                             "ELF64 symtab %u sym[%zu] st_shndx %u >= e_shnum %u",
+                             (unsigned)i, s, (unsigned)shndx, (unsigned)eh->e_shnum);
+                    err_out = msg;
+                    return false;
+                }
+                uint8_t st_type = syms[s].st_info & 0x0Fu;
+                if (st_type == elf64::STT_TLS && shndx != elf64::SHN_UNDEF &&
+                    shndx < elf64::SHN_LORESERVE && (sh[shndx].sh_flags & elf64::SHF_TLS) == 0u) {
+                    snprintf(msg, sizeof(msg),
+                             "ELF64 symtab %u sym[%zu] STT_TLS symbol in non-SHF_TLS section %u",
+                             (unsigned)i, s, (unsigned)shndx);
+                    err_out = msg;
+                    return false;
+                }
+            }
+        } else if (sh[i].sh_type == elf64::SHT_RELA) {
+            if (sh[i].sh_entsize != sizeof(elf64::Rela)) {
+                snprintf(msg, sizeof(msg), "ELF64 rela %u invalid sh_entsize %llu (expected %zu)",
+                         (unsigned)i, (unsigned long long)sh[i].sh_entsize, sizeof(elf64::Rela));
+                err_out = msg;
+                return false;
+            }
+            if (sh[i].sh_size % sizeof(elf64::Rela) != 0) {
+                snprintf(msg, sizeof(msg), "ELF64 rela %u size %llu not multiple of %zu",
+                         (unsigned)i, (unsigned long long)sh[i].sh_size, sizeof(elf64::Rela));
+                err_out = msg;
+                return false;
+            }
+            if (sh[i].sh_link >= eh->e_shnum || sh[sh[i].sh_link].sh_type != elf64::SHT_SYMTAB) {
+                snprintf(msg, sizeof(msg), "ELF64 rela %u invalid sh_link %u",
+                         (unsigned)i, sh[i].sh_link);
+                err_out = msg;
+                return false;
+            }
+            if (sh[i].sh_info >= eh->e_shnum) {
+                snprintf(msg, sizeof(msg), "ELF64 rela %u invalid sh_info %u >= e_shnum %u",
+                         (unsigned)i, sh[i].sh_info, (unsigned)eh->e_shnum);
+                err_out = msg;
+                return false;
+            }
+            const elf64::Shdr& sym_sh = sh[sh[i].sh_link];
+            const elf64::Shdr& tgt_sh = sh[sh[i].sh_info];
+            size_t num_syms = (size_t)(sym_sh.sh_size / sizeof(elf64::Sym));
+            size_t num_relas = (size_t)(sh[i].sh_size / sizeof(elf64::Rela));
+            const auto* relas = reinterpret_cast<const elf64::Rela*>(buf + sh[i].sh_offset);
+            for (size_t r = 0; r < num_relas; r++) {
+                uint64_t sym_idx = relas[r].r_info >> 32;
+                if (sym_idx >= num_syms) {
+                    snprintf(msg, sizeof(msg),
+                             "ELF64 rela %u entry[%zu] sym index %llu >= num_syms %zu",
+                             (unsigned)i, r, (unsigned long long)sym_idx, num_syms);
+                    err_out = msg;
+                    return false;
+                }
+                if (relas[r].r_offset >= tgt_sh.sh_size) {
+                    snprintf(msg, sizeof(msg),
+                             "ELF64 rela %u entry[%zu] r_offset %llu >= target section %u size %llu",
+                             (unsigned)i, r, (unsigned long long)relas[r].r_offset,
+                             sh[i].sh_info, (unsigned long long)tgt_sh.sh_size);
+                    err_out = msg;
+                    return false;
+                }
+                uint32_t rtype = (uint32_t)(relas[r].r_info & 0xFFFFFFFFULL);
+                if (rtype == R_X86_64_GOTTPOFF || rtype == R_X86_64_TPOFF32) {
+                    // Valid x86-64 TLS IE/LE relocations
+                    if (relas[r].r_offset + 4u > tgt_sh.sh_size) {
+                        snprintf(msg, sizeof(msg),
+                                 "ELF64 rela %u entry[%zu] TLS reloc %u extends past section %u end",
+                                 (unsigned)i, r, rtype, sh[i].sh_info);
+                        err_out = msg;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}

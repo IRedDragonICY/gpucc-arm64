@@ -21,10 +21,13 @@ struct DaemonState {
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
+    GpuDiagRec*       d_diag_recs = nullptr;
+    uint32_t*         d_diag_cnt = nullptr;
 
     void invalidate_vram_caches();
     void init_once();
     void release_big_gpu_pools_if_low_vram(size_t num_tus);
     TuDesc* ensure_d_tus(size_t n);
     int8_t* ensure_d_pch_id(size_t n);
+    GpuDiagArena ensure_diag_arena();
 };

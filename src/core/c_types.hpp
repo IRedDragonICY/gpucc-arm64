@@ -1,5 +1,7 @@
 #pragma once
 #include "x86_defs.hpp"
+#include "types.hpp"
+#include "diag.hpp"
 #include <stdint.h>
 
 // ============================================================
@@ -29,7 +31,8 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_NULLPTR  // C23 nullptr_t (8-byte pointer-aligned scalar, distinct from void*)
 };
 
 enum BuiltinTypeId : uint32_t {
@@ -51,7 +54,8 @@ enum BuiltinTypeId : uint32_t {
     TID_VA_LIST = 15,
     TID_I128    = 16,
     TID_U128    = 17,
-    TID_FIRST_CUSTOM = 18
+    TID_NULLPTR = 18,
+    TID_FIRST_CUSTOM = 19
 };
 
 struct TypeRec {
@@ -60,7 +64,9 @@ struct TypeRec {
     uint8_t  is_variadic;    // for TY_FUNC
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
-    uint8_t  is_vla : 4;     // C99 VLA
+    uint8_t  is_vla : 2;     // C99 VLA
+    uint8_t  is_atomic : 1;  // C11 _Atomic type
+    uint8_t  has_fixed_enum_base : 1; // C23 `enum E : T` fixed underlying type
     uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
     uint16_t align;
     uint32_t size;
@@ -79,16 +85,23 @@ struct FieldRec {
     uint32_t offset;         // byte offset in struct/union
     uint8_t  bit_offset;     // bit offset within storage unit (0..63)
     uint8_t  bit_width;      // 0 = normal field, >0 = bitfield width in bits
-    uint8_t  is_anon;
-    uint8_t  pad;
+    uint8_t  is_anon    : 2;
+    uint8_t  const_mask : 6; // bits 0..5: const at pointer depth 0..5 (0 bytes added!)
+    uint8_t  pad;            // bit 0 stashes per-field SF_PACKED until layout
 };
+
+static_assert(sizeof(FieldRec) == 32, "FieldRec must remain 32 bytes");
 
 struct FuncParamRec {
     uint64_t name_hash;
     uint32_t name_off;
     uint32_t name_len;
     uint32_t type_id;
+    uint8_t  const_mask;     // bits 0..5: const at pointer depth 0..5
+    uint8_t  pad[3];
 };
+
+static_assert(sizeof(FuncParamRec) == 24, "FuncParamRec must remain 24 bytes");
 
 enum SymKind : uint8_t {
     SYM_VAR     = 0,
@@ -120,12 +133,12 @@ static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
 
 struct CustomSecRec {
     uint64_t name_hash;
-    uint32_t name_off;   // byte offset in d_src (unquoted)
+    uint32_t name_off;   // byte offset in d_src (unquoted) or 0x80000000u|synth_off
     uint32_t name_len;
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
-    uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
-    uint8_t  pad;
+    uint8_t  is_nobits;  // SHT_NOBITS (.bss* / .tbss*)
+    uint8_t  is_tls;     // SHF_TLS (.tdata* / .tbss*)
     uint32_t align;
     uint32_t size;
     uint32_t reloc_cnt;
@@ -141,6 +154,16 @@ struct CustomDataItem {
     uint8_t  pad[3];
 };
 
+enum SymExtraFlags : uint8_t {
+    SYMF_NONE      = 0,
+    SYMF_HAS_PROTO = 1u << 0, // declared with explicit parameter prototype (including `(void)`)
+    SYMF_KR_EMPTY  = 1u << 1, // declared with unprototyped `()`
+    // (1u << 2) reserved for SYMF_GNU_EXT_INLINE in decl_top_fast.cuh
+    SYMF_TLS       = 1u << 3, // _Thread_local / thread_local / __thread
+    SYMF_CONSTEXPR = 1u << 4, // C23 constexpr object
+    SYMF_ATOMIC    = 1u << 5, // C11 _Atomic object or typedef
+};
+
 struct SymRec {
     uint64_t name_hash;
     uint32_t name_off;
@@ -154,6 +177,9 @@ struct SymRec {
     uint8_t  is_weak;
     uint8_t  is_alias;
     uint8_t  is_inline_asm;
+    uint8_t  const_mask;    // bits 0..5: const at ptr depth 0..5 (SYM_VAR / SYM_TYPEDEF)
+    uint8_t  sym_flags;     // SymExtraFlags
+    uint8_t  pad_sym[2];
     int64_t  val;
     int32_t  next_hash;
     uint32_t asm_name_off;
@@ -245,4 +271,159 @@ struct TuEnv {
     uint8_t         pack_align;
     uint8_t         pack_sp;
     uint8_t         pack_stk[8];
+    uint32_t        tu_id;
+    GpuDiagRec*     diags;
+    uint32_t*       diag_cnt;
+    uint32_t        diag_cap;
 };
+
+#ifdef __CUDACC__
+__device__ __forceinline__ bool tu_is_pedantic_err(const TuEnv& env) {
+    return (env.compile_flags & (3u << 4)) != 0u; // CF_PEDANTIC_ERRORS | CF_WERROR
+}
+
+__device__ __forceinline__ bool tu_is_strict_c99(const TuEnv& env) {
+    return (env.compile_flags & ((1u << 3) | (1u << 4) | (1u << 5))) != 0u; // CF_STRICT_C99 | CF_PEDANTIC_ERRORS | CF_WERROR
+}
+
+__device__ inline void tu_emit_diag(
+    const TuEnv& env, uint8_t sev, uint8_t stage,
+    uint32_t pp_off, uint32_t tok_len, const char* msg)
+{
+    diag_emit_tok(env.diags, env.diag_cnt, env.diag_cap, env.tu_id, sev, stage, pp_off, tok_len, msg);
+}
+
+__device__ inline void tu_emit_diag_slice(
+    const TuEnv& env, uint8_t sev, uint8_t stage,
+    uint32_t pp_off, uint32_t tok_len,
+    const char* prefix, const char* slice_ptr, uint32_t slice_len, const char* suffix)
+{
+    diag_emit_tok_slice(env.diags, env.diag_cnt, env.diag_cap, env.tu_id, sev, stage,
+                        pp_off, tok_len, prefix, slice_ptr, slice_len, suffix);
+}
+
+// Compute 6-bit const qualifier mask across declaration token range [tok_s, tok_e):
+// bit 0 = declared object/typedef itself is const; bit d (1..5) = pointee at depth d is const.
+__device__ inline uint8_t compute_decl_const_mask(
+    const uint8_t* kinds, uint32_t tok_s, uint32_t tok_e, uint8_t base_td_cm = 0u)
+{
+    bool base_c = (base_td_cm & 1u) != 0u;
+    int  nstars = 0;
+    uint8_t p_const[6] = {0, 0, 0, 0, 0, 0};
+    int pdep = 0, bdep = 0;
+    for (uint32_t p = tok_s; p < tok_e; p++) {
+        uint8_t k = __ldg(kinds + p);
+        if (k == TK_ATTRIBUTE || k == TK_TYPEOF || k == TK_TYPEOF_UNQUAL || k == TK_ATOMIC || k == TK_ALIGNAS) {
+            if (p + 1u < tok_e && __ldg(kinds + p + 1u) == TK_LPAREN) {
+                int ad = 1;
+                p += 2u;
+                while (p < tok_e && ad > 0) {
+                    uint8_t ak = __ldg(kinds + p);
+                    if (ak == TK_LPAREN) ad++;
+                    else if (ak == TK_RPAREN) ad--;
+                    p++;
+                }
+                p--;
+            }
+            continue;
+        }
+        if (k == TK_LPAREN) { pdep++; continue; }
+        if (k == TK_RPAREN) { if (pdep > 0) pdep--; continue; }
+        if (k == TK_LBRACK) { bdep++; continue; }
+        if (k == TK_RBRACK) { if (bdep > 0) bdep--; continue; }
+        if (bdep > 0 || pdep > 1) continue;
+        if (k == TK_ASSIGN || k == TK_COMMA || k == TK_SEMI || k == TK_LBRACE) break;
+        if (k == TK_STAR) {
+            nstars++;
+        } else if (k == TK_CONST) {
+            if (nstars == 0) base_c = true;
+            else if (nstars <= 6) p_const[nstars - 1] = 1u;
+        }
+    }
+    uint8_t cm = (nstars < 6) ? (uint8_t)((base_td_cm << nstars) & 0x3Fu) : 0u;
+    if (base_c && nstars < 6) cm |= (uint8_t)(1u << nstars);
+    for (int si = 0; si < nstars && si < 6; si++) {
+        int depth_from_top = nstars - 1 - si;
+        if (p_const[si] && depth_from_top >= 0 && depth_from_top < 6) {
+            cm |= (uint8_t)(1u << depth_from_top);
+        }
+    }
+    return (uint8_t)(cm & 0x3Fu);
+}
+
+// C99 §6.2.7 structural type compatibility check (within a single TU's TypeRec pool)
+__device__ inline bool ty_c99_types_compatible(
+    const TuEnv& env, uint32_t t1, uint32_t t2, int depth = 0)
+{
+    if (t1 == t2) return true;
+    if (depth > 8 || t1 >= env.max_types || t2 >= env.max_types) return t1 == t2;
+    const TypeRec& a = env.types[t1];
+    const TypeRec& b = env.types[t2];
+    if (a.is_atomic != b.is_atomic) return false;
+    if (a.kind == TY_ENUM && (b.kind >= TY_BOOL && b.kind <= TY_U64)) {
+        return a.size == b.size && a.is_unsigned == b.is_unsigned;
+    }
+    if (b.kind == TY_ENUM && (a.kind >= TY_BOOL && a.kind <= TY_U64)) {
+        return a.size == b.size && a.is_unsigned == b.is_unsigned;
+    }
+    if (a.kind != b.kind) return false;
+    switch (a.kind) {
+        case TY_VOID:
+        case TY_BOOL:
+        case TY_F32:
+        case TY_F64:
+        case TY_F80:
+        case TY_VA_LIST:
+        case TY_NULLPTR:
+            return a.is_atomic == b.is_atomic;
+        case TY_I8: case TY_U8:
+        case TY_I16: case TY_U16:
+        case TY_I32: case TY_U32:
+        case TY_I64: case TY_U64:
+        case TY_I128: case TY_U128:
+            return a.size == b.size && a.is_unsigned == b.is_unsigned;
+        case TY_STRUCT:
+        case TY_UNION:
+        case TY_ENUM:
+            if (a.is_atomic && b.is_atomic && a.array_len == b.array_len && a.array_len < env.max_types) return true;
+            return t1 == t2;
+        case TY_PTR:
+            return ty_c99_types_compatible(env, a.base, b.base, depth + 1);
+        case TY_ARRAY:
+            if (!ty_c99_types_compatible(env, a.base, b.base, depth + 1)) return false;
+            if (!a.is_complete || !b.is_complete || a.is_vla || b.is_vla) return true;
+            return a.array_len == b.array_len;
+        case TY_FUNC: {
+            if (!ty_c99_types_compatible(env, a.base, b.base, depth + 1)) return false;
+            // If either is an unprototyped K&R declaration (0 params & non-variadic handled via SYMF_HAS_PROTO by caller),
+            // structural TY_FUNC check compares parameter lists when both have prototypes:
+            if (a.is_variadic != b.is_variadic) return false;
+            if (a.members_count != b.members_count) return false;
+            for (uint32_t i = 0; i < a.members_count; i++) {
+                if (a.members_start + i >= env.max_params || b.members_start + i >= env.max_params) break;
+                uint32_t pa = env.params[a.members_start + i].type_id;
+                uint32_t pb = env.params[b.members_start + i].type_id;
+                // Array/function decay on parameter types if not already decayed
+                if (pa < env.max_types && env.types[pa].kind == TY_ARRAY) {
+                    uint32_t eb = env.types[pa].base;
+                    if (pb < env.max_types && env.types[pb].kind == TY_PTR) {
+                        if (!ty_c99_types_compatible(env, eb, env.types[pb].base, depth + 1)) return false;
+                        continue;
+                    }
+                }
+                if (pb < env.max_types && env.types[pb].kind == TY_ARRAY) {
+                    uint32_t eb = env.types[pb].base;
+                    if (pa < env.max_types && env.types[pa].kind == TY_PTR) {
+                        if (!ty_c99_types_compatible(env, env.types[pa].base, eb, depth + 1)) return false;
+                        continue;
+                    }
+                }
+                if (!ty_c99_types_compatible(env, pa, pb, depth + 1)) return false;
+            }
+            return true;
+        }
+        default:
+            return t1 == t2;
+    }
+}
+#endif

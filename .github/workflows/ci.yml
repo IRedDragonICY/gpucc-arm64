@@ -1,0 +1,96 @@
+name: gpucc CI
+
+on:
+  push:
+    branches: [ main, master, refactor ]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
+
+jobs:
+  # Tier 0: Pure-CPU host module unit tests with ASan + UBSan (runs on standard GitHub-hosted runners)
+  host-modules-asan:
+    name: Host Modules (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run test_host_modules with ASan + UBSan
+        run: |
+          g++ -std=c++17 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Wall -Wextra -Wno-unused-parameter -Isrc \
+            tests/test_host_modules.cpp \
+            src/host/elf/ar_writer.cpp \
+            src/host/elf/elf_merge.cpp \
+            src/host/verify/ir_elf_verify.cpp \
+            src/host/asm/mini_elf_builder.cpp \
+            src/host/asm/att_expr.cpp \
+            src/host/asm/att_parser.cpp \
+            src/host/asm/att_encoder.cpp \
+            src/driver/cli.cpp \
+            -o /tmp/test_host_modules_asan
+          /tmp/test_host_modules_asan
+      - name: Syntax-check Python test & fuzz harnesses
+        run: |
+          python3 -m py_compile \
+            scripts/run_tests.py \
+            scripts/run_conformance.py \
+            scripts/run_regressions.py \
+            scripts/fuzz_abi.py \
+            scripts/fuzz_csmith.py \
+            scripts/run_benchmark_tests.py \
+            scripts/run_diag_tests.py \
+            scripts/fuzz_malformed.py \
+            scripts/run_compute_sanitizer.py
+
+  # Tier 1: Fast GPU PR Conformance, Cross-ABI, Diagnostics, & compute-sanitizer (< 1-2 min on GPU runner)
+  gpu-fast-conformance:
+    name: GPU Fast Conformance & Sanitizer
+    runs-on: [ self-hosted, linux, x86_64, gpu ]
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build gpucc
+        run: |
+          cmake -B build
+          cmake --build build -j$(nproc)
+      - name: Run fast CTest suite (host + torture + regressions + snapshots + PP + c-testsuite + c11-c23 + ABI + diagnostics)
+        run: |
+          timeout --kill-after=10s 180s ctest --test-dir build --output-on-failure
+      - name: Run CUDA compute-sanitizer memcheck & racecheck smoke check (C99 torture + C11 atomics/TLS)
+        run: |
+          python3 scripts/run_compute_sanitizer.py --gpucc ./build/gpucc --tool memcheck --extra-gpucc-arg=--verify --check-exit-code yes tests/c99_torture.c
+          python3 scripts/run_compute_sanitizer.py --gpucc ./build/gpucc --tool racecheck --extra-gpucc-arg=--verify --check-exit-code yes tests/c99_torture.c
+          python3 scripts/run_compute_sanitizer.py --gpucc ./build/gpucc --tool memcheck --batch --extra-gpucc-arg=--verify --extra-gpucc-arg=-std=c11 --check-exit-code yes tests/c11_c23/25_c11_atomic_basic_ops.c tests/c11_c23/33_c11_thread_local_basic.c
+          python3 scripts/run_compute_sanitizer.py --gpucc ./build/gpucc --tool racecheck --batch --extra-gpucc-arg=--verify --extra-gpucc-arg=-std=c11 --check-exit-code yes tests/c11_c23/25_c11_atomic_basic_ops.c tests/c11_c23/33_c11_thread_local_basic.c
+
+  # Tier 2: Nightly / Manual Full Torture, C11/C17/C23 Conformance, Csmith, Malformed Fuzzing & Real-World Benchmarks
+  gpu-nightly-thorough:
+    name: GPU Nightly Full Torture & Fuzzing
+    runs-on: [ self-hosted, linux, x86_64, gpu ]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build gpucc
+        run: |
+          cmake -B build
+          cmake --build build -j$(nproc)
+      - name: Full 1,823-test C99/C11/C17/C23 Conformance + 5-Mode Equivalence
+        run: |
+          python3 scripts/run_tests.py --compiler gpucc-client --suite all --jobs 8 --verify --xfail tests/xfail/gpucc_phase1.txt
+          python3 scripts/run_tests.py --compiler gpucc --suite c11-c23 --verify --check-equivalence
+          python3 scripts/run_tests.py --compiler gpucc --suite c-testsuite --limit 80 --verify --check-equivalence
+      - name: Cross-ABI Fuzzing (C99 + C11/C23 static & --std c2x) & Multi-Standard Csmith Fuzzing (C99/C17/C23)
+        run: |
+          python3 scripts/fuzz_abi.py --static-suite --seeds 200 --std c2x --compiler gpucc-client --jobs 16 --verify
+          python3 scripts/fuzz_csmith.py --profile c99-core --seeds 200 --compiler gpucc-client --jobs 16 --verify
+          python3 scripts/fuzz_csmith.py --profile c99-full --std c17 --seeds 100 --compiler gpucc-client --jobs 16 --verify
+          python3 scripts/fuzz_csmith.py --profile c99-full --std c23 --seeds 100 --compiler gpucc-client --jobs 16 --verify
+      - name: Full 159-test Source-Mapped Diagnostics, C11/C23 Malformed-Input Fuzzing & Upstream Benchmarks
+        run: |
+          python3 scripts/run_diag_tests.py --compiler gpucc-client --level diagnostic --require-col --jobs 8
+          python3 scripts/run_diag_tests.py --compiler gpucc-client --check-valid-guards --jobs 8
+          python3 scripts/run_diag_tests.py --compiler gpucc-client --batch-check --jobs 8
+          python3 scripts/fuzz_malformed.py --compiler gpucc-client --std auto --seeds 400 --timeout 4
+          python3 scripts/fuzz_malformed.py --compiler gpucc-client --std auto --seeds 160 --batch-wave 8 --timeout 6
+          python3 scripts/run_benchmark_tests.py --compiler gpucc-client --bench all --verify

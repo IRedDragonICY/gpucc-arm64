@@ -1,6 +1,69 @@
 #pragma once
 #include "backend/shared/tok_cursor.cuh"
 
+// Read a compile-time constant scalar value from env.rodata (used for C23 constexpr objects, struct members & array elements!)
+__device__ inline bool read_constexpr_rodata_val(
+    const TuEnv& env, uint32_t ro_off, uint32_t tid,
+    uint8_t bit_off, uint8_t bit_w,
+    int64_t& out_ival, double& out_fval, bool& out_is_float, uint8_t& out_ct)
+{
+    out_ival = 0; out_fval = 0.0; out_is_float = false; out_ct = 0;
+    if (!env.rodata || tid >= env.max_types) return false;
+    const TypeRec& tr = env.types[tid];
+    uint32_t sz = tr.size;
+    if (sz == 0u || ro_off + sz > env.rodata_cap) return false;
+    if (bit_w > 0u) {
+        uint64_t raw = 0ULL;
+        uint32_t byte_off = ro_off + (uint32_t)(bit_off / 8u);
+        uint32_t bit_in   = (uint32_t)(bit_off % 8u);
+        uint32_t rem      = bit_w;
+        uint32_t sh       = 0u;
+        while (rem > 0u && byte_off < env.rodata_cap) {
+            uint32_t take = 8u - bit_in;
+            if (take > rem) take = rem;
+            uint8_t mask = (take >= 8u) ? 0xFFu : (uint8_t)((1u << take) - 1u);
+            uint64_t bits = (uint64_t)((env.rodata[byte_off] >> bit_in) & mask);
+            raw |= (bits << sh);
+            sh += take; rem -= take; bit_in = 0u; byte_off++;
+        }
+        if (!tr.is_unsigned && bit_w < 64u && (raw & (1ULL << (bit_w - 1u)))) {
+            raw |= (~0ULL << bit_w);
+        }
+        out_ival = (int64_t)raw;
+        out_ct   = (sz >= 8u) ? (tr.is_unsigned ? 3u : 2u) : (tr.is_unsigned && bit_w >= 32u ? 1u : 0u);
+        return true;
+    }
+    switch (tr.kind) {
+        case TY_BOOL: out_ival = (env.rodata[ro_off] != 0u) ? 1 : 0; out_ct = 0; return true;
+        case TY_I8:   out_ival = (int8_t)env.rodata[ro_off]; out_ct = 0; return true;
+        case TY_U8:   out_ival = (uint8_t)env.rodata[ro_off]; out_ct = 0; return true;
+        case TY_I16:  { int16_t v; memcpy(&v, env.rodata + ro_off, 2); out_ival = v; out_ct = 0; return true; }
+        case TY_U16:  { uint16_t v; memcpy(&v, env.rodata + ro_off, 2); out_ival = v; out_ct = 0; return true; }
+        case TY_I32:  { int32_t v; memcpy(&v, env.rodata + ro_off, 4); out_ival = v; out_ct = 0; return true; }
+        case TY_U32:  { uint32_t v; memcpy(&v, env.rodata + ro_off, 4); out_ival = v; out_ct = 1; return true; }
+        case TY_I64:  { int64_t v; memcpy(&v, env.rodata + ro_off, 8); out_ival = v; out_ct = 2; return true; }
+        case TY_U64:
+        case TY_PTR:
+        case TY_NULLPTR: { uint64_t v; memcpy(&v, env.rodata + ro_off, 8); out_ival = (int64_t)v; out_ct = 3; return true; }
+        case TY_ENUM: {
+            if (sz == 1u) { out_ival = tr.is_unsigned ? (int64_t)(uint8_t)env.rodata[ro_off] : (int64_t)(int8_t)env.rodata[ro_off]; out_ct = 0; return true; }
+            if (sz == 2u) { uint16_t v; memcpy(&v, env.rodata + ro_off, 2); out_ival = tr.is_unsigned ? (int64_t)v : (int64_t)(int16_t)v; out_ct = 0; return true; }
+            if (sz == 8u) { uint64_t v; memcpy(&v, env.rodata + ro_off, 8); out_ival = (int64_t)v; out_ct = tr.is_unsigned ? 3 : 2; return true; }
+            uint32_t v; memcpy(&v, env.rodata + ro_off, 4); out_ival = tr.is_unsigned ? (int64_t)v : (int64_t)(int32_t)v; out_ct = tr.is_unsigned ? 1 : 0; return true;
+        }
+        case TY_F32: {
+            float fv; memcpy(&fv, env.rodata + ro_off, 4);
+            out_is_float = true; out_fval = (double)fv; out_ival = (int64_t)fv; out_ct = 2; return true;
+        }
+        case TY_F64:
+        case TY_F80: {
+            double dv; memcpy(&dv, env.rodata + ro_off, 8);
+            out_is_float = true; out_fval = dv; out_ival = (int64_t)dv; out_ct = 2; return true;
+        }
+        default: return false;
+    }
+}
+
 // ============================================================
 // Constant Integer Expression Evaluator (for enums, array sizes, bitfields, case labels)
 // ============================================================
@@ -254,7 +317,8 @@ struct ConstEval {
                     }
                 }
                 int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
-                if (sid >= 0 && (env.syms[sid].kind == SYM_ENUMVAL || env.syms[sid].kind == SYM_TYPEDEF)) continue;
+                if (sid >= 0 && (env.syms[sid].kind == SYM_ENUMVAL || env.syms[sid].kind == SYM_TYPEDEF ||
+                                 (env.syms[sid].kind == SYM_VAR && (env.syms[sid].sym_flags & SYMF_CONSTEXPR)))) continue;
                 if (sid >= 0 && env.syms[sid].kind == SYM_FUNC && env.syms[sid].is_inline_asm == 2 &&
                     p + 1 < arg_e && cur.kinds[p + 1] == TK_LPAREN) {
                     int d = 1; p += 2;
@@ -274,7 +338,30 @@ struct ConstEval {
                         bh == fnv1a_cstr("__builtin_ctzl")    ||
                         bh == fnv1a_cstr("__builtin_ctzll")   ||
                         bh == fnv1a_cstr("__builtin_popcount") ||
-                        bh == fnv1a_cstr("__builtin_popcountll")) {
+                        bh == fnv1a_cstr("__builtin_popcountl") ||
+                        bh == fnv1a_cstr("__builtin_popcountll") ||
+                        bh == fnv1a_cstr("__builtin_parity")  ||
+                        bh == fnv1a_cstr("__builtin_parityl") ||
+                        bh == fnv1a_cstr("__builtin_parityll") ||
+                        bh == fnv1a_cstr("__builtin_clrsb")   ||
+                        bh == fnv1a_cstr("__builtin_clrsbl")  ||
+                        bh == fnv1a_cstr("__builtin_clrsbll") ||
+                        bh == fnv1a_cstr("__builtin_abs")     ||
+                        bh == fnv1a_cstr("__builtin_labs")    ||
+                        bh == fnv1a_cstr("__builtin_llabs")   ||
+                        bh == fnv1a_cstr("__builtin_signbit") ||
+                        bh == fnv1a_cstr("__builtin_signbitf") ||
+                        bh == fnv1a_cstr("__builtin_signbitl")) {
+                        continue;
+                    }
+                    if (bh == fnv1a_cstr("__builtin_classify_type")) {
+                        int d = 1; p += 2;
+                        while (p < arg_e && d > 0) {
+                            if (cur.kinds[p] == TK_LPAREN) d++;
+                            else if (cur.kinds[p] == TK_RPAREN) d--;
+                            p++;
+                        }
+                        p--;
                         continue;
                     }
                 }
@@ -307,6 +394,35 @@ struct ConstEval {
     __device__ int64_t eval_primary() {
         if (depth > 32) { last_ct = 0; return 0; }
         uint8_t k = cur.kind();
+        if (k == TK_TRUE) {
+            cur.pos++;
+            last_ct = 0;
+            return 1;
+        }
+        if (k == TK_FALSE) {
+            cur.pos++;
+            last_ct = 0;
+            return 0;
+        }
+        if (k == TK_NULLPTR) {
+            cur.pos++;
+            last_ct = 3;
+            return 0;
+        }
+        if (k == TK_GENERIC) {
+            uint32_t bs = UINT32_MAX, be = UINT32_MAX;
+            if (resolve_generic_branch(cur, env, ltabs, depth + 1, bs, be) && bs < be) {
+                TokCursor bc{cur.ts, bs, be, cur.dscr};
+                ConstEval gev{bc, env, depth + 1, ltabs};
+                int64_t gv = gev.eval_cond();
+                last_ct = gev.last_ct;
+                if (gev.failed) failed = true;
+                return gv;
+            }
+            failed = true;
+            last_ct = 0;
+            return 0;
+        }
         if (k == TK_INT) {
             uint64_t uv = cur.tok_val();
             uint16_t fl = cur.tok_flags();
@@ -339,12 +455,128 @@ struct ConstEval {
                 }
             }
             uint64_t ih = cur.tok_val();
+            if (cur.kind(1) == TK_LPAREN) {
+                if (ih == fnv1a_cstr("__builtin_classify_type")) {
+                    cur.pos++;
+                    uint32_t save_p = cur.pos;
+                    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    uint32_t end_p = (cur.pos > save_p) ? (cur.pos - 1) : save_p;
+                    TokCursor tc{cur.ts, save_p + 1, end_p, cur.dscr};
+                    uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
+                    last_ct = 0;
+                    if (tid == UINT32_MAX) {
+                        uint32_t fp = save_p + 1;
+                        while (fp < end_p && (cur.kinds[fp] == TK_LPAREN || cur.kinds[fp] == TK_PLUS || cur.kinds[fp] == TK_MINUS)) fp++;
+                        if (fp < end_p && cur.kinds[fp] == TK_FLOAT) return 8;
+                        return 1;
+                    }
+                    uint8_t tk = env.types[tid].kind;
+                    if (tk == TY_VOID) return 0;
+                    if (tk == TY_PTR || tk == TY_ARRAY || tk == TY_FUNC || tk == TY_VA_LIST) return 5;
+                    if (tk == TY_F32 || tk == TY_F64 || tk == TY_F80) return 8;
+                    if (tk == TY_STRUCT) return 12;
+                    if (tk == TY_UNION)  return 13;
+                    return 1; // int/char/bool/enum/int128
+                }
+                if (ih == fnv1a_cstr("__builtin_parity") || ih == fnv1a_cstr("__builtin_parityl") || ih == fnv1a_cstr("__builtin_parityll") ||
+                    ih == fnv1a_cstr("__builtin_clrsb")  || ih == fnv1a_cstr("__builtin_clrsbl")  || ih == fnv1a_cstr("__builtin_clrsbll")  ||
+                    ih == fnv1a_cstr("__builtin_abs")    || ih == fnv1a_cstr("__builtin_labs")    || ih == fnv1a_cstr("__builtin_llabs")) {
+                    cur.pos += 2; // consume ident and '('
+                    int64_t av = eval_cond();
+                    cur.match(TK_RPAREN);
+                    last_ct = 0;
+                    if (ih == fnv1a_cstr("__builtin_parity"))   return (int64_t)(__popc((unsigned int)(uint32_t)av) & 1);
+                    if (ih == fnv1a_cstr("__builtin_parityl") || ih == fnv1a_cstr("__builtin_parityll"))
+                        return (int64_t)(__popcll((unsigned long long)(uint64_t)av) & 1);
+                    if (ih == fnv1a_cstr("__builtin_clrsb")) {
+                        int32_t v = (int32_t)av;
+                        uint32_t u = (v < 0) ? ~(uint32_t)v : (uint32_t)v;
+                        return u ? (int64_t)(__clz((int)u) - 1) : 31;
+                    }
+                    if (ih == fnv1a_cstr("__builtin_clrsbl") || ih == fnv1a_cstr("__builtin_clrsbll")) {
+                        uint64_t u = (av < 0) ? ~(uint64_t)av : (uint64_t)av;
+                        return u ? (int64_t)(__clzll((long long)u) - 1) : 63;
+                    }
+                    if (ih == fnv1a_cstr("__builtin_abs")) {
+                        int32_t v = (int32_t)av;
+                        return (v < 0) ? (int64_t)(int32_t)(-(uint32_t)v) : (int64_t)v;
+                    }
+                    last_ct = 2;
+                    return (av < 0) ? (int64_t)(-(uint64_t)av) : av;
+                }
+                if (ih == fnv1a_cstr("__builtin_signbit") || ih == fnv1a_cstr("__builtin_signbitf") || ih == fnv1a_cstr("__builtin_signbitl")) {
+                    cur.pos++;
+                    uint32_t save_p = cur.pos;
+                    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    uint32_t end_p = (cur.pos > save_p) ? (cur.pos - 1) : save_p;
+                    uint32_t fp = save_p + 1;
+                    bool neg = false;
+                    while (fp < end_p) {
+                        uint8_t fk = cur.kinds[fp];
+                        if (fk == TK_LPAREN) { fp++; continue; }
+                        if (fk == TK_MINUS) { neg = !neg; fp++; continue; }
+                        if (fk == TK_PLUS) { fp++; continue; }
+                        break;
+                    }
+                    last_ct = 0;
+                    if (fp < end_p && cur.kinds[fp] == TK_FLOAT) {
+                        uint64_t fbits = cur.vals[fp];
+                        uint64_t sbit = (fbits >> 63) ^ (neg ? 1ULL : 0ULL);
+                        return (int64_t)sbit;
+                    }
+                    TokCursor fc{cur.ts, save_p + 1, end_p, cur.dscr};
+                    ConstEval fev{fc, env, depth + 1, ltabs};
+                    int64_t iv = fev.eval_cond();
+                    return (iv < 0) ? 1 : 0;
+                }
+            }
             int32_t sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, ih, cur.tok_str(), cur.tok_len());
             cur.pos++;
             if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) {
                 int64_t ev = env.syms[sid].val;
                 last_ct = ce_enum_ct(ev);
                 return ev;
+            }
+            if (sid >= 0 && env.syms[sid].kind == SYM_VAR &&
+                (env.syms[sid].sym_flags & SYMF_CONSTEXPR) && env.syms[sid].is_defined &&
+                env.syms[sid].section == SEC_RODATA) {
+                uint32_t ro_off = (uint32_t)env.syms[sid].val;
+                uint32_t ctid   = env.syms[sid].type_id;
+                uint8_t  bo = 0u, bw = 0u;
+                bool ok_path = true;
+                while (cur.pos < cur.end && (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK)) {
+                    if (cur.match(TK_DOT)) {
+                        if (cur.kind() != TK_IDENT) { ok_path = false; break; }
+                        ensure_type_complete(env, cur.ts, ctid, cur.dscr, 0);
+                        FieldRec f{}; uint32_t ex = 0u;
+                        if (!tu_find_field(env, cur.src, ctid, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex)) {
+                            ok_path = false; break;
+                        }
+                        ro_off += f.offset + ex;
+                        ctid = f.type_id;
+                        bo = f.bit_offset; bw = f.bit_width;
+                        cur.pos++;
+                    } else if (cur.match(TK_LBRACK)) {
+                        int64_t idx = eval_cond();
+                        cur.match(TK_RBRACK);
+                        if (ctid >= env.max_types || env.types[ctid].kind != TY_ARRAY || idx < 0 ||
+                            (env.types[ctid].is_complete && (uint64_t)idx >= (uint64_t)env.types[ctid].array_len)) {
+                            ok_path = false; break;
+                        }
+                        ctid = env.types[ctid].base;
+                        ensure_type_complete(env, cur.ts, ctid, cur.dscr, 0);
+                        ro_off += (uint32_t)idx * env.types[ctid].size;
+                        bo = 0u; bw = 0u;
+                    }
+                }
+                int64_t cv = 0; double cfv = 0.0; bool cis_f = false; uint8_t cct = 0;
+                if (ok_path && read_constexpr_rodata_val(env, ro_off, ctid, bo, bw, cv, cfv, cis_f, cct)) {
+                    last_ct = cct;
+                    return cv;
+                }
+                failed = true;
+                last_ct = 0;
+                return 0;
             }
             if (sid >= 0 && env.syms[sid].kind == SYM_FUNC && env.syms[sid].is_inline_asm == 2 && cur.kind() == TK_LPAREN) {
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -355,6 +587,7 @@ struct ConstEval {
             if (cur.kind() == TK_LPAREN) {
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
             }
+            failed = true;
             last_ct = 0;
             return 0;
         }
@@ -384,6 +617,14 @@ struct ConstEval {
         }
         if (k == TK_SIZEOF || k == TK_ALIGNOF) {
             bool is_al = (k == TK_ALIGNOF);
+            uint32_t op_tok = cur.pos;
+            bool is_iso_alignof = false;
+            if (is_al) {
+                const char* as = cur.tok_str();
+                uint32_t al_l  = cur.tok_len();
+                // Distinguish ISO `_Alignof` / `alignof` from GNU `__alignof` / `__alignof__`
+                is_iso_alignof = !(al_l >= 9u && as[0] == '_' && as[1] == '_');
+            }
             cur.pos++;
             last_ct = 3; // size_t = unsigned long
             if (cur.kind() == TK_LPAREN) {
@@ -399,12 +640,26 @@ struct ConstEval {
                     return 0;
                 }
                 TokCursor tc{cur.ts, save + 1, end_p, cur.dscr};
+                bool arg_is_type = false;
+                if (is_iso_alignof && tu_is_pedantic_err(env) && is_type_start(tc, env, ltabs)) {
+                    TokCursor tp = tc;
+                    parse_type_name(tp, env, depth + 1, ltabs);
+                    if (tp.pos == end_p) arg_is_type = true;
+                }
+                if (is_iso_alignof && !arg_is_type && tu_is_pedantic_err(env) && env.diags) {
+                    tu_emit_diag(env, DIAG_ERROR, DSTG_DECL, cur.offs[op_tok], cur.lens[op_tok],
+                                 "ISO C forbids '_Alignof' applied to an expression");
+                }
                 uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
                 if (tid != UINT32_MAX) {
                     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
                     return is_al ? env.types[tid].align : env.types[tid].size;
                 }
                 return 8;
+            }
+            if (is_iso_alignof && tu_is_pedantic_err(env) && env.diags) {
+                tu_emit_diag(env, DIAG_ERROR, DSTG_DECL, cur.offs[op_tok], cur.lens[op_tok],
+                             "ISO C forbids '_Alignof' applied to an expression");
             }
             if (cur.kind() == TK_IDENT) {
                 if (ltabs) {
@@ -424,21 +679,50 @@ struct ConstEval {
                     return is_al ? env.types[stid].align : env.types[stid].size;
                 }
             } else if (cur.kind() == TK_STR) {
-                // String literal sizeof = decoded length + 1
+                // String literal sizeof = decoded code-unit length + 1 (times element size for L/u/U"...")
+                uint32_t save_p = cur.pos;
+                bool is_w = false, is_u16 = false, is_u32 = false;
+                while (cur.kind() == TK_STR) {
+                    uint16_t sf = cur.tok_flags();
+                    if (sf & TF_CHAR32) is_u32 = true;
+                    else if (sf & TF_WIDE) is_w = true;
+                    else if (sf & TF_CHAR16) is_u16 = true;
+                    cur.pos++;
+                }
+                cur.pos = save_p;
                 uint32_t sz = 1;
                 while (cur.kind() == TK_STR) {
                     const char* s = cur.tok_str();
                     uint32_t l = cur.tok_len();
-                    uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
+                    uint32_t i = str_lit_prefix_len(s, l, cur.tok_flags());
                     uint32_t end = (l > 0) ? (l - 1) : 0;
                     while (i < end) {
-                        if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-                        else i++;
-                        sz++;
+                        if (is_u16) {
+                            uint32_t cp = (uint32_t)decode_utf8_or_escape(s, i, end, true);
+                            sz += (cp > 0xFFFFu) ? 2u : 1u;
+                        } else if (is_w || is_u32) {
+                            decode_utf8_or_escape(s, i, end, true);
+                            sz++;
+                        } else {
+                            if (s[i] == '\\') {
+                                i++;
+                                if (i < end && (s[i] == 'u' || s[i] == 'U')) {
+                                    uint32_t cp = (uint32_t)decode_escape_char(s, i, end);
+                                    sz += (cp <= 0x7Fu) ? 1u : ((cp <= 0x7FFu) ? 2u : ((cp <= 0xFFFFu) ? 3u : 4u));
+                                } else {
+                                    decode_escape_char(s, i, end);
+                                    sz++;
+                                }
+                            } else {
+                                i++;
+                                sz++;
+                            }
+                        }
                     }
                     cur.pos++;
                 }
-                return (int64_t)sz;
+                uint32_t esz = (is_w || is_u32) ? 4u : (is_u16 ? 2u : 1u);
+                return (int64_t)(sz * esz);
             } else {
                 cur.pos++;
             }
@@ -501,23 +785,49 @@ struct ConstEval {
         }
         if (k == TK_BUILTIN_TYPES_COMPAT) {
             cur.pos++; cur.match(TK_LPAREN);
+            uint32_t ts1 = cur.pos;
             uint32_t t1 = parse_type_name(cur, env, depth + 1, ltabs);
+            uint32_t te1 = cur.pos;
             cur.match(TK_COMMA);
+            uint32_t ts2 = cur.pos;
             uint32_t t2 = parse_type_name(cur, env, depth + 1, ltabs);
+            uint32_t te2 = cur.pos;
             cur.match(TK_RPAREN);
             last_ct = 0;
-            return ty_are_compatible(env, t1, t2) ? 1 : 0;
+            bool compat = ty_are_compatible(env, t1, t2) &&
+                          (scan_type_ptr_quals(cur, ts1, te1) == scan_type_ptr_quals(cur, ts2, te2));
+            return compat ? 1 : 0;
         }
         if (k == TK_BUILTIN_CHOOSE_EXPR) {
             cur.pos++; cur.match(TK_LPAREN);
             int64_t cond = eval_cond();
             cur.match(TK_COMMA);
-            int64_t v1 = eval_cond(); uint8_t ct1 = last_ct;
-            cur.match(TK_COMMA);
-            int64_t v2 = eval_cond(); uint8_t ct2 = last_ct;
+            auto skip_arg = [&]() {
+                int pd = 0, bd = 0, sd = 0;
+                while (cur.pos < cur.end) {
+                    uint8_t ak = cur.kind();
+                    if (ak == TK_LPAREN) pd++;
+                    else if (ak == TK_RPAREN) { if (pd == 0) break; pd--; }
+                    else if (ak == TK_LBRACE) bd++;
+                    else if (ak == TK_RBRACE) { if (bd > 0) bd--; }
+                    else if (ak == TK_LBRACK) sd++;
+                    else if (ak == TK_RBRACK) { if (sd > 0) sd--; }
+                    else if (ak == TK_COMMA && pd == 0 && bd == 0 && sd == 0) break;
+                    cur.pos++;
+                }
+            };
+            int64_t res_v = 0;
+            uint8_t res_ct = 0;
+            if (cond) {
+                res_v = eval_cond(); res_ct = last_ct;
+                if (cur.match(TK_COMMA)) skip_arg();
+            } else {
+                skip_arg();
+                if (cur.match(TK_COMMA)) { res_v = eval_cond(); res_ct = last_ct; }
+            }
             cur.match(TK_RPAREN);
-            last_ct = cond ? ct1 : ct2;
-            return cond ? v1 : v2;
+            last_ct = res_ct;
+            return res_v;
         }
         if (k == TK_BUILTIN_EXPECT) {
             cur.pos++;
@@ -643,6 +953,9 @@ struct ConstEval {
                 return true;
             }
             if (ak == TK_CHAR) { v = (int64_t)__ldg(tvals + p); ct = 0; return true; }
+            if (ak == TK_TRUE) { v = 1; ct = 0; return true; }
+            if (ak == TK_FALSE) { v = 0; ct = 0; return true; }
+            if (ak == TK_NULLPTR) { v = 0; ct = 3; return true; }
             if (ak == TK_IDENT) {
                 int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, __ldg(tvals + p),
                                           cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
@@ -656,7 +969,7 @@ struct ConstEval {
         };
         uint8_t k0 = __ldg(kinds + pos);
         // 1-token or simple 3-token `A op B` (or chained `A | B | C`!)
-        if (k0 == TK_INT || k0 == TK_CHAR || k0 == TK_IDENT) {
+        if (k0 == TK_INT || k0 == TK_CHAR || k0 == TK_TRUE || k0 == TK_FALSE || k0 == TK_NULLPTR || k0 == TK_IDENT) {
             uint8_t k1 = (pos + 1u < end) ? __ldg(kinds + pos + 1u) : TK_EOF;
             int64_t v0 = 0; uint8_t ct0 = 0;
             if (is_term(k1)) {
@@ -791,6 +1104,15 @@ struct ConstEval {
                     if (vsp >= 62) { cur.pos = save_pos; return false; }
                     vals[vsp] = (int64_t)__ldg(tvals + pos);
                     vct[vsp]  = 0;
+                    vsp++;
+                    pos++;
+                    expect_val = false;
+                    continue;
+                }
+                if (k == TK_TRUE || k == TK_FALSE || k == TK_NULLPTR) {
+                    if (vsp >= 62) { cur.pos = save_pos; return false; }
+                    vals[vsp] = (k == TK_TRUE) ? 1 : 0;
+                    vct[vsp]  = (k == TK_NULLPTR) ? 3 : 0;
                     vsp++;
                     pos++;
                     expect_val = false;
@@ -1169,6 +1491,418 @@ static __device__ __noinline__ int64_t eval_const_expr_lt(
 
 static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
     ConstEval ev{cur, env, depth + 1};
+    return ev.eval_cond();
+}
+
+static __device__ __noinline__ int64_t parse_const_expr_checked(
+    TokCursor& cur, TuEnv& env, int depth, bool& out_failed, const LocalTypedefTable* ltabs)
+{
+    ConstEval ev{cur, env, depth + 1, ltabs};
+    int64_t v = ev.eval_cond();
+    out_failed = ev.failed;
+    return v;
+}
+
+// ============================================================
+// Constant Floating-Point / Mixed Expression Evaluator
+// (for global float/double initializers and integer casts of float exprs)
+// ============================================================
+struct ConstFloatVal {
+    int64_t ival;
+    double  fval;
+    uint8_t ict;      // 0=I32, 1=U32, 2=I64, 3=U64
+    bool    is_float;
+};
+
+struct ConstFloatEval {
+    TokCursor& cur;
+    TuEnv&     env;
+    int        depth;
+    const LocalTypedefTable* ltabs = nullptr;
+    bool       failed = false;
+
+    __device__ static __forceinline__ double to_double(const ConstFloatVal& v) {
+        if (v.is_float) return v.fval;
+        if (v.ict == 1 || v.ict == 3) return (double)(uint64_t)v.ival;
+        return (double)v.ival;
+    }
+
+    __device__ static __forceinline__ bool to_bool(const ConstFloatVal& v) {
+        return v.is_float ? (v.fval != 0.0) : (v.ival != 0);
+    }
+
+    __device__ static __forceinline__ int64_t to_int64(const ConstFloatVal& v, bool is_unsigned) {
+        if (!v.is_float) return v.ival;
+        return is_unsigned ? (int64_t)(uint64_t)v.fval : (int64_t)v.fval;
+    }
+
+    __device__ __forceinline__ void skip_ternary_tokens(bool stop_at_colon) {
+        const uint8_t* kinds = cur.kinds;
+        uint32_t p = cur.pos, end = cur.end;
+        int pd = 0, qd = 0;
+        while (p < end) {
+            uint8_t k = __ldg(kinds + p);
+            if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) { pd++; p++; continue; }
+            if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) {
+                if (pd == 0) break;
+                pd--; p++; continue;
+            }
+            if (pd == 0) {
+                if (k == TK_QUEST) { qd++; p++; continue; }
+                if (k == TK_COLON) {
+                    if (qd == 0) break;
+                    qd--; p++; continue;
+                }
+                if (!stop_at_colon && (k == TK_COMMA || k == TK_SEMI || k == TK_EOF)) break;
+            }
+            p++;
+        }
+        cur.pos = p;
+    }
+
+    __device__ ConstFloatVal eval_primary() {
+        ConstFloatVal r{0, 0.0, 0, false};
+        if (depth > 32) return r;
+        uint8_t k = cur.kind();
+        if (k == TK_FLOAT) {
+            uint64_t bits = cur.tok_val();
+            double dv = 0.0;
+            memcpy(&dv, &bits, 8);
+            cur.pos++;
+            r.is_float = true;
+            r.fval = dv;
+            r.ival = (int64_t)dv;
+            return r;
+        }
+        if (k == TK_INT) {
+            uint64_t uv = cur.tok_val();
+            uint16_t fl = cur.tok_flags();
+            cur.pos++;
+            r.ival = (int64_t)uv;
+            r.ict  = ConstEval::ce_int_lit_ct(uv, fl);
+            return r;
+        }
+        if (k == TK_CHAR) {
+            r.ival = (int64_t)cur.tok_val();
+            cur.pos++;
+            return r;
+        }
+        if (k == TK_TRUE)    { r.ival = 1; cur.pos++; return r; }
+        if (k == TK_FALSE)   { r.ival = 0; cur.pos++; return r; }
+        if (k == TK_NULLPTR) { r.ival = 0; r.ict = 3; cur.pos++; return r; }
+        if (k == TK_GENERIC) {
+            uint32_t bs = UINT32_MAX, be = UINT32_MAX;
+            if (resolve_generic_branch(cur, env, ltabs, depth + 1, bs, be) && bs < be) {
+                TokCursor bc{cur.ts, bs, be, cur.dscr};
+                ConstFloatEval gfev{bc, env, depth + 1, ltabs};
+                ConstFloatVal gr = gfev.eval_cond();
+                if (gfev.failed) failed = true;
+                return gr;
+            }
+            failed = true;
+            return r;
+        }
+        if (k == TK_BUILTIN_INF) {
+            cur.pos++;
+            if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            r.is_float = true;
+            r.fval = __longlong_as_double(0x7FF0000000000000LL);
+            return r;
+        }
+        if (k == TK_BUILTIN_NAN) {
+            cur.pos++;
+            if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            r.is_float = true;
+            r.fval = __longlong_as_double(0x7FF8000000000000LL);
+            return r;
+        }
+        if (k == TK_IDENT) {
+            uint64_t ih = cur.tok_val();
+            if (cur.kind(1) == TK_LPAREN) {
+                // Floating-point compiler builtins: inf, huge_val, nan, fabs, copysign
+                if (ih == fnv1a_cstr("__builtin_inf") || ih == fnv1a_cstr("__builtin_inff") ||
+                    ih == fnv1a_cstr("__builtin_infl") || ih == fnv1a_cstr("__builtin_huge_val") ||
+                    ih == fnv1a_cstr("__builtin_huge_valf") || ih == fnv1a_cstr("__builtin_huge_vall")) {
+                    cur.pos++;
+                    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    r.is_float = true;
+                    r.fval = __longlong_as_double(0x7FF0000000000000LL);
+                    return r;
+                }
+                if (ih == fnv1a_cstr("__builtin_nan") || ih == fnv1a_cstr("__builtin_nanf") ||
+                    ih == fnv1a_cstr("__builtin_nanl") || ih == fnv1a_cstr("__builtin_nans") ||
+                    ih == fnv1a_cstr("__builtin_nansf") || ih == fnv1a_cstr("__builtin_nansl")) {
+                    cur.pos++;
+                    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    r.is_float = true;
+                    r.fval = __longlong_as_double(0x7FF8000000000000LL);
+                    return r;
+                }
+                if (ih == fnv1a_cstr("__builtin_fabs") || ih == fnv1a_cstr("__builtin_fabsf") ||
+                    ih == fnv1a_cstr("__builtin_fabsl")) {
+                    bool is_f32 = (ih == fnv1a_cstr("__builtin_fabsf"));
+                    cur.pos += 2; // ident + '('
+                    ConstFloatVal av = eval_cond();
+                    cur.match(TK_RPAREN);
+                    double dv = to_double(av);
+                    uint64_t b = (uint64_t)__double_as_longlong(dv) & 0x7FFFFFFFFFFFFFFFULL;
+                    dv = __longlong_as_double((long long)b);
+                    if (is_f32) dv = (double)(float)dv;
+                    r.is_float = true;
+                    r.fval = dv;
+                    r.ival = (int64_t)dv;
+                    return r;
+                }
+                if (ih == fnv1a_cstr("__builtin_copysign") || ih == fnv1a_cstr("__builtin_copysignf") ||
+                    ih == fnv1a_cstr("__builtin_copysignl")) {
+                    bool is_f32 = (ih == fnv1a_cstr("__builtin_copysignf"));
+                    cur.pos += 2; // ident + '('
+                    ConstFloatVal xv = eval_cond();
+                    cur.match(TK_COMMA);
+                    ConstFloatVal yv = eval_cond();
+                    cur.match(TK_RPAREN);
+                    uint64_t xb = (uint64_t)__double_as_longlong(to_double(xv)) & 0x7FFFFFFFFFFFFFFFULL;
+                    uint64_t yb = (uint64_t)__double_as_longlong(to_double(yv)) & 0x8000000000000000ULL;
+                    double dv = __longlong_as_double((long long)(xb | yb));
+                    if (is_f32) dv = (double)(float)dv;
+                    r.is_float = true;
+                    r.fval = dv;
+                    r.ival = (int64_t)dv;
+                    return r;
+                }
+            }
+            // Check C23 constexpr float/int objects in env.rodata before integer fallback
+            {
+                int32_t csid = tu_find_sym(env, cur.src, env.sym_hash, ih, cur.tok_str(), cur.tok_len());
+                if (csid >= 0 && env.syms[csid].kind == SYM_VAR &&
+                    (env.syms[csid].sym_flags & SYMF_CONSTEXPR) && env.syms[csid].is_defined &&
+                    env.syms[csid].section == SEC_RODATA) {
+                    cur.pos++;
+                    uint32_t ro_off = (uint32_t)env.syms[csid].val;
+                    uint32_t ctid   = env.syms[csid].type_id;
+                    uint8_t  bo = 0u, bw = 0u;
+                    bool ok_path = true;
+                    while (cur.pos < cur.end && (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK)) {
+                        if (cur.match(TK_DOT)) {
+                            if (cur.kind() != TK_IDENT) { ok_path = false; break; }
+                            ensure_type_complete(env, cur.ts, ctid, cur.dscr, 0);
+                            FieldRec f{}; uint32_t ex = 0u;
+                            if (!tu_find_field(env, cur.src, ctid, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex)) {
+                                ok_path = false; break;
+                            }
+                            ro_off += f.offset + ex; ctid = f.type_id; bo = f.bit_offset; bw = f.bit_width;
+                            cur.pos++;
+                        } else if (cur.match(TK_LBRACK)) {
+                            int64_t idx = parse_const_expr(cur, env, depth + 1);
+                            cur.match(TK_RBRACK);
+                            if (ctid >= env.max_types || env.types[ctid].kind != TY_ARRAY || idx < 0 ||
+                                (env.types[ctid].is_complete && (uint64_t)idx >= (uint64_t)env.types[ctid].array_len)) {
+                                ok_path = false; break;
+                            }
+                            ctid = env.types[ctid].base;
+                            ensure_type_complete(env, cur.ts, ctid, cur.dscr, 0);
+                            ro_off += (uint32_t)idx * env.types[ctid].size;
+                            bo = 0u; bw = 0u;
+                        }
+                    }
+                    if (ok_path && read_constexpr_rodata_val(env, ro_off, ctid, bo, bw, r.ival, r.fval, r.is_float, r.ict)) {
+                        return r;
+                    }
+                    failed = true;
+                    return r;
+                }
+            }
+            // Fall back to integer ConstEval for enum values and integer builtins
+            ConstEval cev{cur, env, depth + 1, ltabs};
+            r.ival = cev.eval_primary();
+            r.ict  = cev.last_ct;
+            if (cev.failed) failed = true;
+            return r;
+        }
+        if (k == TK_LPAREN) {
+            cur.pos++;
+            if (is_type_start(cur, env, ltabs)) {
+                uint32_t cast_tid = parse_type_name(cur, env, depth + 1, ltabs);
+                cur.match(TK_RPAREN);
+                ConstFloatVal v = eval_unary();
+                const TypeRec& t = env.types[cast_tid];
+                if (t.kind == TY_F32) {
+                    double dv = (double)(float)to_double(v);
+                    r.is_float = true; r.fval = dv; r.ival = (int64_t)dv;
+                    return r;
+                }
+                if (t.kind == TY_F64 || t.kind == TY_F80) {
+                    double dv = to_double(v);
+                    r.is_float = true; r.fval = dv; r.ival = (int64_t)dv;
+                    return r;
+                }
+                int64_t iv = to_int64(v, t.is_unsigned != 0 || t.kind == TY_PTR);
+                r.is_float = false;
+                if (t.kind == TY_BOOL)      { r.ival = to_bool(v) ? 1 : 0; r.ict = 0; }
+                else if (t.kind == TY_I8)   { r.ival = (int8_t)iv;   r.ict = 0; }
+                else if (t.kind == TY_U8)   { r.ival = (uint8_t)iv;  r.ict = 0; }
+                else if (t.kind == TY_I16)  { r.ival = (int16_t)iv;  r.ict = 0; }
+                else if (t.kind == TY_U16)  { r.ival = (uint16_t)iv; r.ict = 0; }
+                else if (t.kind == TY_I32)  { r.ival = (int32_t)iv;  r.ict = 0; }
+                else if (t.kind == TY_U32)  { r.ival = (uint32_t)iv; r.ict = 1; }
+                else if (t.kind == TY_I64)  { r.ival = iv;           r.ict = 2; }
+                else if (t.kind == TY_U64 || t.kind == TY_PTR) { r.ival = iv; r.ict = 3; }
+                else if (t.kind == TY_ENUM) { r.ival = (t.size >= 8) ? iv : (int32_t)iv; r.ict = (t.size >= 8) ? 2 : 0; }
+                else                        { r.ival = iv;           r.ict = 2; }
+                return r;
+            }
+            ConstFloatVal v = eval_cond();
+            cur.match(TK_RPAREN);
+            return v;
+        }
+        if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_OFFSETOF ||
+            k == TK_BUILTIN_CONSTANT_P || k == TK_BUILTIN_TYPES_COMPAT ||
+            k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_EXPECT ||
+            k == TK_BUILTIN_BSWAP16 || k == TK_BUILTIN_BSWAP32 || k == TK_BUILTIN_BSWAP64 ||
+            k == TK_BUILTIN_CLZ || k == TK_BUILTIN_CLZLL ||
+            k == TK_BUILTIN_CTZ || k == TK_BUILTIN_CTZLL ||
+            k == TK_BUILTIN_POPCOUNT || k == TK_BUILTIN_POPCOUNTLL ||
+            k == TK_BUILTIN_FFS || k == TK_BUILTIN_FFSLL) {
+            ConstEval cev{cur, env, depth + 1, ltabs};
+            r.ival = cev.eval_primary();
+            r.ict  = cev.last_ct;
+            if (cev.failed) failed = true;
+            return r;
+        }
+        failed = true;
+        return r;
+    }
+
+    __device__ ConstFloatVal eval_unary() {
+        uint8_t k = cur.kind();
+        if (k == TK_PLUS)      { cur.pos++; return eval_unary(); }
+        if (k == TK_EXTENSION) { cur.pos++; return eval_unary(); }
+        if (k == TK_MINUS) {
+            cur.pos++;
+            ConstFloatVal v = eval_unary();
+            if (v.is_float) {
+                uint64_t b = (uint64_t)__double_as_longlong(v.fval) ^ 0x8000000000000000ULL;
+                v.fval = __longlong_as_double((long long)b);
+                v.ival = (int64_t)v.fval;
+            } else {
+                ConstEval::ce_apply_unary(31, v.ival, v.ict);
+            }
+            return v;
+        }
+        if (k == TK_TILDE) {
+            cur.pos++;
+            ConstFloatVal v = eval_unary();
+            if (v.is_float) { v.ival = (int64_t)v.fval; v.is_float = false; v.ict = 2; }
+            ConstEval::ce_apply_unary(32, v.ival, v.ict);
+            return v;
+        }
+        if (k == TK_BANG) {
+            cur.pos++;
+            ConstFloatVal v = eval_unary();
+            return { to_bool(v) ? 0 : 1, 0.0, 0, false };
+        }
+        return eval_primary();
+    }
+
+    __device__ ConstFloatVal eval_prec(int min_prec) {
+        ConstFloatVal lhs = eval_unary();
+        while (cur.pos < cur.end) {
+            uint8_t op = cur.kind();
+            int prec = 0;
+            uint8_t bop = 0;
+            switch (op) {
+                case TK_STAR:    prec = 10; bop = 2;  break;
+                case TK_SLASH:   prec = 10; bop = 3;  break;
+                case TK_PERCENT: prec = 10; bop = 4;  break;
+                case TK_PLUS:    prec = 9;  bop = 5;  break;
+                case TK_MINUS:   prec = 9;  bop = 6;  break;
+                case TK_SHL:     prec = 8;  bop = 7;  break;
+                case TK_SHR:     prec = 8;  bop = 8;  break;
+                case TK_LT:      prec = 7;  bop = 9;  break;
+                case TK_LE:      prec = 7;  bop = 10; break;
+                case TK_GT:      prec = 7;  bop = 11; break;
+                case TK_GE:      prec = 7;  bop = 12; break;
+                case TK_EQ:      prec = 6;  bop = 13; break;
+                case TK_NE:      prec = 6;  bop = 14; break;
+                case TK_AMP:     prec = 5;  bop = 15; break;
+                case TK_CARET:   prec = 4;  bop = 16; break;
+                case TK_PIPE:    prec = 3;  bop = 17; break;
+                case TK_LAND:    prec = 2;  bop = 18; break;
+                case TK_LOR:     prec = 1;  bop = 19; break;
+                default: prec = 0; break;
+            }
+            if (prec == 0 || prec < min_prec) break;
+            cur.pos++;
+            ConstFloatVal rhs = eval_prec(prec + 1);
+            if (bop == 18) { // &&
+                lhs = { (to_bool(lhs) && to_bool(rhs)) ? 1 : 0, 0.0, 0, false };
+                continue;
+            }
+            if (bop == 19) { // ||
+                lhs = { (to_bool(lhs) || to_bool(rhs)) ? 1 : 0, 0.0, 0, false };
+                continue;
+            }
+            if ((lhs.is_float || rhs.is_float) &&
+                (bop == 2 || bop == 3 || bop == 5 || bop == 6 || (bop >= 9 && bop <= 14))) {
+                double dl = to_double(lhs);
+                double dr = to_double(rhs);
+                if (bop >= 9 && bop <= 14) {
+                    bool cmp = false;
+                    switch (bop) {
+                        case 9:  cmp = (dl <  dr); break;
+                        case 10: cmp = (dl <= dr); break;
+                        case 11: cmp = (dl >  dr); break;
+                        case 12: cmp = (dl >= dr); break;
+                        case 13: cmp = (dl == dr); break;
+                        case 14: cmp = (dl != dr); break;
+                    }
+                    lhs = { cmp ? 1 : 0, 0.0, 0, false };
+                } else {
+                    double drs = 0.0;
+                    switch (bop) {
+                        case 2: drs = dl * dr; break;
+                        case 3: drs = dl / dr; break;
+                        case 5: drs = dl + dr; break;
+                        case 6: drs = dl - dr; break;
+                    }
+                    lhs = { (int64_t)drs, drs, 2, true };
+                }
+            } else {
+                if (lhs.is_float) { lhs.ival = (int64_t)lhs.fval; lhs.is_float = false; lhs.ict = 2; }
+                if (rhs.is_float) { rhs.ival = (int64_t)rhs.fval; rhs.is_float = false; rhs.ict = 2; }
+                ConstEval::ce_apply_binary(bop, lhs.ival, lhs.ict, rhs.ival, rhs.ict);
+            }
+        }
+        return lhs;
+    }
+
+    __device__ ConstFloatVal eval_cond() {
+        ConstFloatVal c = eval_prec(1);
+        if (!cur.match(TK_QUEST)) return c;
+        if (to_bool(c)) {
+            ConstFloatVal t = c;
+            if (cur.kind() != TK_COLON) {
+                depth++;
+                t = (depth <= 40) ? eval_cond() : ConstFloatVal{0, 0.0, 0, false};
+                depth--;
+            }
+            if (cur.match(TK_COLON)) skip_ternary_tokens(false);
+            return t;
+        } else {
+            if (cur.kind() != TK_COLON) skip_ternary_tokens(true);
+            if (!cur.match(TK_COLON)) return {0, 0.0, 0, false};
+            depth++;
+            ConstFloatVal f = (depth <= 40) ? eval_cond() : ConstFloatVal{0, 0.0, 0, false};
+            depth--;
+            return f;
+        }
+    }
+};
+
+static __device__ __noinline__ ConstFloatVal eval_const_float_expr(
+    TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
+{
+    ConstFloatEval ev{cur, env, depth + 1, ltabs};
     return ev.eval_cond();
 }
 

@@ -83,6 +83,11 @@ void launch_decl_deferred_funcs_lazy(
     const uint32_t* d_live_def_idx, uint32_t n_live_def, uint32_t max_deferred,
     TuEnv* d_envs, FuncJob* d_flat_raw, const uint32_t* d_foff);
 
+void launch_check_func_redecls(
+    uint32_t blocks,
+    TokenStreamSoA ts, DeferredFuncDecl* d_deferred,
+    uint32_t n_def, TuEnv* d_envs);
+
 void launch_expand_big_inits(
     TokenStreamSoA ts, DeferredGlobalInit* d_inits,
     uint32_t orig_n, uint32_t* d_init_cnt, uint32_t max_def_inits,

@@ -85,6 +85,12 @@ void print_usage(FILE* fp) {
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
+        "  -E, --dump-pp          Preprocess only and dump preprocessed source\n"
+        "  --dump-tokens          Run frontend and dump token stream + brace matching\n"
+        "  --dump-ir              Dump optimized per-function micro-op IR\n"
+        "  --verify               Enable frontend brace, IR, and ELF64 verification\n"
+        "  --verify-ir            Verify micro-op IR invariants\n"
+        "  --verify-elf           Verify emitted ELF64 object file invariants\n"
         "  -h, --help             Show this help message\n"
         "\n"
         "Advanced & daemon options:\n"
@@ -93,6 +99,7 @@ void print_usage(FILE* fp) {
         "  --client               Compile via resident daemon (or set GPUCC_DAEMON=1)\n"
         "  --daemon-stop          Stop running daemon\n"
         "  --daemon-sock <path>   Custom Unix socket path for daemon\n"
+        "  --timeout-ms <N>       Client socket timeout in ms (default: 30000, 0=none)\n"
     );
 }
 
@@ -102,7 +109,15 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
+        if (a == "--timeout-ms" && i + 1 < argc) { i++; continue; }
+        if (a.rfind("--timeout-ms=", 0) == 0) continue;
         if (a == "-c") { opt.compile_only = true; }
+        else if (a == "-E" || a == "--dump-pp") { opt.dump_pp = true; }
+        else if (a == "--dump-tokens") { opt.dump_tokens = true; }
+        else if (a == "--dump-ir") { opt.dump_ir = true; }
+        else if (a == "--verify-ir") { opt.verify_ir = true; }
+        else if (a == "--verify-elf") { opt.verify_elf = true; }
+        else if (a == "--verify") { opt.verify_ir = true; opt.verify_elf = true; opt.verify_braces = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -124,10 +139,64 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
-        else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
+        else if (a == "-fsyntax-only") { opt.compile_flags |= CF_SYNTAX_ONLY; }
+        else if (a == "-pedantic-errors") { opt.compile_flags |= CF_PEDANTIC_ERRORS; }
+        else if (a == "-Werror") { opt.compile_flags |= CF_WERROR; }
+        else if (a == "-Wno-error") { opt.compile_flags &= ~CF_WERROR; }
+        else if (a == "-ansi" ||
+                 a == "-std=c89" || a == "-std=c90" ||
+                 a == "-std=iso9899:1990" || a == "-std=iso9899:199409") {
+            opt.compile_flags = (opt.compile_flags & ~CF_STD_MASK) | CF_STRICT_C99 | CF_STD_C89;
+            opt.is_c11 = false;
+        }
+        else if (a == "-std=gnu89" || a == "-std=gnu90") {
+            opt.compile_flags = (opt.compile_flags & ~(CF_STD_MASK | CF_STRICT_C99)) | CF_STD_C89;
+            opt.is_c11 = false;
+        }
+        else if (a == "-std=c99" || a == "-std=iso9899:1999") {
+            opt.compile_flags = (opt.compile_flags & ~CF_STD_MASK) | CF_STRICT_C99;
+            opt.is_c11 = false;
+        }
+        else if (a == "-std=gnu99") {
+            opt.compile_flags &= ~(CF_STD_MASK | CF_STRICT_C99);
+            opt.is_c11 = false;
+        }
+        else if (a == "-std=c11" || a == "-std=iso9899:2011") {
+            opt.compile_flags = (opt.compile_flags & ~CF_STD_MASK) | CF_STRICT_C99 | CF_STD_C11;
+            opt.is_c11 = true;
+        }
+        else if (a == "-std=gnu11") {
+            opt.compile_flags = (opt.compile_flags & ~(CF_STD_MASK | CF_STRICT_C99)) | CF_STD_C11;
+            opt.is_c11 = true;
+        }
+        else if (a == "-std=c17" || a == "-std=c18" ||
+                 a == "-std=iso9899:2017" || a == "-std=iso9899:2018") {
+            opt.compile_flags = (opt.compile_flags & ~CF_STD_MASK) | CF_STRICT_C99 | CF_STD_C17;
+            opt.is_c11 = true;
+        }
+        else if (a == "-std=gnu17" || a == "-std=gnu18") {
+            opt.compile_flags = (opt.compile_flags & ~(CF_STD_MASK | CF_STRICT_C99)) | CF_STD_C17;
+            opt.is_c11 = true;
+        }
+        else if (a == "-std=c23" || a == "-std=c2x" || a == "-std=iso9899:2024") {
+            opt.compile_flags = (opt.compile_flags & ~CF_STD_MASK) | CF_STRICT_C99 | CF_STD_C23;
+            opt.is_c11 = true;
+        }
+        else if (a == "-std=gnu23" || a == "-std=gnu2x") {
+            opt.compile_flags = (opt.compile_flags & ~(CF_STD_MASK | CF_STRICT_C99)) | CF_STD_C23;
+            opt.is_c11 = true;
+        }
+        else if (a.rfind("-std=gnu", 0) == 0) {
+            opt.compile_flags = (opt.compile_flags & ~(CF_STD_MASK | CF_STRICT_C99)) | CF_STD_C17;
+            opt.is_c11 = true;
+        }
+        else if (a == "-pthread") {
+            opt.link_flags.push_back(a);
+            opt.defines.push_back("_REENTRANT=1");
+        }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
-                 a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
+                 a == "-static" || a == "-shared" || a == "-rdynamic") {
             opt.link_flags.push_back(a);
         }
         else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }

@@ -19,7 +19,7 @@ __device__ __forceinline__ uint8_t pp_vfs_dfa_state_at(
     uint32_t cid = g_off >> 8;
     uint8_t st = d_chunk_st[cid];
     uint32_t base = cid << 8;
-    for (uint32_t p = base; p < g_off; p++) st = dfa_apply(dfa_char_trans((unsigned char)data[p]), st);
+    for (uint32_t p = base; p < g_off; p++) st = dfa_apply(pp_dfa_trans_at(data, p, (unsigned char)data[p]), st);
     return st;
 }
 
@@ -179,15 +179,17 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
             p++; continue;
         }
         if (in_str || in_chr) {
+            uint32_t qspl = pp_line_splice_len(s, p, len);
+            if (qspl) { lines_since_cur++; p += qspl; continue; }
             if (ch == '\\' && p + 1 < len) {
-                if (s[p + 1] == '\n') lines_since_cur++;
                 p += 2; continue;
             }
             if (ch == '\n') lines_since_cur++;
             if ((in_str && ch == '"') || (in_chr && ch == '\'')) { in_str = false; in_chr = false; }
             p++; continue;
         }
-        if (ch == '\\' && p + 1 < len && s[p + 1] == '\n') { lines_since_cur++; p += 2; continue; }
+        uint32_t spl = pp_line_splice_len(s, p, len);
+        if (spl) { lines_since_cur++; p += spl; continue; }
         if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p += 2; continue; }
         if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p += 2; continue; }
         if (ch == '"') { in_str = true; last_non_ws = '"'; p++; continue; }
@@ -404,10 +406,10 @@ __global__ void k_vfs_giant_tile_scan(
     while (p < e_t) {
         unsigned char ch = (unsigned char)data[p];
         if (st == S_CODE) {
-            if (ch == '/' || ch == '\\') { my_raw = false; st = dfa_apply(dfa_char_trans(ch), st); p++; continue; }
+            if (ch == '/' || ch == '\\') { my_raw = false; st = dfa_apply(pp_dfa_trans_at(data, p, ch), st); p++; continue; }
             if (ch == '(') { uo++; p++; continue; }
             if (ch == ')') { if (uo > 0) uo--; else uc++; p++; continue; }
-            if (ch == '"' || ch == '\'') { st = dfa_apply(dfa_char_trans(ch), st); p++; continue; }
+            if (ch == '"' || ch == '\'') { st = dfa_apply(pp_dfa_trans_at(data, p, ch), st); p++; continue; }
             if ((my_raw || !my_heavy) && is_ident_start_ch(ch)) {
                 uint64_t h = 14695981039346656037ULL;
                 h ^= ch; h *= 1099511628211ULL;
@@ -425,7 +427,7 @@ __global__ void k_vfs_giant_tile_scan(
             p++; continue;
         }
         if (ch == '\\' && p + 1u < e_t && data[p + 1u] == '\n') my_raw = false;
-        st = dfa_apply(dfa_char_trans(ch), st);
+        st = dfa_apply(pp_dfa_trans_at(data, p, ch), st);
         p++;
     }
     s_uc[tid] = uc;
@@ -556,11 +558,11 @@ __global__ void k_vfs_giant_tile_split(
                 if (ch == '(') { uo++; p++; continue; }
                 if (ch == ')') { if (uo > 0) uo--; else uc++; p++; continue; }
                 if (ch == '/' || ch == '\\' || ch == '"' || ch == '\'') {
-                    st = dfa_apply(dfa_char_trans(ch), st);
+                    st = dfa_apply(pp_dfa_trans_at(data, p, ch), st);
                 }
                 p++; continue;
             }
-            st = dfa_apply(dfa_char_trans(ch), st);
+            st = dfa_apply(pp_dfa_trans_at(data, p, ch), st);
             p++;
         }
     }
@@ -632,13 +634,13 @@ __global__ void k_vfs_giant_tile_split(
                 }
                 if (ch == '/' || ch == '\\' || ch == '"' || ch == '\'') {
                     if (ch != '/' && ch != '\\') last_non_ws = (char)ch;
-                    st = dfa_apply(dfa_char_trans(ch), st);
+                    st = dfa_apply(pp_dfa_trans_at(data, p, ch), st);
                     p++; continue;
                 }
                 if (ch != ' ' && ch != '\t' && ch != '\r') last_non_ws = (char)ch;
                 p++; continue;
             }
-            st = dfa_apply(dfa_char_trans(ch), st);
+            st = dfa_apply(pp_dfa_trans_at(data, p, ch), st);
             p++;
         }
     }

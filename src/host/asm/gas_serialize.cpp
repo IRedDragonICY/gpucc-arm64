@@ -113,9 +113,20 @@ void emit_ir_func_body(
                         }
                     }
                 }
-                out.append("\tleave\n", 7);
+                if (o.aux > 16u) {
+                    out.append("\tmovq (%rbp), %rsp\n\tpopq %rbp\n", 30);
+                } else {
+                    out.append("\tleave\n", 7);
+                }
                 break;
             case IR_PROLOGUE_SUB_RSP:
+                if (o.aux > 16u) {
+                    out.append("\tmovq %rbp, %r11\n\tsubq $8, %rsp\n\tandq $-", 40);
+                    app_u64(out, o.aux);
+                    out.append(", %rsp\n\tmovq %r11, (%rsp)\n\tmovq %rsp, %rbp\n", 43);
+                } else if (o.r2 != 0u) {
+                    out.append("\tmovq %rbp, %r11\n", 17);
+                }
                 if (o.imm != 0) {
                     out.append("\tsubq $", 7); app_u64(out, (uint32_t)o.imm); out.append(", %rsp\n", 7);
                 }

@@ -10,9 +10,18 @@ struct DeferredFuncDecl {
     uint32_t sym_id;     // pre-allocated SymRec index in env.syms[]
     uint32_t job_slot;   // pre-allocated FuncJob index in my_jobs[] (UINT32_MAX if proto)
     uint8_t  is_def;
-    uint8_t  skip;
+    uint8_t  skip;       // 0 = active, 1 = skipped/superseded, 2 = check-only duplicate proto
     uint16_t quick_flags;
+    uint32_t prev_ref = UINT32_MAX; // UINT32_MAX = none; bit31=1: old_didx, bit31=0: old_tid; bits 29..30: old_pflags
 };
+
+__host__ __device__ inline uint32_t encode_func_prev_ref(uint32_t old_tid, uint32_t old_didx, uint8_t old_sym_flags) {
+    uint32_t pf = (uint32_t)(old_sym_flags & 3u);
+    if (old_tid == UINT32_MAX) {
+        return 0x80000000u | (pf << 29) | (old_didx & 0x1FFFFFFFu);
+    }
+    return (pf << 29) | (old_tid & 0x1FFFFFFFu);
+}
 
 struct DeferredStructDef {
     uint32_t tu_id;
@@ -139,4 +148,6 @@ struct LocalTypedefEntry {
     uint32_t off;
     uint32_t len;
     uint32_t type_id;
+    uint8_t  const_mask = 0;
+    uint8_t  pad[3] = {0, 0, 0};
 };

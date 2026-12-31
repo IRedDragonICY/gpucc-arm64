@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include "diag.hpp"
 #include <vector>
 #include <string>
 #include <functional>
@@ -59,13 +60,16 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr,
+    const GpuDiagArena* diag = nullptr,
+    uint32_t compile_flags = 0);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
-    double& out_ms);
+    double& out_ms,
+    uint32_t compile_flags = 0);
 
 void gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,
@@ -82,6 +86,16 @@ void gpu_build_multi_pch(
 
 void gpu_release_multi_pch(GpuPchContext& pch);
 
+struct BackendOpts {
+    bool         dump_ir       = false;
+    bool         skip_elf      = false;
+    bool         verify_ir     = false;
+    bool         verify_elf    = false;
+    bool         verify_failed = false;
+    bool         has_errors    = false;
+    GpuDiagArena diag{};
+};
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -89,4 +103,5 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint32_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr,
+    BackendOpts* bopt = nullptr);

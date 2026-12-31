@@ -1,0 +1,502 @@
+[
+  {
+    "case": "case_01",
+    "seed": 1001,
+    "categories": [
+      "small_struct"
+    ],
+    "description": "Small structs (INTEGER, SSE, mixed INTEGER+SSE) variant 1",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3"
+    ]
+  },
+  {
+    "case": "case_02",
+    "seed": 1002,
+    "categories": [
+      "small_struct"
+    ],
+    "description": "Small structs (INTEGER, SSE, mixed INTEGER+SSE) variant 2",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3"
+    ]
+  },
+  {
+    "case": "case_03",
+    "seed": 1003,
+    "categories": [
+      "small_struct"
+    ],
+    "description": "Small structs (INTEGER, SSE, mixed INTEGER+SSE) variant 3",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3"
+    ]
+  },
+  {
+    "case": "case_04",
+    "seed": 1004,
+    "categories": [
+      "small_struct"
+    ],
+    "description": "Small structs (INTEGER, SSE, mixed INTEGER+SSE) variant 4",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3"
+    ]
+  },
+  {
+    "case": "case_05",
+    "seed": 1005,
+    "categories": [
+      "small_struct"
+    ],
+    "description": "Small structs (INTEGER, SSE, mixed INTEGER+SSE) variant 5",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3"
+    ]
+  },
+  {
+    "case": "case_06",
+    "seed": 1006,
+    "categories": [
+      "small_struct"
+    ],
+    "description": "Small structs (INTEGER, SSE, mixed INTEGER+SSE) variant 6",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3"
+    ]
+  },
+  {
+    "case": "case_07",
+    "seed": 2001,
+    "categories": [
+      "large_struct"
+    ],
+    "description": "Large MEMORY structs (17..64B) with hidden sret pointer in RDI v1",
+    "functions": [
+      "abi_large_0",
+      "abi_large_1"
+    ]
+  },
+  {
+    "case": "case_08",
+    "seed": 2002,
+    "categories": [
+      "large_struct"
+    ],
+    "description": "Large MEMORY structs (17..64B) with hidden sret pointer in RDI v2",
+    "functions": [
+      "abi_large_0",
+      "abi_large_1"
+    ]
+  },
+  {
+    "case": "case_09",
+    "seed": 2003,
+    "categories": [
+      "large_struct"
+    ],
+    "description": "Large MEMORY structs (17..64B) with hidden sret pointer in RDI v3",
+    "functions": [
+      "abi_large_0",
+      "abi_large_1"
+    ]
+  },
+  {
+    "case": "case_10",
+    "seed": 2004,
+    "categories": [
+      "large_struct"
+    ],
+    "description": "Large MEMORY structs (17..64B) with hidden sret pointer in RDI v4",
+    "functions": [
+      "abi_large_0",
+      "abi_large_1"
+    ]
+  },
+  {
+    "case": "case_11",
+    "seed": 2005,
+    "categories": [
+      "large_struct"
+    ],
+    "description": "Large MEMORY structs (17..64B) with hidden sret pointer in RDI v5",
+    "functions": [
+      "abi_large_0",
+      "abi_large_1"
+    ]
+  },
+  {
+    "case": "case_12",
+    "seed": 3001,
+    "categories": [
+      "bitfield"
+    ],
+    "description": "Signed/unsigned bitfields (1..31b, :0 align, straddle) v1",
+    "functions": [
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2"
+    ]
+  },
+  {
+    "case": "case_13",
+    "seed": 3002,
+    "categories": [
+      "bitfield"
+    ],
+    "description": "Signed/unsigned bitfields (1..31b, :0 align, straddle) v2",
+    "functions": [
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2"
+    ]
+  },
+  {
+    "case": "case_14",
+    "seed": 3003,
+    "categories": [
+      "bitfield"
+    ],
+    "description": "Signed/unsigned bitfields (1..31b, :0 align, straddle) v3",
+    "functions": [
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2"
+    ]
+  },
+  {
+    "case": "case_15",
+    "seed": 3004,
+    "categories": [
+      "bitfield"
+    ],
+    "description": "Signed/unsigned bitfields (1..31b, :0 align, straddle) v4",
+    "functions": [
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2"
+    ]
+  },
+  {
+    "case": "case_16",
+    "seed": 3005,
+    "categories": [
+      "bitfield"
+    ],
+    "description": "Signed/unsigned bitfields (1..31b, :0 align, straddle) v5",
+    "functions": [
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2"
+    ]
+  },
+  {
+    "case": "case_17",
+    "seed": 4001,
+    "categories": [
+      "deep_spill"
+    ],
+    "description": "Deep spill (>6 GP, >8 XMM, 5-GP/7-XMM 16B struct boundary) v1",
+    "functions": [
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand"
+    ]
+  },
+  {
+    "case": "case_18",
+    "seed": 4002,
+    "categories": [
+      "deep_spill"
+    ],
+    "description": "Deep spill (>6 GP, >8 XMM, 5-GP/7-XMM 16B struct boundary) v2",
+    "functions": [
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand"
+    ]
+  },
+  {
+    "case": "case_19",
+    "seed": 4003,
+    "categories": [
+      "deep_spill"
+    ],
+    "description": "Deep spill (>6 GP, >8 XMM, 5-GP/7-XMM 16B struct boundary) v3",
+    "functions": [
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand"
+    ]
+  },
+  {
+    "case": "case_20",
+    "seed": 4004,
+    "categories": [
+      "deep_spill"
+    ],
+    "description": "Deep spill (>6 GP, >8 XMM, 5-GP/7-XMM 16B struct boundary) v4",
+    "functions": [
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand"
+    ]
+  },
+  {
+    "case": "case_21",
+    "seed": 4005,
+    "categories": [
+      "deep_spill"
+    ],
+    "description": "Deep spill (>6 GP, >8 XMM, 5-GP/7-XMM 16B struct boundary) v5",
+    "functions": [
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand"
+    ]
+  },
+  {
+    "case": "case_22",
+    "seed": 5001,
+    "categories": [
+      "variadic"
+    ],
+    "description": "Variadic va_list/va_copy overflowing GP & FP reg save areas v1",
+    "functions": [
+      "abi_variadic_mix"
+    ]
+  },
+  {
+    "case": "case_23",
+    "seed": 5002,
+    "categories": [
+      "variadic"
+    ],
+    "description": "Variadic va_list/va_copy overflowing GP & FP reg save areas v2",
+    "functions": [
+      "abi_variadic_mix"
+    ]
+  },
+  {
+    "case": "case_24",
+    "seed": 5003,
+    "categories": [
+      "variadic"
+    ],
+    "description": "Variadic va_list/va_copy overflowing GP & FP reg save areas v3",
+    "functions": [
+      "abi_variadic_mix"
+    ]
+  },
+  {
+    "case": "case_25",
+    "seed": 5004,
+    "categories": [
+      "variadic"
+    ],
+    "description": "Variadic va_list/va_copy overflowing GP & FP reg save areas v4",
+    "functions": [
+      "abi_variadic_mix"
+    ]
+  },
+  {
+    "case": "case_26",
+    "seed": 6001,
+    "categories": [
+      "callback"
+    ],
+    "description": "Cross-ABI function pointer callbacks (mixed & large structs) v1",
+    "functions": [
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_27",
+    "seed": 6002,
+    "categories": [
+      "callback"
+    ],
+    "description": "Cross-ABI function pointer callbacks (mixed & large structs) v2",
+    "functions": [
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_28",
+    "seed": 6003,
+    "categories": [
+      "callback"
+    ],
+    "description": "Cross-ABI function pointer callbacks (mixed & large structs) v3",
+    "functions": [
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_29",
+    "seed": 6004,
+    "categories": [
+      "callback"
+    ],
+    "description": "Cross-ABI function pointer callbacks (mixed & large structs) v4",
+    "functions": [
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_30",
+    "seed": 7001,
+    "categories": [
+      "small_struct",
+      "large_struct",
+      "bitfield",
+      "deep_spill",
+      "variadic",
+      "callback"
+    ],
+    "description": "Full combined SysV ABI torture v1",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3",
+      "abi_large_0",
+      "abi_large_1",
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2",
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand",
+      "abi_variadic_mix",
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_31",
+    "seed": 7002,
+    "categories": [
+      "small_struct",
+      "large_struct",
+      "bitfield",
+      "deep_spill",
+      "variadic",
+      "callback"
+    ],
+    "description": "Full combined SysV ABI torture v2",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3",
+      "abi_large_0",
+      "abi_large_1",
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2",
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand",
+      "abi_variadic_mix",
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_32",
+    "seed": 7003,
+    "categories": [
+      "small_struct",
+      "large_struct",
+      "bitfield",
+      "deep_spill",
+      "variadic",
+      "callback"
+    ],
+    "description": "Full combined SysV ABI torture v3",
+    "functions": [
+      "abi_small_0",
+      "abi_small_1",
+      "abi_small_2",
+      "abi_small_3",
+      "abi_large_0",
+      "abi_large_1",
+      "abi_bitfield_0",
+      "abi_bitfield_1",
+      "abi_bitfield_2",
+      "abi_deep_spill_all",
+      "abi_deep_spill_rand",
+      "abi_variadic_mix",
+      "abi_callback_dispatch"
+    ]
+  },
+  {
+    "case": "case_33",
+    "seed": 8001,
+    "std": "c11",
+    "categories": [
+      "c11_alignas"
+    ],
+    "description": "C11 _Alignas(16) and _Alignas(32) over-aligned struct fields & stack/sret ABI",
+    "functions": [
+      "abi_align16_reg",
+      "abi_align16_sret_spill",
+      "abi_align32_sret_spill"
+    ]
+  },
+  {
+    "case": "case_34",
+    "seed": 8002,
+    "std": "c11",
+    "categories": [
+      "c11_anon_struct_union"
+    ],
+    "description": "C11 nested anonymous structs & unions + bitfields mixed INTEGER/SSE/MEMORY ABI",
+    "functions": [
+      "abi_anon_int_sse",
+      "abi_anon_sse_int",
+      "abi_anon_large_mem"
+    ]
+  },
+  {
+    "case": "case_35",
+    "seed": 8003,
+    "std": "c2x",
+    "categories": [
+      "c23_fixed_enum"
+    ],
+    "description": "C23 fixed-underlying-type enums (1B/2B/8B signed & unsigned) in regs, stack, structs & RAX",
+    "functions": [
+      "abi_enum_ret_e8",
+      "abi_enum_ret_e16",
+      "abi_enum_ret_e64",
+      "abi_enum_pack8",
+      "abi_enum_mix16"
+    ]
+  },
+  {
+    "case": "case_36",
+    "seed": 8004,
+    "std": "c2x",
+    "categories": [
+      "c11_c23_atomic_bool_nullptr"
+    ],
+    "description": "C11/C23 cross-TU _Atomic scalars & 8-byte _Atomic(struct), bool, and nullptr_t ABI",
+    "functions": [
+      "abi_atomic_init_callee_globals",
+      "abi_bool_nullptr_spill",
+      "abi_nullptr_envelope",
+      "abi_atomic_cross_xchg"
+    ]
+  }
+]

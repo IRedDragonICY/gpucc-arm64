@@ -80,9 +80,12 @@ __device__ __noinline__ void run_pp_skeleton_one(
     uint32_t* d_p1_prof = nullptr,
     PpP1HdrCache p1h = {},
     int64_t* s_if_vals = nullptr,
-    PpIfFbCache iffb = {})
+    PpIfFbCache iffb = {},
+    PpMacroPushEntry* push_stk = nullptr)
 {
     uint32_t nchunks = 0;
+    int      push_sp = 0;
+    static constexpr int PP_MAX_PUSH_MACRO = 64;
     uint64_t t_tu0 = d_p1_prof ? clock64() : 0ULL;
     uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0, t_if_fb = 0;
     uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0, n_if_dir = 0, n_if_fb = 0;
@@ -148,8 +151,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
         uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
         bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-        if (is_hdr && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
-        emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
+        if (is_hdr && fr.vfile_id < 0 && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+        int32_t chunk_fid = (fr.vfile_id >= 0) ? -(fr.vfile_id + 2) : fr.file_id;
+        emit_chunk(chunk_fid, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
     };
 
     int inc_sp = 0;
@@ -320,7 +324,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     if (verify_p1_deps(meta)) {
                         if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
                         if (meta.act_cnt > 0) {
-                            inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt};
+                            inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
                         }
                         return;
                     }
@@ -345,7 +349,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     }
                 }
             }
-            inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u};
+            inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u, 0, -1, (uint32_t)if_sp};
         }
     };
 
@@ -363,6 +367,40 @@ __device__ __noinline__ void run_pp_skeleton_one(
         }
         push_file(root_fid);
     }
+
+    auto emit_pp_err = [&](const PpIncFrame& ef, uint32_t g_off, uint32_t line_ov, const char* msg) {
+        if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+        if (is_template_build || !sh.diag.d_recs) return;
+        int32_t rfid = (ef.vfile_id >= 0) ? -(ef.vfile_id + 2) : ef.file_id;
+        diag_emit_raw(sh.diag.d_recs, sh.diag.d_cnt, sh.diag.cap, tu, DIAG_ERROR, DSTG_PP_RAW,
+                      rfid, g_off, 1u, (ef.line_bias != 0) ? line_ov : 0u, 0u, msg);
+    };
+    auto emit_pp_diag_slice = [&](const PpIncFrame& ef, uint32_t g_off, uint32_t line_ov,
+                                  uint8_t sev, const char* pfx, const char* sp, uint32_t sl, const char* sfx) {
+        if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+        if (is_template_build || !sh.diag.d_recs) return;
+        int32_t idx = diag_alloc_slot(sh.diag.d_recs, sh.diag.d_cnt, sh.diag.cap);
+        if (idx < 0) return;
+        GpuDiagRec& r = sh.diag.d_recs[idx];
+        r.tu_id         = tu;
+        r.raw_file_id   = (ef.vfile_id >= 0) ? -(ef.vfile_id + 2) : ef.file_id;
+        r.byte_off      = g_off;
+        r.tok_len       = 1u;
+        r.line_override = (ef.line_bias != 0) ? line_ov : 0u;
+        r.col_override  = 0u;
+        r.severity      = sev;
+        r.stage         = DSTG_PP_RAW;
+        r.code          = 0;
+        uint32_t pos    = 0;
+        r.msg[0]        = '\0';
+        diag_buf_put_cstr(r.msg, sizeof(r.msg), pos, pfx);
+        diag_buf_put_slice(r.msg, sizeof(r.msg), pos, sp, sl, 96u);
+        diag_buf_put_cstr(r.msg, sizeof(r.msg), pos, sfx);
+    };
+    auto emit_pp_err_slice = [&](const PpIncFrame& ef, uint32_t g_off, uint32_t line_ov,
+                                 const char* pfx, const char* sp, uint32_t sl, const char* sfx) {
+        emit_pp_diag_slice(ef, g_off, line_ov, DIAG_ERROR, pfx, sp, sl, sfx);
+    };
 
     while (inc_sp > 0) {
         PpIncFrame& fr = inc_stk[inc_sp - 1];
@@ -458,11 +496,13 @@ __device__ __noinline__ void run_pp_skeleton_one(
         uint32_t rel_ls  = dir.global_start - fr.data_off;
         uint32_t rel_end = dir.global_end   - fr.data_off;
         if (rel_end > fr.len) rel_end = fr.len;
-        uint32_t line_start_no = (dir.global_nl - fr.base_nl) + 1;
-        uint32_t end_line_no   = (dir.end_global_nl - fr.base_nl) + 1;
+        uint32_t phys_start_no = (dir.global_nl - fr.base_nl) + 1u;
+        uint32_t phys_end_no   = (dir.end_global_nl - fr.base_nl) + 1u;
+        uint32_t line_start_no = (uint32_t)((int32_t)phys_start_no + fr.line_bias);
+        uint32_t end_line_no   = (uint32_t)((int32_t)phys_end_no   + fr.line_bias);
 
         uint8_t dk = dir.kind;
-        bool is_cond_dir = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
+        bool is_cond_dir = pp_is_cond_dir(dk);
 
         if (rel_ls > fr.pos) {
             uint64_t tg0 = d_p1_prof ? clock64() : 0ULL;
@@ -478,6 +518,17 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (dk == DIR_DEFINE) {
             uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
             if (dir.macro_def_id != UINT32_MAX) {
+                if (dir._pad[1] & DIR_ERR_DEFINE_BAD) {
+                    uint8_t ef = sh.defs[dir.macro_def_id].extra_flags;
+                    if (ef & VMDX_ERR_PASTE_EDGE) {
+                        emit_pp_err(fr, dir.global_hash, line_start_no,
+                                    "'##' cannot appear at either end of a macro expansion");
+                    }
+                    if (ef & VMDX_ERR_DUP_PARAM) {
+                        emit_pp_err(fr, dir.global_hash, line_start_no,
+                                    "duplicate macro parameter name");
+                    }
+                }
                 pp_install_macro_def(st, sh, dir.macro_def_id, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
@@ -555,8 +606,50 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 if (d_file_pure_guard[target]) st.pragma_once[word] |= bit; // promote pure guard to 1-bit!
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_child_inc = true;
                 push_file(target);
+            } else {
+                // Missing header in active #include directive
+                const char* hs = vfs.d_data + dir.arg_off;
+                uint32_t hl = dir.arg_len;
+                uint32_t k = 0;
+                while (k < hl && (hs[k] == ' ' || hs[k] == '\t')) k++;
+                const char* nm_p = hs + k;
+                uint32_t nm_l = (hl > k) ? (hl - k) : 0u;
+                if (k < hl && (hs[k] == '"' || hs[k] == '<')) {
+                    char clc = (hs[k] == '"') ? '"' : '>';
+                    uint32_t e = k + 1u;
+                    while (e < hl && hs[e] != clc && hs[e] != '\n') e++;
+                    nm_p = hs + k + 1u;
+                    nm_l = (e > k + 1u) ? (e - (k + 1u)) : 0u;
+                }
+                emit_pp_err_slice(fr, dir.global_hash, line_start_no, "'", nm_p, nm_l, "' file not found");
             }
             if (d_p1_prof) t_inc += clock64() - ti0;
+            continue;
+        }
+        if (dk == DIR_ERROR || dk == DIR_WARNING) {
+            const char* es = vfs.d_data + dir.arg_off;
+            uint32_t el = dir.arg_len;
+            uint32_t k = 0;
+            while (k < el && (es[k] == ' ' || es[k] == '\t')) k++;
+            // Trim trailing whitespace and trailing // comment outside quotes
+            uint32_t ee = k;
+            bool in_q = false;
+            for (uint32_t q = k; q < el; q++) {
+                char ch = es[q];
+                if (ch == '\n' || ch == '\r') break;
+                if (ch == '"' && (q == k || es[q - 1] != '\\')) in_q = !in_q;
+                if (!in_q && ch == '/' && q + 1 < el && es[q + 1] == '/') break;
+                ee = q + 1u;
+            }
+            while (ee > k && (es[ee - 1] == ' ' || es[ee - 1] == '\t')) ee--;
+            if (dk == DIR_ERROR) {
+                emit_pp_err_slice(fr, dir.global_hash, line_start_no, "#error ", es + k, ee - k, "");
+            } else {
+                bool as_err = ((sh.compile_flags & CF_WERROR) != 0u) ||
+                              (!cf_is_c23(sh.compile_flags) && ((sh.compile_flags & CF_PEDANTIC_ERRORS) != 0u));
+                emit_pp_diag_slice(fr, dir.global_hash, line_start_no,
+                                   as_err ? DIAG_ERROR : DIAG_WARNING, "#warning ", es + k, ee - k, "");
+            }
             continue;
         }
         if (dk == DIR_PRAGMA_ONCE) {
@@ -576,22 +669,128 @@ __device__ __noinline__ void run_pp_skeleton_one(
             }
             continue;
         }
-        if (dk == DIR_ENDIF) {
-            if (if_sp > 0) if_sp--;
+        if (dk == DIR_LINE) {
+            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+            if (dir.arg_len > 0) {
+                uint32_t sm = scr.mark(), cap = 0;
+                char* cl = scr.alloc(dir.arg_len + 32u, cap);
+                uint32_t cln = 0;
+                pp_strip_comments_and_splice(vfs.d_data + dir.arg_off, dir.arg_len, cl, cap, cln);
+                // Check if any identifier exists outside string literals -> C99 §6.10.4 macro expansion!
+                bool has_ident = false;
+                bool in_q = false;
+                for (uint32_t q = 0; q < cln; q++) {
+                    char ch = cl[q];
+                    if (ch == '"' && (q == 0 || cl[q - 1] != '\\')) in_q = !in_q;
+                    else if (!in_q && is_ident_start_ch((unsigned char)ch)) { has_ident = true; break; }
+                }
+                const char* ls_ptr = cl;
+                uint32_t ls_len = cln;
+                if (has_ident) {
+                    uint32_t ecap = 0;
+                    char* exp_ln = scr.alloc(512u, ecap);
+                    PpOutBuf ob{exp_ln, ecap > 0 ? (ecap - 1u) : 0u, 0, false};
+                    int32_t cur_cfid = (fr.vfile_id >= 0) ? -(fr.vfile_id + 2) : fr.file_id;
+                    PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, cur_cfid, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
+                    pp_expand_buffer<false>(ectx, line_start_no, cl, cln, ob, nullptr, 0, 0);
+                    ls_ptr = exp_ln;
+                    ls_len = (ob.len < ecap) ? ob.len : (ecap > 0 ? ecap - 1u : 0u);
+                }
+                uint32_t k = 0;
+                while (k < ls_len && is_space_ch((unsigned char)ls_ptr[k])) k++;
+                if (k < ls_len && is_digit_ch((unsigned char)ls_ptr[k])) {
+                    uint32_t new_line = 0;
+                    while (k < ls_len && is_digit_ch((unsigned char)ls_ptr[k])) {
+                        new_line = new_line * 10u + (uint32_t)(ls_ptr[k++] - '0');
+                    }
+                    fr.line_bias = (int32_t)new_line - (int32_t)phys_end_no;
+                    fr.line = new_line;
+                    while (k < ls_len && is_space_ch((unsigned char)ls_ptr[k])) k++;
+                    if (k < ls_len && ls_ptr[k] == '"' && sh.vfiles && sh.vfile_text && sh.vfile_bumps) {
+                        uint32_t fs = ++k;
+                        while (k < ls_len && ls_ptr[k] != '"') {
+                            if (ls_ptr[k] == '\\' && k + 1u < ls_len) k += 2u;
+                            else k++;
+                        }
+                        if (k < ls_len) {
+                            uint32_t flen = k - fs;
+                            uint32_t vid  = atomicAdd(sh.vfile_bumps + 0, 1u);
+                            uint32_t toff = atomicAdd(sh.vfile_bumps + 1, flen + 1u);
+                            if (vid < sh.vfile_cap && toff + flen + 1u <= sh.vfile_text_cap) {
+                                for (uint32_t q = 0; q < flen; q++) sh.vfile_text[toff + q] = ls_ptr[fs + q];
+                                sh.vfile_text[toff + flen] = '\0';
+                                sh.vfiles[vid] = {toff, flen};
+                                fr.vfile_id = (int32_t)vid;
+                            }
+                        }
+                    }
+                }
+                scr.restore(sm);
+            }
             continue;
         }
-        if (dk == DIR_ELIF || dk == DIR_ELIF_0 || dk == DIR_ELIF_1 || dk == DIR_ELSE) {
+        if (dk == DIR_PRAGMA_PUSH_MACRO) {
+            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+            if (push_stk && dir.arg_len > 0 && push_sp < PP_MAX_PUSH_MACRO) {
+                int32_t mid = pp_bc_lookup_global(st, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
+                uint32_t saved_def_id = (mid >= 0) ? st.macros[mid].def_id : UINT32_MAX;
+                push_stk[push_sp++] = {dir.arg_hash, saved_def_id, dir.arg_len};
+            }
+            continue;
+        }
+        if (dk == DIR_PRAGMA_POP_MACRO) {
+            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+            if (push_stk && dir.arg_len > 0) {
+                for (int idx = push_sp - 1; idx >= 0; idx--) {
+                    if (push_stk[idx].name_hash == dir.arg_hash && push_stk[idx].name_len == dir.arg_len) {
+                        uint32_t saved_def_id = push_stk[idx].def_id;
+                        for (int q = idx; q + 1 < push_sp; q++) push_stk[q] = push_stk[q + 1];
+                        push_sp--;
+                        if (saved_def_id == UINT32_MAX) {
+                            pp_undef_macro(st, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
+                        } else {
+                            pp_install_macro_def(st, sh, saved_def_id, dir.arg_hash);
+                        }
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (dk == DIR_ENDIF) {
+            if (if_sp > (int)fr.entry_if_sp) {
+                if_sp--;
+            } else {
+                emit_pp_err(fr, dir.global_hash, line_start_no, "#endif without #if");
+            }
+            continue;
+        }
+        if (dk == DIR_ELIF || dk == DIR_ELIF_0 || dk == DIR_ELIF_1 || dk == DIR_ELIFDEF || dk == DIR_ELIFNDEF || dk == DIR_ELSE) {
             // We were executing the TAKEN branch! Jump O(1) directly past matching #endif!
-            if (if_sp > 0) {
+            if (if_sp > (int)fr.entry_if_sp) {
+                if ((dk == DIR_ELIFDEF || dk == DIR_ELIFNDEF) &&
+                    !cf_is_c23(sh.compile_flags) && (sh.compile_flags & CF_PEDANTIC_ERRORS)) {
+                    emit_pp_err(fr, dir.global_hash, line_start_no,
+                                (dk == DIR_ELIFDEF) ? "#elifdef is a C23 extension" : "#elifndef is a C23 extension");
+                }
                 uint32_t end_i = if_endif_stk[--if_sp];
                 if (end_i < fr.dir_end) {
                     const VfsDirEntry& ed = d_dirs[end_i];
                     uint32_t er = ed.global_end - fr.data_off;
                     if (er > fr.len) er = fr.len;
                     fr.pos = er;
-                    fr.line = (ed.end_global_nl - fr.base_nl) + 1;
+                    fr.line = (uint32_t)((int32_t)((ed.end_global_nl - fr.base_nl) + 1u) + fr.line_bias);
                     fr.dir_idx = end_i + 1;
+                } else {
+                    fr.pos = fr.len;
+                    fr.dir_idx = fr.dir_end;
                 }
+            } else {
+                const char* emsg = (dk == DIR_ELSE)     ? "#else without #if" :
+                                   (dk == DIR_ELIFDEF)  ? "#elifdef without #if" :
+                                   (dk == DIR_ELIFNDEF) ? "#elifndef without #if" :
+                                                          "#elif without #if";
+                emit_pp_err(fr, dir.global_hash, line_start_no, emsg);
             }
             continue;
         }
@@ -600,6 +799,28 @@ __device__ __noinline__ void run_pp_skeleton_one(
             // Evaluate branch chain iteratively with O(1) alt_dir_idx jumps when false!
             uint32_t b_idx = cur_did;
             uint32_t end_i = dir.endif_dir_idx;
+            if (end_i >= fr.dir_end) {
+                emit_pp_err(fr, dir.global_hash, line_start_no, "unterminated conditional directive");
+            }
+            if (dir._pad[1] & DIR_ERR_HAS_BAD_ELSE) {
+                uint32_t cx = dir.alt_dir_idx;
+                int cguard = 0;
+                while (cx > cur_did && cx < end_i && cx < fr.dir_end && cguard++ < 256) {
+                    const VfsDirEntry& cd = d_dirs[cx];
+                    uint32_t cline = (uint32_t)((int32_t)((cd.global_nl - fr.base_nl) + 1u) + fr.line_bias);
+                    if (cd._pad[1] & DIR_ERR_ELSE_AFTER_ELSE) {
+                        emit_pp_err(fr, cd.global_hash, cline, "#else after #else");
+                    } else if (cd._pad[1] & DIR_ERR_ELIF_AFTER_ELSE) {
+                        const char* emsg = (cd.kind == DIR_ELIFDEF)  ? "#elifdef after #else" :
+                                           (cd.kind == DIR_ELIFNDEF) ? "#elifndef after #else" :
+                                                                       "#elif after #else";
+                        emit_pp_err(fr, cd.global_hash, cline, emsg);
+                    }
+                    uint32_t nx = cd.alt_dir_idx;
+                    if (nx <= cx || nx >= end_i) break;
+                    cx = nx;
+                }
+            }
             bool taken = false;
             while (b_idx < end_i && b_idx < fr.dir_end) {
                 const VfsDirEntry& bd = d_dirs[b_idx];
@@ -609,21 +830,35 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     cond = true;
                 } else if (bk == DIR_IF_0 || bk == DIR_ELIF_0) {
                     cond = false;
-                } else if (bk == DIR_IFDEF || bk == DIR_IFNDEF) {
-                    int32_t mid = (bd.arg_len > 0)
-                                  ? pp_bc_lookup_global(st, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
-                    cond = (bk == DIR_IFDEF) ? (mid >= 0) : (mid < 0);
-                    if (rec_ok && inc_sp - 1 == rec_sp) {
-                        bool is_own_guard = (bk == DIR_IFNDEF && b_idx == d_fdir_start[rec_fid]);
-                        if (!is_own_guard) {
-                            if (rec_child_inc || rec_had_undef) {
-                                rec_ok = false;
-                            } else if (mid >= 0) {
-                                if (st.macros[mid].def_epoch <= rec_entry_epoch) {
-                                    rec_push_dep(bd.arg_hash, st.macros[mid].def_id);
+                } else if (bk == DIR_IFDEF || bk == DIR_IFNDEF || bk == DIR_ELIFDEF || bk == DIR_ELIFNDEF) {
+                    uint32_t bline = (uint32_t)((int32_t)((bd.global_nl - fr.base_nl) + 1u) + fr.line_bias);
+                    if ((bk == DIR_ELIFDEF || bk == DIR_ELIFNDEF) &&
+                        !cf_is_c23(sh.compile_flags) && (sh.compile_flags & CF_PEDANTIC_ERRORS)) {
+                        emit_pp_err(fr, bd.global_hash, bline,
+                                    (bk == DIR_ELIFDEF) ? "#elifdef is a C23 extension" : "#elifndef is a C23 extension");
+                    }
+                    if ((bk == DIR_ELIFDEF || bk == DIR_ELIFNDEF) && bd.arg_len == 0) {
+                        emit_pp_err(fr, bd.global_hash, bline,
+                                    (bk == DIR_ELIFDEF) ? "macro name missing after #elifdef" : "macro name missing after #elifndef");
+                        cond = false;
+                    } else {
+                        int32_t mid = (bd.arg_len > 0)
+                                      ? pp_bc_lookup_global(st, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
+                        bool is_def = (mid >= 0) ||
+                                      (bd.arg_len == 17u && dev_streq_cstr(vfs.d_data + bd.arg_off, 17u, "__has_c_attribute"));
+                        cond = (bk == DIR_IFDEF || bk == DIR_ELIFDEF) ? is_def : !is_def;
+                        if (rec_ok && inc_sp - 1 == rec_sp) {
+                            bool is_own_guard = (bk == DIR_IFNDEF && b_idx == d_fdir_start[rec_fid]);
+                            if (!is_own_guard) {
+                                if (rec_child_inc || rec_had_undef) {
+                                    rec_ok = false;
+                                } else if (mid >= 0) {
+                                    if (st.macros[mid].def_epoch <= rec_entry_epoch) {
+                                        rec_push_dep(bd.arg_hash, st.macros[mid].def_id);
+                                    }
+                                } else {
+                                    rec_push_dep(bd.arg_hash, UINT32_MAX);
                                 }
-                            } else {
-                                rec_push_dep(bd.arg_hash, UINT32_MAX);
                             }
                         }
                     }
@@ -685,10 +920,15 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     } else if (bd._pad[0] != 0) {
                         if (rec_this_if) rec_ok = false;
                         // Clean single-line #if/#elif (no comments, no \\\n): ZERO scr.alloc, ZERO pp_strip_comments_and_splice!
-                        int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
-                                                     vfs.d_data + bd.arg_off, bd.arg_len, scr, p_dc, p_fc, p_fk);
+                        bool if_syn_err = false;
+                        uint32_t bd_line = (uint32_t)((int32_t)((bd.global_nl - fr.base_nl) + 1u) + fr.line_bias);
+                        int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, bd_line,
+                                                     vfs.d_data + bd.arg_off, bd.arg_len, scr, p_dc, p_fc, p_fk, &if_syn_err);
                         cond = (ev != 0);
-                        if (!is_template_build && iffb.state) {
+                        if (if_syn_err) {
+                            emit_pp_err(fr, bd.global_hash, bd_line,
+                                        "invalid token in #if expression: expected expression");
+                        } else if (!is_template_build && iffb.state) {
                             bool already = false;
                             for (uint32_t w = 0; w < 2u; w++) {
                                 uint32_t sl = b_idx * 2u + w;
@@ -698,7 +938,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                 }
                             }
                             if (!already) {
-                                pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
+                                pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, bd_line,
                                                          vfs.d_data + bd.arg_off, bd.arg_len, scr, iffb, b_idx, ev);
                             }
                         }
@@ -717,9 +957,14 @@ __device__ __noinline__ void run_pp_skeleton_one(
                         char* cl = scr.alloc(rlen + 32, cap);
                         uint32_t cln = 0;
                         pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
-                        int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, p_dc, p_fc, p_fk);
+                        bool if_syn_err = false;
+                        uint32_t bd_line = (uint32_t)((int32_t)((bd.global_nl - fr.base_nl) + 1u) + fr.line_bias);
+                        int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, bd_line, cl, cln, scr, p_dc, p_fc, p_fk, &if_syn_err);
                         cond = (ev != 0);
-                        if (!is_template_build && iffb.state) {
+                        if (if_syn_err) {
+                            emit_pp_err(fr, bd.global_hash, bd_line,
+                                        "invalid token in #if expression: expected expression");
+                        } else if (!is_template_build && iffb.state) {
                             bool already = false;
                             for (uint32_t w = 0; w < 2u; w++) {
                                 uint32_t sl = b_idx * 2u + w;
@@ -729,7 +974,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                 }
                             }
                             if (!already) {
-                                pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, iffb, b_idx, ev);
+                                pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, bd_line, cl, cln, scr, iffb, b_idx, ev);
                             }
                         }
                         scr.restore(sm);
@@ -749,7 +994,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint32_t b_re = bd.global_end - fr.data_off;
                     if (b_re > fr.len) b_re = fr.len;
                     fr.pos = b_re;
-                    fr.line = (bd.end_global_nl - fr.base_nl) + 1;
+                    fr.line = (uint32_t)((int32_t)((bd.end_global_nl - fr.base_nl) + 1u) + fr.line_bias);
                     fr.dir_idx = b_idx + 1;
                     if (if_sp < (int)PP_MAX_IF_DEPTH) if_endif_stk[if_sp++] = end_i;
                     taken = true;
@@ -760,14 +1005,19 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 if (next_b <= b_idx || next_b >= end_i) break;
                 b_idx = next_b;
             }
-            if (!taken && end_i < fr.dir_end) {
-                // Entire #if..#endif block skipped in O(1)!
-                const VfsDirEntry& ed = d_dirs[end_i];
-                uint32_t er = ed.global_end - fr.data_off;
-                if (er > fr.len) er = fr.len;
-                fr.pos = er;
-                fr.line = (ed.end_global_nl - fr.base_nl) + 1;
-                fr.dir_idx = end_i + 1;
+            if (!taken) {
+                if (end_i < fr.dir_end) {
+                    // Entire #if..#endif block skipped in O(1)!
+                    const VfsDirEntry& ed = d_dirs[end_i];
+                    uint32_t er = ed.global_end - fr.data_off;
+                    if (er > fr.len) er = fr.len;
+                    fr.pos = er;
+                    fr.line = (uint32_t)((int32_t)((ed.end_global_nl - fr.base_nl) + 1u) + fr.line_bias);
+                    fr.dir_idx = end_i + 1;
+                } else {
+                    fr.pos = fr.len;
+                    fr.dir_idx = fr.dir_end;
+                }
             }
             if (d_p1_prof) t_if += clock64() - tif0;
             continue;
@@ -824,12 +1074,13 @@ __global__ void k_pp_build_template(
     __shared__ PpIncFrame inc_stk[PP_MAX_INC_DEPTH];
     __shared__ uint32_t   if_endif_stk[PP_MAX_IF_DEPTH];
     __shared__ int64_t    s_if_vals[16];
+    __shared__ PpMacroPushEntry s_push_stk[64];
     PpScratch scr{d_scr, 0, scr_sz};
     uint32_t nc = 0;
     run_pp_skeleton_one(0, -1, true, vfs, sh, d_tmpl_state[0], scr,
                         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_file_pure_guard,
                         d_predef_ids, num_predefs, d_tmpl_chunks, max_tmpl_chunks, nc,
-                        inc_stk, if_endif_stk, d_tmpl_fids, false, nullptr, {}, s_if_vals);
+                        inc_stk, if_endif_stk, d_tmpl_fids, false, nullptr, {}, s_if_vals, {}, s_push_stk);
     *d_tmpl_nchunks = nc;
 }
 
@@ -923,6 +1174,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     __shared__ int64_t              s_if_vals[16];
     __shared__ PpIncFrame           inc_stk[PP_MAX_INC_DEPTH];
     __shared__ uint32_t             if_endif_stk[PP_MAX_IF_DEPTH];
+    __shared__ PpMacroPushEntry     s_push_stk[64];
     __shared__ uint32_t             s_tu;
 
     uint32_t wid  = blockIdx.x;
@@ -969,7 +1221,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
                                 d_dirs, total_dirs, d_fdir_start, d_fdir_end, d_fbase_nl, d_file_pure_guard,
                                 nullptr, 0,
                                 d_chunks + (size_t)tu * max_chunks_per_tu, max_chunks_per_tu, nc,
-                                inc_stk, if_endif_stk, nullptr, skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb);
+                                inc_stk, if_endif_stk, nullptr, skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb, s_push_stk);
             d_tu_chunk_counts[tu]   = nc;
             d_states[tu].num_macros = lst.num_macros;
             d_states[tu].epoch      = lst.epoch;

@@ -25,12 +25,28 @@ __device__ __noinline__ void pp_expand_nr_segs(
     uint8_t     p_st[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint32_t s = 0; s < nseg; s++) {
         VfsNrSeg sg = segs[s];
-        if (sg.lit_len) out.puts(body + sg.lit_off, sg.lit_len);
+        if (sg.lit_len) {
+            if (s > 0u && out.len > 0 && out.len <= out.cap &&
+                pp_tokens_would_fuse((unsigned char)out.buf[out.len - 1], (unsigned char)body[sg.lit_off])) {
+                out.putc(' ');
+            }
+            out.puts(body + sg.lit_off, sg.lit_len);
+        }
         int pidx = sg.param_idx;
         if (pidx >= 0 && pidx < nargs) {
             if (pidx < 8 && p_st[pidx] == 1) {
-                if (p_len[pidx]) out.puts(p_ptr[pidx], p_len[pidx]);
+                if (p_len[pidx]) {
+                    if (out.len > 0 && out.len <= out.cap &&
+                        pp_tokens_would_fuse((unsigned char)out.buf[out.len - 1], (unsigned char)p_ptr[pidx][0])) {
+                        out.putc(' ');
+                    }
+                    out.puts(p_ptr[pidx], p_len[pidx]);
+                }
             } else if (pidx < 8 && p_st[pidx] == 2) {
+                if (p_len[pidx] && out.len > 0 && out.len <= out.cap &&
+                    pp_tokens_would_fuse((unsigned char)out.buf[out.len - 1], (unsigned char)out.buf[p_off[pidx]])) {
+                    out.putc(' ');
+                }
                 out.puts(out.buf + p_off[pidx], p_len[pidx]);
             } else {
                 const char* a = arg_buf + arg_off[pidx];
@@ -40,9 +56,17 @@ __device__ __noinline__ void pp_expand_nr_segs(
                 if (al == 0) {
                     if (pidx < 8) { p_ptr[pidx] = a; p_len[pidx] = 0; p_st[pidx] = 1; }
                 } else if (!pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
+                    if (out.len > 0 && out.len <= out.cap &&
+                        pp_tokens_would_fuse((unsigned char)out.buf[out.len - 1], (unsigned char)a[0])) {
+                        out.putc(' ');
+                    }
                     out.puts(a, al);
                     if (pidx < 8) { p_ptr[pidx] = a; p_len[pidx] = al; p_st[pidx] = 1; }
                 } else {
+                    if (out.len > 0 && out.len <= out.cap) {
+                        unsigned char prev_c = (unsigned char)out.buf[out.len - 1];
+                        if (!is_space_ch(prev_c) && prev_c != '(' && prev_c != ',' && prev_c != ';') out.putc(' ');
+                    }
                     uint32_t s0 = out.len;
                     pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
                     if (pidx < 8 && !out.overflow && out.len <= out.cap) {
@@ -134,7 +158,8 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 uint32_t j = i + 1;
                 if (is_1p) {
                     while (j < blen && is_ident_cont_ch((unsigned char)body[j])) j++;
-                    if (c == p0_fc && (j - i) == p0_len && (p0_len == 1u || dev_streq(p0_str, p0_len, body + i, p0_len))) {
+                    if (!(j < blen && pp_is_lit_prefix_for_quote(body + i, j - i, body[j])) &&
+                        c == p0_fc && (j - i) == p0_len && (p0_len == 1u || dev_streq(p0_str, p0_len, body + i, p0_len))) {
                         pidx = 0;
                     }
                 } else if (p_fchar_mask & (1ULL << (c & 63u))) {
@@ -143,9 +168,22 @@ __device__ __noinline__ void pp_substitute_and_expand(
                     while (j < blen && is_ident_cont_ch((unsigned char)body[j])) {
                         ih ^= (unsigned char)body[j++]; ih *= 1099511628211ULL;
                     }
-                    pidx = pp_find_param_idx(m, sh, body + i, j - i, ih);
+                    if (!(j < blen && pp_is_lit_prefix_for_quote(body + i, j - i, body[j]))) {
+                        pidx = pp_find_param_idx(m, sh, body + i, j - i, ih);
+                    }
                 } else {
                     while (j < blen && is_ident_cont_ch((unsigned char)body[j])) j++;
+                }
+                if (j < blen && pp_is_lit_prefix_for_quote(body + i, j - i, body[j])) {
+                    char q = body[j++];
+                    while (j < blen && body[j] != q) {
+                        if (body[j] == '\\' && j + 1 < blen) j += 2;
+                        else j++;
+                    }
+                    if (j < blen) j++;
+                    out.puts(body + i, j - i);
+                    i = j;
+                    continue;
                 }
                 if (pidx >= 0) {
                     if (pidx < nargs) {
@@ -209,8 +247,105 @@ __device__ __noinline__ void pp_substitute_and_expand(
             unsigned char fc = (unsigned char)sh.text[sh.params[m.param_start + k].off];
             p_fchar_mask |= (1ULL << (fc & 63u));
         }
-        if (m.is_variadic && !m.has_named_va) p_fchar_mask |= (1ULL << ('_' & 63u));
+        if (m.is_variadic) p_fchar_mask |= (1ULL << ('_' & 63u));
     }
+
+    int8_t va_opt_st = 0; // 0=unknown, 1=empty, 2=non-empty
+    auto check_va_nonempty = [&]() -> bool {
+        if (va_opt_st != 0) return (va_opt_st == 2);
+        int va_idx = m.num_params;
+        if (va_idx >= nargs) { va_opt_st = 1; return false; }
+        const char* vp = arg_buf + arg_off[va_idx];
+        uint32_t vl = arg_len[va_idx];
+        if (!pp_slice_has_tokens_ni(vp, vl)) { va_opt_st = 1; return false; }
+        if (!pp_slice_needs_expand<TRACK_MUT>(vp, vl, ctx.bloom, ctx.gbloom, false, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
+            va_opt_st = 2; return true;
+        }
+        uint32_t vm = scr.mark(), vcap = 0;
+        char* vbuf = scr.alloc(2048u, vcap);
+        if (vcap > 1u) {
+            PpOutBuf vout{vbuf, vcap - 1u, 0u, false};
+            pp_expand_buffer<TRACK_MUT>(ctx, line_no, vp, vl, vout, hideset, hs_len, depth + 1);
+            uint32_t vlen = (vout.len < vcap) ? vout.len : (vcap - 1u);
+            va_opt_st = pp_slice_has_tokens_ni(vbuf, vlen) ? 2 : 1;
+        } else {
+            va_opt_st = 2;
+        }
+        scr.restore(vm);
+        return (va_opt_st == 2);
+    };
+
+    auto subst_va_opt_slice = [&](uint32_t os, uint32_t oe, PpOutBuf& dst, bool init_paste = false, bool trail_paste = false) {
+        uint32_t p = os;
+        bool p_paste = init_paste;
+        while (p < oe) {
+            unsigned char ch = (unsigned char)body[p];
+            if (is_space_ch(ch)) {
+                uint32_t q = p + 1u;
+                while (q < oe && is_space_ch((unsigned char)body[q])) q++;
+                bool nxp = (q + 1u < oe && body[q] == '#' && body[q + 1u] == '#');
+                if (!p_paste && !nxp) dst.putc(' ');
+                p = q; continue;
+            }
+            if (ch == '#' && p + 1u < oe && body[p + 1u] == '#') {
+                p += 2u;
+                while (p < oe && (body[p] == ' ' || body[p] == '\t')) p++;
+                while (dst.len > 0 && dst.len <= dst.cap && (dst.buf[dst.len - 1u] == ' ' || dst.buf[dst.len - 1u] == '\t')) dst.len--;
+                p_paste = true; continue;
+            }
+            if (ch == '#') {
+                p_paste = false; p++;
+                while (p < oe && (body[p] == ' ' || body[p] == '\t')) p++;
+                if (p < oe && is_ident_start_ch((unsigned char)body[p])) {
+                    uint32_t q = p + 1u;
+                    while (q < oe && is_ident_cont_ch((unsigned char)body[q])) q++;
+                    int pi = pp_find_param_idx(m, sh, body + p, q - p, fnv1a_hash(body + p, q - p));
+                    if (pi >= 0) {
+                        bool v = (pi < nargs);
+                        pp_emit_arg_stringified(arg_buf, v ? arg_off[pi] : 0u, v ? arg_len[pi] : 0u, v, dst);
+                        p = q; continue;
+                    }
+                }
+                dst.putc('#'); continue;
+            }
+            if (ch == '"' || (ch == '\'' && !pp_is_digit_sep_quote(body, p, os))) {
+                p_paste = false;
+                uint32_t ss = p++;
+                while (p < oe && body[p] != (char)ch) { if (body[p] == '\\' && p + 1u < oe) p += 2u; else p++; }
+                if (p < oe) p++;
+                dst.puts(body + ss, p - ss); continue;
+            }
+            if (is_ident_start_ch(ch)) {
+                uint32_t q = p + 1u;
+                while (q < oe && is_ident_cont_ch((unsigned char)body[q])) q++;
+                int pi = pp_find_param_idx(m, sh, body + p, q - p, fnv1a_hash(body + p, q - p));
+                uint32_t rq = q;
+                while (rq < oe && (body[rq] == ' ' || body[rq] == '\t')) rq++;
+                bool nxp = (rq + 1u < oe && body[rq] == '#' && body[rq + 1u] == '#') || (trail_paste && rq >= oe);
+                bool padj = p_paste || nxp;
+                p_paste = false;
+                if (pi >= 0) {
+                    if (pi < nargs) {
+                        const char* a = arg_buf + arg_off[pi];
+                        uint32_t al = arg_len[pi];
+                        while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
+                        while (al > 0 && is_space_ch((unsigned char)a[al - 1u])) al--;
+                        if (padj) {
+                            dst.puts(a, al);
+                        } else if (al > 0) {
+                            if (dst.len > 0 && dst.len <= dst.cap && pp_tokens_would_fuse((unsigned char)dst.buf[dst.len - 1u], (unsigned char)a[0])) dst.putc(' ');
+                            pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, dst, hideset, hs_len, depth + 1);
+                        }
+                    }
+                } else {
+                    dst.puts(body + p, q - p);
+                }
+                p = q; continue;
+            }
+            p_paste = false;
+            dst.putc((char)ch); p++;
+        }
+    };
 
     // Per-invocation memoization of expanded parameters (4 slots -> compact stack frame!)
     uint32_t arg_memo_off[4];
@@ -231,6 +366,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
 
     bool has_hash = (m.flags & VMD_HAS_HASH) != 0;
     bool prev_was_paste = false;
+    bool lhs_placemarker = false;
     PpSpanSkip* skips = nullptr;
     int n_skips = 0;
     bool can_skip = (!TRACK_MUT && !ctx.for_if_expr);
@@ -254,8 +390,11 @@ __device__ __noinline__ void pp_substitute_and_expand(
             while (i < blen && is_space_ch((unsigned char)body[i])) i++;
             continue;
         }
-        if (c == '"' || c == '\'') {
+        if (c == '"' || (c == '\'' && !pp_is_digit_sep_quote(body, i, 0u))) {
+            if (lhs_placemarker && sub.len > 0 && sub.len <= sub.cap &&
+                pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], c)) sub.putc(' ');
             prev_was_paste = false;
+            lhs_placemarker = false;
             char q = (char)c;
             uint32_t s = i++;
             while (i < blen && body[i] != q) {
@@ -269,7 +408,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
         if (c == '#' && i + 1 < blen && body[i + 1] == '#') {
             i += 2;
             while (i < blen && (body[i] == ' ' || body[i] == '\t')) i++;
-            while (sub.len > 0 && sub.len <= sub.cap && (sub_buf[sub.len - 1] == ' ' || sub_buf[sub.len - 1] == '\t')) sub.len--;
+            if (!lhs_placemarker) {
+                while (sub.len > 0 && sub.len <= sub.cap && (sub_buf[sub.len - 1] == ' ' || sub_buf[sub.len - 1] == '\t')) sub.len--;
+            }
             if (m.is_variadic && sub.len > 0 && sub.len <= sub.cap && sub_buf[sub.len - 1] == ',' &&
                 i < blen && is_ident_start_ch((unsigned char)body[i])) {
                 uint32_t j = i;
@@ -282,7 +423,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         while (k < arg_len[pidx] && is_space_ch((unsigned char)arg_buf[arg_off[pidx] + k])) k++;
                         if (k == arg_len[pidx]) va_empty = true;
                     }
-                    if (va_empty) { sub.len--; i = j; prev_was_paste = false; continue; }
+                    if (va_empty) { sub.len--; i = j; prev_was_paste = false; lhs_placemarker = false; continue; }
                 }
             }
             prev_was_paste = true;
@@ -290,11 +431,36 @@ __device__ __noinline__ void pp_substitute_and_expand(
         }
         if (c == '#' && m.num_params >= 0) {
             prev_was_paste = false;
+            lhs_placemarker = false;
             i++;
             while (i < blen && (body[i] == ' ' || body[i] == '\t')) i++;
             if (i < blen && is_ident_start_ch((unsigned char)body[i])) {
                 uint32_t j = i;
                 while (j < blen && is_ident_cont_ch((unsigned char)body[j])) j++;
+                if (m.is_variadic && (j - i) == 10u && dev_streq_cstr(body + i, 10u, "__VA_OPT__")) {
+                    uint32_t os = 0, oe = 0, ao = 0;
+                    int rc = pp_parse_va_opt_ni(body, blen, j, os, oe, ao);
+                    if (rc != 0) {
+                        pp_emit_va_opt_diag_ni(ctx, line_no, rc);
+                        i = ao; continue;
+                    }
+                    if (!check_va_nonempty() || os >= oe) {
+                        sub.puts("\"\"", 2u);
+                    } else {
+                        uint32_t tm = scr.mark(), tcap = 0;
+                        char* tbuf = scr.alloc(2048u, tcap);
+                        if (tcap > 1u) {
+                            PpOutBuf tout{tbuf, tcap - 1u, 0u, false};
+                            subst_va_opt_slice(os, oe, tout);
+                            uint32_t tl = (tout.len < tcap) ? tout.len : (tcap - 1u);
+                            pp_emit_arg_stringified(tbuf, 0u, tl, true, sub);
+                        } else {
+                            sub.puts("\"\"", 2u);
+                        }
+                        scr.restore(tm);
+                    }
+                    i = ao; continue;
+                }
                 int pidx = pp_find_param_idx(m, sh, body + i, j - i, fnv1a_hash(body + i, j - i));
                 if (pidx >= 0) {
                     bool v = (pidx < nargs);
@@ -314,9 +480,63 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 while (j < blen && is_ident_cont_ch((unsigned char)body[j])) {
                     ih ^= (unsigned char)body[j++]; ih *= 1099511628211ULL;
                 }
-                pidx = pp_find_param_idx(m, sh, body + i, j - i, ih);
+                if (!(j < blen && pp_is_lit_prefix_for_quote(body + i, j - i, body[j]))) {
+                    pidx = pp_find_param_idx(m, sh, body + i, j - i, ih);
+                }
             } else {
                 while (j < blen && is_ident_cont_ch((unsigned char)body[j])) j++;
+            }
+            if (j < blen && pp_is_lit_prefix_for_quote(body + i, j - i, body[j])) {
+                if (lhs_placemarker && sub.len > 0 && sub.len <= sub.cap &&
+                    pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], c)) sub.putc(' ');
+                prev_was_paste = false;
+                lhs_placemarker = false;
+                char q = body[j++];
+                while (j < blen && body[j] != q) {
+                    if (body[j] == '\\' && j + 1 < blen) j += 2;
+                    else j++;
+                }
+                if (j < blen) j++;
+                sub.puts(body + i, j - i);
+                i = j;
+                continue;
+            }
+            if (m.is_variadic && c == '_' && (j - i) == 10u && dev_streq_cstr(body + i, 10u, "__VA_OPT__")) {
+                uint32_t os = 0, oe = 0, ao = 0;
+                int rc = pp_parse_va_opt_ni(body, blen, j, os, oe, ao);
+                if (rc != 0) {
+                    pp_emit_va_opt_diag_ni(ctx, line_no, rc);
+                    i = ao; continue;
+                }
+                bool np = false;
+                if (has_hash) {
+                    uint32_t q = ao;
+                    while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
+                    np = (q + 1 < blen && body[q] == '#' && body[q + 1] == '#');
+                }
+                bool had_prev_paste = prev_was_paste;
+                bool was_lhs_pm = lhs_placemarker;
+                prev_was_paste = false;
+                lhs_placemarker = false;
+                if (!check_va_nonempty() || os >= oe) {
+                    if (!had_prev_paste && np) lhs_placemarker = true;
+                } else {
+                    uint32_t before_l = sub.len;
+                    if ((!had_prev_paste || was_lhs_pm) && sub.len > 0 && sub.len <= sub.cap &&
+                        pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], (unsigned char)body[os])) {
+                        sub.putc(' ');
+                        before_l = sub.len;
+                    }
+                    subst_va_opt_slice(os, oe, sub, had_prev_paste, np);
+                    if (sub.len == before_l) {
+                        if (!had_prev_paste && np) lhs_placemarker = true;
+                    } else if (!np && ao < blen && sub.len > 0 && sub.len <= sub.cap &&
+                               pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], (unsigned char)body[ao])) {
+                        sub.putc(' ');
+                    }
+                }
+                i = ao;
+                continue;
             }
             bool np = false;
             if (has_hash) {
@@ -325,7 +545,10 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 np = (q + 1 < blen && body[q] == '#' && body[q + 1] == '#');
             }
             bool paste_adj = prev_was_paste || np;
+            bool had_prev_paste = prev_was_paste;
+            bool was_lhs_pm = lhs_placemarker;
             prev_was_paste = false;
+            lhs_placemarker = false;
             if (pidx >= 0) {
                 if (pidx < nargs) {
                     if (paste_adj) {
@@ -333,8 +556,20 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         uint32_t al = arg_len[pidx];
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-                        sub.puts(a, al);
+                        if (al == 0) {
+                            if (!had_prev_paste && np) lhs_placemarker = true;
+                        } else {
+                            if ((!had_prev_paste || was_lhs_pm) && sub.len > 0 && sub.len <= sub.cap &&
+                                pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], (unsigned char)a[0])) {
+                                sub.putc(' ');
+                            }
+                            sub.puts(a, al);
+                        }
                     } else if (pidx < 4 && arg_memo_st[pidx]) {
+                        if (arg_memo_len[pidx] > 0 && sub.len > 0 && sub.len <= sub.cap &&
+                            pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], (unsigned char)sub_buf[arg_memo_off[pidx]])) {
+                            sub.putc(' ');
+                        }
                         uint32_t ms = sub.len;
                         sub.puts(sub_buf + arg_memo_off[pidx], arg_memo_len[pidx]);
                         if (can_skip && arg_memo_st[pidx] == 2 && !sub.overflow && sub.len <= sub.cap && n_skips < 16) {
@@ -358,8 +593,20 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         bool was_pre = (pidx < 32 && (pre_exp_mask & (1u << pidx)) != 0u);
                         if (al > 0) {
                             if (was_pre || !pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
+                                if (sub.len > 0 && sub.len <= sub.cap &&
+                                    pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], (unsigned char)a[0])) {
+                                    sub.putc(' ');
+                                    s0 = sub.len;
+                                }
                                 sub.puts(a, al);
                             } else {
+                                if (sub.len > 0 && sub.len <= sub.cap) {
+                                    unsigned char prev_c = (unsigned char)sub_buf[sub.len - 1];
+                                    if (!is_space_ch(prev_c) && prev_c != '(' && prev_c != ',' && prev_c != ';') {
+                                        sub.putc(' ');
+                                        s0 = sub.len;
+                                    }
+                                }
                                 pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, hideset, hs_len, depth + 1);
                             }
                         }
@@ -384,22 +631,43 @@ __device__ __noinline__ void pp_substitute_and_expand(
                             arg_memo_st[pidx]  = mst;
                         }
                     }
+                } else if (!had_prev_paste && np) {
+                    lhs_placemarker = true;
+                }
+                if (!np && j < blen && sub.len > 0 && sub.len <= sub.cap &&
+                    pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], (unsigned char)body[j])) {
+                    sub.putc(' ');
                 }
             } else {
+                if (was_lhs_pm && sub.len > 0 && sub.len <= sub.cap &&
+                    pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], c)) {
+                    sub.putc(' ');
+                }
                 sub.puts(body + i, j - i);
             }
             i = j;
             continue;
         }
         if (is_digit_ch(c)) {
+            if (lhs_placemarker && sub.len > 0 && sub.len <= sub.cap &&
+                pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], c)) sub.putc(' ');
             prev_was_paste = false;
+            lhs_placemarker = false;
             uint32_t j = i + 1;
-            while (j < blen && (is_ident_cont_ch((unsigned char)body[j]) || body[j] == '.')) j++;
+            while (j < blen) {
+                unsigned char nc = (unsigned char)body[j];
+                if (nc == '\'' && j + 1 < blen && is_ident_cont_ch((unsigned char)body[j + 1])) { j += 2; continue; }
+                if (is_ident_cont_ch(nc) || nc == '.') j++;
+                else break;
+            }
             sub.puts(body + i, j - i);
             i = j;
             continue;
         }
+        if (lhs_placemarker && sub.len > 0 && sub.len <= sub.cap &&
+            pp_tokens_would_fuse((unsigned char)sub_buf[sub.len - 1], c)) sub.putc(' ');
         prev_was_paste = false;
+        lhs_placemarker = false;
         sub.putc((char)c);
         i++;
     }
@@ -539,6 +807,39 @@ __device__ __noinline__ void pp_expand_buffer(
             }
             uint32_t ilen = j - i;
             const char* id = in + i;
+            char sp_id[128];
+            if (j < in_len && in[j] == '\\' && pp_line_splice_len(in, j, in_len) > 0u) {
+                uint32_t sl = 0;
+                for (uint32_t q = i; q < j && sl < sizeof(sp_id); q++) sp_id[sl++] = in[q];
+                while (j < in_len) {
+                    uint32_t spl = pp_line_splice_len(in, j, in_len);
+                    if (spl) { j += spl; cur_line++; continue; }
+                    unsigned char ch = (unsigned char)in[j];
+                    if (!is_ident_cont_ch(ch)) break;
+                    ih ^= ch; ih *= 1099511628211ULL;
+                    if (sl < sizeof(sp_id)) sp_id[sl++] = (char)ch;
+                    j++;
+                }
+                id = sp_id;
+                ilen = sl;
+            }
+            if (j < in_len && pp_is_lit_prefix_for_quote(id, ilen, in[j])) {
+                out.puts(id, ilen);
+                char q = in[j++];
+                out.putc(q);
+                while (j < in_len && in[j] != q) {
+                    uint32_t qspl = pp_line_splice_len(in, j, in_len);
+                    if (qspl) { cur_line++; j += qspl; continue; }
+                    if (in[j] == '\\' && j + 1 < in_len) {
+                        out.putc(in[j++]); out.putc(in[j++]);
+                    } else {
+                        if (in[j] == '\n') cur_line++;
+                        out.putc(in[j++]);
+                    }
+                }
+                if (j < in_len) out.putc(in[j++]);
+                i = j; continue;
+            }
 
             if (c == '_' && ilen >= 8 && id[1] == '_') {
                 if constexpr (TRACK_MUT) {
@@ -547,6 +848,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
                         (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) ||
                         (ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
+                        (ilen == 17 && dev_streq_cstr(id, 17, "__has_c_attribute")) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")) ||
                         (ilen == 17 && dev_streq_cstr(id, 17, "__INCLUDE_LEVEL__")))) {
                         *ctx.hit_mut = true; return;
@@ -563,6 +865,12 @@ __device__ __noinline__ void pp_expand_buffer(
                     if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
                         const VfsFileEntry& f = vfs.d_files[ctx.file_id];
                         out.puts(vfs.d_paths + f.path_off, f.path_len);
+                    } else if (ctx.file_id <= -2 && ctx.sh && ctx.sh->vfiles && ctx.sh->vfile_text) {
+                        uint32_t vid = (uint32_t)(-ctx.file_id - 2);
+                        if (vid < ctx.sh->vfile_cap) {
+                            PpVFileEntry vf = ctx.sh->vfiles[vid];
+                            out.puts(ctx.sh->vfile_text + vf.off, vf.len);
+                        }
                     }
                     out.putc('"'); i = j; continue;
                 }
@@ -583,6 +891,36 @@ __device__ __noinline__ void pp_expand_buffer(
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
                     out.put_uint(cur_line * 31u + i); i = j; continue;
+                }
+                if (ctx.for_if_expr && ilen == 17 && dev_streq_cstr(id, 17, "__has_c_attribute")) {
+                    uint32_t k = j;
+                    while (k < in_len && is_space_ch((unsigned char)in[k])) k++;
+                    if (k < in_len && in[k] == '(') {
+                        uint32_t as = ++k;
+                        int pd = 1;
+                        while (k < in_len && pd > 0) {
+                            if (in[k] == '(') pd++;
+                            else if (in[k] == ')') pd--;
+                            k++;
+                        }
+                        if (pd == 0) {
+                            uint32_t ae = k - 1u;
+                            uint32_t am = scr.mark(), acap = 0;
+                            char* abuf = scr.alloc(256u, acap);
+                            const char* ep = in + as;
+                            uint32_t el = ae - as;
+                            if (acap > 1u && pp_slice_needs_expand<TRACK_MUT>(ep, el, ctx.bloom, ctx.gbloom, false, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
+                                PpOutBuf aout{abuf, acap - 1u, 0u, false};
+                                pp_expand_buffer<TRACK_MUT>(ctx, cur_line, ep, el, aout, hideset, hs_len, depth + 1);
+                                ep = abuf;
+                                el = (aout.len < acap) ? aout.len : (acap - 1u);
+                            }
+                            int64_t val = pp_eval_has_c_attribute(ep, el);
+                            scr.restore(am);
+                            out.put_uint((uint32_t)val);
+                            i = k; continue;
+                        }
+                    }
                 }
             }
             if (ctx.for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(id, 7, "defined")) {
@@ -617,7 +955,8 @@ __device__ __noinline__ void pp_expand_buffer(
                     }
                     is_def = (dmid >= 0) ||
                              dev_streq_cstr(in + ns, ne - ns, "__LINE__") ||
-                             dev_streq_cstr(in + ns, ne - ns, "__FILE__");
+                             dev_streq_cstr(in + ns, ne - ns, "__FILE__") ||
+                             dev_streq_cstr(in + ns, ne - ns, "__has_c_attribute");
                 }
                 out.putc(is_def ? '1' : '0');
                 i = k; continue;
@@ -1077,6 +1416,9 @@ __device__ __noinline__ void pp_expand_buffer(
             bool hex = (c == '0' && j < in_len && (in[j] == 'x' || in[j] == 'X'));
             while (j < in_len) {
                 unsigned char nc = (unsigned char)in[j];
+                if (nc == '\'' && j + 1 < in_len && is_ident_cont_ch((unsigned char)in[j + 1])) {
+                    j += 2; continue;
+                }
                 if (is_ident_cont_ch(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
                         j++;
@@ -1093,7 +1435,8 @@ __device__ __noinline__ void pp_expand_buffer(
         // Special characters (\0, \n, \, /, ", ')
         if (c == '\n') { cur_line++; out.putc('\n'); i++; continue; }
         if (c == '\0') { i++; continue; }
-        if (c == '\\' && i + 1 < in_len && in[i + 1] == '\n') { cur_line++; i += 2; continue; }
+        uint32_t spl = pp_line_splice_len(in, i, in_len);
+        if (spl) { cur_line++; i += spl; continue; }
         if (c == '/' && i + 1 < in_len && in[i + 1] == '/') {
             i += 2; while (i < in_len && in[i] != '\n') i++;
             out.putc(' '); continue;
@@ -1134,12 +1477,13 @@ __device__ __noinline__ void pp_expand_buffer(
             }
             continue;
         }
-        if (c == '"' || c == '\'') {
+        if (c == '"' || (c == '\'' && !pp_is_digit_sep_quote(in, i, 0u))) {
             char q = (char)c;
             out.putc(q); i++;
             while (i < in_len && in[i] != q) {
+                uint32_t qspl = pp_line_splice_len(in, i, in_len);
+                if (qspl) { cur_line++; i += qspl; continue; }
                 if (in[i] == '\\' && i + 1 < in_len) {
-                    if (in[i + 1] == '\n') { cur_line++; i += 2; continue; }
                     out.putc(in[i++]); out.putc(in[i++]);
                 } else {
                     if (in[i] == '\n') cur_line++;

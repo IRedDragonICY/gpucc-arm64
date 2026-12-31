@@ -20,9 +20,15 @@ struct CliOpts {
     bool profile = false;
     bool compile_only = false;
     bool nostdinc = false;
-    bool is_c11 = false;
+    bool is_c11 = true;
     bool show_help = false;
-    uint32_t compile_flags = CF_NONE;
+    bool dump_pp = false;
+    bool dump_tokens = false;
+    bool dump_ir = false;
+    bool verify_ir = false;
+    bool verify_elf = false;
+    bool verify_braces = false;
+    uint32_t compile_flags = CF_STD_C17;
 
     CliOpts();
 };

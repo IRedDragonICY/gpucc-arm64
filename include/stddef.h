@@ -8,8 +8,8 @@ typedef long ptrdiff_t;
 typedef int wchar_t;
 #endif
 typedef struct {
-    long long __ll;
-    long double __ld;
+    long long __ll __attribute__((__aligned__(__alignof__(long long))));
+    long double __ld __attribute__((__aligned__(__alignof__(long double))));
 } max_align_t;
 
 #ifndef NULL
@@ -17,5 +17,10 @@ typedef struct {
 #endif
 
 #define offsetof(type, member) __builtin_offsetof(type, member)
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+typedef __typeof__(nullptr) nullptr_t;
+#define unreachable() (__builtin_unreachable())
+#endif
 
 #endif

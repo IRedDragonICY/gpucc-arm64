@@ -9,6 +9,7 @@ struct PpIfParser {
     const PpTuState*   st;   // non-null => direct zero-alloc macro-aware eval!
     const PpVfsShared* sh;
     bool               need_expand;
+    bool               syntax_err = false;
 
     __device__ void skip_ws() { while (p < n && is_space_ch((unsigned char)s[p])) p++; }
 
@@ -30,42 +31,55 @@ struct PpIfParser {
 
     __device__ PpIfVal parse_primary(bool active) {
         skip_ws();
-        if (p >= n || need_expand) return {0, false};
+        if (need_expand) return {0, false};
+        if (p >= n) { syntax_err = true; return {0, false}; }
         if (s[p] == '(') {
             p++; PpIfVal v = parse_expr(active); skip_ws();
             if (p < n && s[p] == ')') p++;
+            else syntax_err = true;
             return v;
         }
-        if (s[p] == '\'') {
-            p++; int64_t cv = 0;
-            while (p < n && s[p] != '\'') {
-                int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                cv = (cv << 8) | (ch & 0xFF);
-            }
-            if (p < n && s[p] == '\'') p++;
-            return {cv, false};
+        {
+            PpIfVal cv_lit{0, false};
+            if (pp_parse_char_lit(s, p, n, cv_lit)) return cv_lit;
         }
         if (is_digit_ch((unsigned char)s[p])) {
             uint64_t v = 0; bool is_u = false;
             if (s[p] == '0' && p + 1 < n && (s[p+1] == 'x' || s[p+1] == 'X')) {
                 p += 2;
-                while (p < n && is_xdigit_ch((unsigned char)s[p])) {
+                while (p < n) {
+                    if (s[p] == '\'' && p + 1 < n && is_xdigit_ch((unsigned char)s[p + 1])) { p++; continue; }
+                    if (!is_xdigit_ch((unsigned char)s[p])) break;
                     char c = s[p++];
                     uint64_t d = (c >= '0' && c <= '9') ? (c - '0') : (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
                     v = (v << 4) | d;
                 }
             } else if (s[p] == '0' && p + 1 < n && (s[p+1] == 'b' || s[p+1] == 'B')) {
                 p += 2;
-                while (p < n && (s[p] == '0' || s[p] == '1')) v = (v << 1) | (s[p++] - '0');
+                while (p < n) {
+                    if (s[p] == '\'' && p + 1 < n && (s[p + 1] == '0' || s[p + 1] == '1')) { p++; continue; }
+                    if (s[p] != '0' && s[p] != '1') break;
+                    v = (v << 1) | (s[p++] - '0');
+                }
             } else if (s[p] == '0') {
                 p++;
-                while (p < n && s[p] >= '0' && s[p] <= '7') v = (v << 3) | (s[p++] - '0');
+                while (p < n) {
+                    if (s[p] == '\'' && p + 1 < n && s[p + 1] >= '0' && s[p + 1] <= '7') { p++; continue; }
+                    if (s[p] < '0' || s[p] > '7') break;
+                    v = (v << 3) | (s[p++] - '0');
+                }
             } else {
-                while (p < n && is_digit_ch((unsigned char)s[p])) v = v * 10ULL + (s[p++] - '0');
+                while (p < n) {
+                    if (s[p] == '\'' && p + 1 < n && is_digit_ch((unsigned char)s[p + 1])) { p++; continue; }
+                    if (!is_digit_ch((unsigned char)s[p])) break;
+                    v = v * 10ULL + (s[p++] - '0');
+                }
             }
-            while (p < n && (s[p] == 'u' || s[p] == 'U' || s[p] == 'l' || s[p] == 'L')) {
-                if (s[p] == 'u' || s[p] == 'U') is_u = true;
-                p++;
+            while (p < n) {
+                if (s[p] == 'u' || s[p] == 'U') { is_u = true; p++; }
+                else if (s[p] == 'l' || s[p] == 'L') { p++; }
+                else if (p + 1 < n && ((s[p] == 'w' && s[p + 1] == 'b') || (s[p] == 'W' && s[p + 1] == 'B'))) { p += 2; }
+                else break;
             }
             if (!is_u && v > 0x7fffffffffffffffULL) is_u = true;
             return {(int64_t)v, is_u};
@@ -79,9 +93,19 @@ struct PpIfParser {
             uint32_t nl = p - ns;
             if (!st) {
                 skip_ws();
+                if (nl == 17 && s[ns] == '_' && dev_streq_cstr(s + ns, 17, "__has_c_attribute") && p < n && s[p] == '(') {
+                    uint32_t as = ++p;
+                    int d = 1;
+                    while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
+                    if (d != 0) { syntax_err = true; return {0, false}; }
+                    return {active ? pp_eval_has_c_attribute(s + as, (p - 1u) - as) : 0, false};
+                }
                 if (p < n && s[p] == '(') {
                     int d = 1; p++;
                     while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
+                }
+                if (sh && cf_is_c23(sh->compile_flags) && nl == 4 && dev_streq_cstr(s + ns, 4, "true")) {
+                    return {1, false};
                 }
                 return {0, false};
             }
@@ -101,7 +125,8 @@ struct PpIfParser {
                 if (ml > 0) {
                     is_def = (bloom_test(st->bloom, PP_BLOOM_MASK, mh) &&
                               pp_find_macro_epoch(*st, *sh, s + ms, ml, mh, st->epoch) >= 0) ||
-                             (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__")));
+                             (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__"))) ||
+                             (ml == 17 && dev_streq_cstr(s + ms, 17, "__has_c_attribute"));
                 }
                 return {is_def ? 1 : 0, false};
             }
@@ -112,6 +137,10 @@ struct PpIfParser {
                     int d = 1; p++;
                     while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
                 }
+                return {0, false};
+            }
+            if (nl == 17 && s[ns] == '_' && dev_streq_cstr(s + ns, 17, "__has_c_attribute")) {
+                need_expand = true;
                 return {0, false};
             }
             if (s[ns] == '_' && s[ns + 1] == '_' &&
@@ -144,6 +173,7 @@ struct PpIfParser {
             }
             return {0, false};
         }
+        syntax_err = true;
         return {0, false};
     }
 
@@ -161,8 +191,8 @@ struct PpIfParser {
         PpIfVal l = parse_unary(active);
         while (true) {
             if (match("*", 1)) { PpIfVal r = parse_unary(active); bool u = l.is_u || r.is_u; l = {u ? (int64_t)((uint64_t)l.val * (uint64_t)r.val) : (l.val * r.val), u}; }
-            else if (match("/", 1)) { PpIfVal r = parse_unary(active); bool u = l.is_u || r.is_u; l = {(r.val == 0) ? 0 : (u ? (int64_t)((uint64_t)l.val / (uint64_t)r.val) : (l.val / r.val)), u}; }
-            else if (match("%", 1)) { PpIfVal r = parse_unary(active); bool u = l.is_u || r.is_u; l = {(r.val == 0) ? 0 : (u ? (int64_t)((uint64_t)l.val % (uint64_t)r.val) : (l.val % r.val)), u}; }
+            else if (match("/", 1)) { PpIfVal r = parse_unary(active); if (active && r.val == 0) syntax_err = true; bool u = l.is_u || r.is_u; l = {(r.val == 0) ? 0 : (u ? (int64_t)((uint64_t)l.val / (uint64_t)r.val) : (l.val / r.val)), u}; }
+            else if (match("%", 1)) { PpIfVal r = parse_unary(active); if (active && r.val == 0) syntax_err = true; bool u = l.is_u || r.is_u; l = {(r.val == 0) ? 0 : (u ? (int64_t)((uint64_t)l.val % (uint64_t)r.val) : (l.val % r.val)), u}; }
             else break;
         }
         return l;
@@ -212,7 +242,12 @@ struct PpIfParser {
     __device__ PpIfVal parse_lor(bool active)    { PpIfVal l = parse_land(active); while (match("||", 2)) { PpIfVal r = parse_land(active && l.val == 0); l = {(l.val != 0 || r.val != 0) ? 1 : 0, false}; } return l; }
     __device__ PpIfVal parse_ternary(bool active) {
         PpIfVal c = parse_lor(active);
-        if (match("?", 1)) { PpIfVal t = parse_expr(active && c.val != 0); match(":", 1); PpIfVal f = parse_ternary(active && c.val == 0); return c.val ? t : f; }
+        if (match("?", 1)) {
+            PpIfVal t = parse_expr(active && c.val != 0);
+            if (!match(":", 1)) syntax_err = true;
+            PpIfVal f = parse_ternary(active && c.val == 0);
+            return c.val ? t : f;
+        }
         return c;
     }
 };
@@ -274,8 +309,8 @@ inline __device__ __noinline__ bool pp_if_reduce_top(
         case IOP_ADD:  rv = l + r; res_u = u; break;
         case IOP_SUB:  rv = l - r; res_u = u; break;
         case IOP_MUL:  rv = u ? (int64_t)((uint64_t)l * (uint64_t)r) : (l * r); res_u = u; break;
-        case IOP_DIV:  rv = pp_if_divmod(l, r, u, false); res_u = u; break;
-        case IOP_MOD:  rv = pp_if_divmod(l, r, u, true);  res_u = u; break;
+        case IOP_DIV:  if (dead_depth == 0 && r == 0) return false; rv = pp_if_divmod(l, r, u, false); res_u = u; break;
+        case IOP_MOD:  if (dead_depth == 0 && r == 0) return false; rv = pp_if_divmod(l, r, u, true);  res_u = u; break;
         default: return false;
     }
     vals[li] = rv;
@@ -448,39 +483,52 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                 uint64_t v = 0; bool is_u = false;
                 if (c == '0' && p + 1 < n && (s[p+1] == 'x' || s[p+1] == 'X')) {
                     p += 2;
-                    while (p < n && is_xdigit_ch((unsigned char)s[p])) {
+                    while (p < n) {
+                        if (s[p] == '\'' && p + 1 < n && is_xdigit_ch((unsigned char)s[p + 1])) { p++; continue; }
+                        if (!is_xdigit_ch((unsigned char)s[p])) break;
                         char ch = s[p++];
                         uint64_t d = (ch >= '0' && ch <= '9') ? (ch - '0') : (ch >= 'a' && ch <= 'f') ? (ch - 'a' + 10) : (ch - 'A' + 10);
                         v = (v << 4) | d;
                     }
                 } else if (c == '0' && p + 1 < n && (s[p+1] == 'b' || s[p+1] == 'B')) {
                     p += 2;
-                    while (p < n && (s[p] == '0' || s[p] == '1')) v = (v << 1) | (s[p++] - '0');
+                    while (p < n) {
+                        if (s[p] == '\'' && p + 1 < n && (s[p + 1] == '0' || s[p + 1] == '1')) { p++; continue; }
+                        if (s[p] != '0' && s[p] != '1') break;
+                        v = (v << 1) | (s[p++] - '0');
+                    }
                 } else if (c == '0') {
                     p++;
-                    while (p < n && s[p] >= '0' && s[p] <= '7') v = (v << 3) | (s[p++] - '0');
+                    while (p < n) {
+                        if (s[p] == '\'' && p + 1 < n && s[p + 1] >= '0' && s[p + 1] <= '7') { p++; continue; }
+                        if (s[p] < '0' || s[p] > '7') break;
+                        v = (v << 3) | (s[p++] - '0');
+                    }
                 } else {
-                    while (p < n && is_digit_ch((unsigned char)s[p])) v = v * 10ULL + (s[p++] - '0');
+                    while (p < n) {
+                        if (s[p] == '\'' && p + 1 < n && is_digit_ch((unsigned char)s[p + 1])) { p++; continue; }
+                        if (!is_digit_ch((unsigned char)s[p])) break;
+                        v = v * 10ULL + (s[p++] - '0');
+                    }
                 }
-                while (p < n && (s[p] == 'u' || s[p] == 'U' || s[p] == 'l' || s[p] == 'L')) {
-                    if (s[p] == 'u' || s[p] == 'U') is_u = true;
-                    p++;
+                while (p < n) {
+                    if (s[p] == 'u' || s[p] == 'U') { is_u = true; p++; }
+                    else if (s[p] == 'l' || s[p] == 'L') { p++; }
+                    else if (p + 1 < n && ((s[p] == 'w' && s[p + 1] == 'b') || (s[p] == 'W' && s[p + 1] == 'B'))) { p += 2; }
+                    else break;
                 }
                 if (!is_u && v > 0x7fffffffffffffffULL) is_u = true;
                 if (!push_val((int64_t)v, is_u)) return false;
                 expect_val = false;
                 continue;
             }
-            if (c == '\'') {
-                p++; int64_t cv = 0;
-                while (p < n && s[p] != '\'') {
-                    int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                    cv = (cv << 8) | (ch & 0xFF);
+            {
+                PpIfVal cv_lit{0, false};
+                if (pp_parse_char_lit(s, p, n, cv_lit)) {
+                    if (!push_val(cv_lit.val, cv_lit.is_u)) return false;
+                    expect_val = false;
+                    continue;
                 }
-                if (p < n && s[p] == '\'') p++;
-                if (!push_val(cv, false)) return false;
-                expect_val = false;
-                continue;
             }
             if (is_ident_start_ch(c)) {
                 uint32_t ns = p;
@@ -503,7 +551,8 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                     bool is_def = false;
                     if (dead_depth == 0 && ml > 0) {
                         is_def = (pp_if_lookup_active(st, sh, s + ms, ml, mh) >= 0) ||
-                                 (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__")));
+                                 (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__"))) ||
+                                 (ml == 17 && dev_streq_cstr(s + ms, 17, "__has_c_attribute"));
                     }
                     if (!push_val(is_def ? 1 : 0, false)) return false;
                     expect_val = false;
@@ -511,18 +560,31 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                 }
                 if (!st || dead_depth > 0) {
                     while (p < n && is_space_ch((unsigned char)s[p])) p++;
+                    if (dead_depth == 0 && nl == 17 && c == '_' && dev_streq_cstr(s + ns, 17, "__has_c_attribute") &&
+                        p < n && s[p] == '(') {
+                        uint32_t as = ++p;
+                        int d = 1;
+                        while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
+                        if (d > 0) return false;
+                        if (!push_val(pp_eval_has_c_attribute(s + as, (p - 1u) - as), false)) return false;
+                        expect_val = false;
+                        continue;
+                    }
                     if (p < n && s[p] == '(') {
                         int d = 1; p++;
                         while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
                         if (d > 0) return false;
                     }
-                    if (!push_val(0, false)) return false;
+                    int64_t uv = (dead_depth == 0 && sh && cf_is_c23(sh->compile_flags) &&
+                                  nl == 4 && dev_streq_cstr(s + ns, 4, "true")) ? 1 : 0;
+                    if (!push_val(uv, false)) return false;
                     expect_val = false;
                     continue;
                 }
                 if (c == '_' && nl >= 8 && s[ns + 1] == '_' &&
                     ((nl == 8 && (dev_streq_cstr(s + ns, 8, "__LINE__") || dev_streq_cstr(s + ns, 8, "__FILE__"))) ||
-                     (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")))) {
+                     (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")) ||
+                     (nl == 17 && dev_streq_cstr(s + ns, 17, "__has_c_attribute")))) {
                     return false;
                 }
                 int32_t mid = pp_if_lookup_active(st, sh, s + ns, nl, h);
@@ -594,7 +656,8 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                     while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
                     if (d > 0) return false;
                 }
-                if (!push_val(0, false)) return false;
+                int64_t uv = (sh && cf_is_c23(sh->compile_flags) && nl == 4 && dev_streq_cstr(s + ns, 4, "true")) ? 1 : 0;
+                if (!push_val(uv, false)) return false;
                 expect_val = false;
                 continue;
             }
@@ -688,8 +751,10 @@ inline __device__ __noinline__ int64_t pp_eval_if_expr(
     const PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
     int32_t file_id, uint32_t line_no,
     const char* expr, uint32_t expr_len, PpScratch& scr,
-    uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr)
+    uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr,
+    bool* out_syntax_err = nullptr)
 {
+    if (out_syntax_err) *out_syntax_err = false;
     // Zero-stack 0-alloc ultra-fast path for `#if IDENT` / `#if !IDENT` (~35% of #ifs in SQLite/FFmpeg/zlib!)
     {
         uint32_t p = 0, e = expr_len;
@@ -715,7 +780,9 @@ inline __device__ __noinline__ int64_t pp_eval_if_expr(
                 }
                 if (mid < 0) {
                     if (p_dir_cnt) (*p_dir_cnt)++;
-                    return neg ? 1 : 0;
+                    bool is_c23_true = cf_is_c23(sh.compile_flags) && nl == 4u && dev_streq_cstr(expr + ns, 4u, "true");
+                    int64_t v = is_c23_true ? 1 : 0;
+                    return neg ? (v == 0 ? 1 : 0) : v;
                 }
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                 if (m.num_params < 0 && (m.flags & VMD_SIMPLE_INT)) {
@@ -744,9 +811,11 @@ inline __device__ __noinline__ int64_t pp_eval_if_expr(
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
-    if (!pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res)) {
-        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
+    if (!pp_eval_if_iterative(nullptr, &sh, exp_buf, actual, res)) {
+        PpIfParser p{exp_buf, actual, 0, nullptr, &sh, false, false};
         res = p.parse_expr().val;
+        p.skip_ws();
+        if (out_syntax_err && (p.syntax_err || p.p < p.n)) *out_syntax_err = true;
     }
     scr.restore(smark);
     if (p_fb_clk) *p_fb_clk += clock64() - tf0;
@@ -770,8 +839,10 @@ inline __device__ __noinline__ int64_t pp_eval_if_expr_track_mut(
     int64_t res = 0;
     if (!hit_mut) {
         uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
-        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
+        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false, false};
         res = p.parse_expr().val;
+        p.skip_ws();
+        if (p.syntax_err || p.p < p.n) hit_mut = true;
     }
     scr.restore(smark);
     return res;

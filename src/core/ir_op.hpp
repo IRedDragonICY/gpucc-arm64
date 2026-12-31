@@ -70,7 +70,13 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    // C11 Atomics & Thread-Local Storage
+    IR_MFENCE,
+    IR_XCHG_MR,         // r1 = reg, r2 = base, aux = width (1/2/4/8), imm = disp32
+    IR_LOCK_XADD_MR,    // r1 = reg, r2 = base, aux = width (1/2/4/8), imm = disp32
+    IR_LOCK_CMPXCHG_MR, // r1 = src_reg, r2 = base, aux = width (1/2/4/8), imm = disp32 (RAX = expected)
+    IR_LEA_TLS          // r1 = dst_reg (RAX), r2 = is_ie (0=LE TPOFF32, 1=IE GOTTPOFF), aux = addend, imm = sym_id
 };
 
 struct alignas(16) IrOp {

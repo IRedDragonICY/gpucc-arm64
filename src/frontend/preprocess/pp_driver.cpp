@@ -12,7 +12,7 @@ namespace {
 GpuPpCache g_pp_cache;
 
 // Helper to build the device PpVfsShared descriptor from GpuPpCache
-PpVfsShared make_vfs_shared(const GpuPpCache& C) {
+PpVfsShared make_vfs_shared(const GpuPpCache& C, const GpuDiagArena* diag = nullptr, uint32_t compile_flags = 0) {
     return PpVfsShared{
         (const VfsMacroDef*)C.vmd_defs.ptr,
         (const VfsMacroParam*)C.vmd_params.ptr,
@@ -20,7 +20,14 @@ PpVfsShared make_vfs_shared(const GpuPpCache& C) {
         (const char*)C.tmpl_pp_buf.ptr,
         C.tmpl_pp_len,
         (const IfBcInst*)C.if_bc.ptr,
-        (const VfsNrSeg*)C.vmd_nr_segs.ptr
+        (const VfsNrSeg*)C.vmd_nr_segs.ptr,
+        (PpVFileEntry*)C.vfiles.ptr,
+        (char*)C.vfile_text.ptr,
+        (uint32_t*)C.vfile_bumps.ptr,
+        4096u,
+        65536u,
+        diag ? *diag : GpuDiagArena{},
+        compile_flags
     };
 }
 
@@ -334,7 +341,7 @@ void run_pass0_template_and_fold(
     const uint32_t* d_fbase_nl, const uint8_t* d_pure_g,
     uint32_t num_predefs, uint32_t* d_cnts,
     uint32_t& out_h_folded, uint32_t& out_h_num_ifs, uint32_t& out_tmpl_nc,
-    bool tr0, cudaEvent_t p0e5)
+    bool tr0, cudaEvent_t p0e5, uint32_t compile_flags = 0)
 {
     uint32_t total_dirs = C.total_dirs;
     uint32_t once_words = (vfs.num_files + 31) / 32 + 1;
@@ -372,7 +379,10 @@ void run_pass0_template_and_fold(
         (const VfsMacroParam*)C.vmd_params.ptr,
         (const char*)C.vmd_text.ptr,
         nullptr, 0, nullptr,
-        (const VfsNrSeg*)C.vmd_nr_segs.ptr
+        (const VfsNrSeg*)C.vmd_nr_segs.ptr,
+        nullptr, nullptr, nullptr, 0u, 0u,
+        GpuDiagArena{},
+        compile_flags
     };
     char* d_tscr = C.skel_scr.ensure<char>(65536);
     PpChunk* d_tchunks = C.raw_chunks.ensure<PpChunk>(4096);
@@ -482,9 +492,14 @@ void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
     uint32_t* d_iffbb = C.if_fb_bump.ensure<uint32_t>(4);
     CUDA_CHECK(cudaMemset(d_iffbs, 0, sizeof(uint32_t) * iffb_slots));
     CUDA_CHECK(cudaMemset(d_iffbb, 0, sizeof(uint32_t) * 4));
+
+    C.vfiles.ensure<PpVFileEntry>(4096u);
+    C.vfile_text.ensure<char>(65536u);
+    uint32_t* d_vfb = C.vfile_bumps.ensure<uint32_t>(2u);
+    CUDA_CHECK(cudaMemset(d_vfb, 0, sizeof(uint32_t) * 2u));
 }
 
-void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs) {
+void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs, uint32_t compile_flags = 0) {
     GpuPpCache& C = g_pp_cache;
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
     if (C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
@@ -525,7 +540,7 @@ void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs) {
     uint32_t h_folded = 0, h_num_ifs = 0, tmpl_nc = 0;
     run_pass0_template_and_fold(C, vfs, linux_hdrs, want_hash_cap, d_dirs, d_owner_fid,
                                 d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g, num_predefs, d_cnts,
-                                h_folded, h_num_ifs, tmpl_nc, tr0, p0e[5]);
+                                h_folded, h_num_ifs, tmpl_nc, tr0, p0e[5], compile_flags);
     cudaFree(d_owner_fid);
 
     init_pass0_caches(C, vfs, heavy_hdrs);
@@ -570,7 +585,49 @@ void pp_invalidate_cache() {
 }
 
 void pp_release_cache() {
+    g_pp_cache.last_num_tus = 0;
+    g_pp_cache.last_total_chunks = 0;
     g_pp_cache.release_all();
+}
+
+bool pp_fetch_source_map_snapshot(PpSourceMapSnapshot& out) {
+    const GpuPpCache& C = g_pp_cache;
+    out = PpSourceMapSnapshot{};
+    out.num_tus = C.last_num_tus;
+    out.total_chunks = C.last_total_chunks;
+    if (out.num_tus == 0 || !C.tu_coff_final.ptr) return false;
+
+    out.tu_coff.resize(out.num_tus + 1u);
+    CUDA_CHECK(cudaMemcpy(out.tu_coff.data(), C.tu_coff_final.ptr,
+                          sizeof(uint32_t) * (out.num_tus + 1u), cudaMemcpyDeviceToHost));
+    if (out.total_chunks > 0 && C.flat_chunks.ptr && C.cout_off.ptr && C.cout_len.ptr) {
+        out.flat_chunks.resize(out.total_chunks);
+        out.cout_off.resize(out.total_chunks + 1u);
+        out.cout_len.resize(out.total_chunks);
+        CUDA_CHECK(cudaMemcpy(out.flat_chunks.data(), C.flat_chunks.ptr,
+                              sizeof(PpChunk) * out.total_chunks, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(out.cout_off.data(), C.cout_off.ptr,
+                              sizeof(uint32_t) * (out.total_chunks + 1u), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(out.cout_len.data(), C.cout_len.ptr,
+                              sizeof(uint32_t) * out.total_chunks, cudaMemcpyDeviceToHost));
+    }
+    if (C.vfile_bumps.ptr && C.vfiles.ptr && C.vfile_text.ptr) {
+        uint32_t bumps[2] = {0u, 0u};
+        CUDA_CHECK(cudaMemcpy(bumps, C.vfile_bumps.ptr, sizeof(bumps), cudaMemcpyDeviceToHost));
+        uint32_t nvf = (bumps[0] < 4096u) ? bumps[0] : 4096u;
+        uint32_t vtxt = (bumps[1] < 65536u) ? bumps[1] : 65536u;
+        if (nvf > 0) {
+            out.vfiles.resize(nvf);
+            CUDA_CHECK(cudaMemcpy(out.vfiles.data(), C.vfiles.ptr,
+                                  sizeof(PpVFileEntry) * nvf, cudaMemcpyDeviceToHost));
+        }
+        if (vtxt > 0) {
+            out.vfile_text.resize(vtxt);
+            CUDA_CHECK(cudaMemcpy(out.vfile_text.data(), C.vfile_text.ptr,
+                                  vtxt, cudaMemcpyDeviceToHost));
+        }
+    }
+    return true;
 }
 
 void run_gpu_preprocessor(
@@ -579,7 +636,9 @@ void run_gpu_preprocessor(
     TokenStreamSoA& ts,
     double& out_ms,
     bool save_as_pchs,
-    const int8_t* d_tu_pch_id)
+    const int8_t* d_tu_pch_id,
+    const GpuDiagArena* diag,
+    uint32_t compile_flags)
 {
     GpuPpCache& C = g_pp_cache;
     C.init_events();
@@ -592,7 +651,7 @@ void run_gpu_preprocessor(
     cudaEvent_t et0{}, et1{}, et2{}, et3{};
     if (tr) { cudaEventCreate(&et0); cudaEventCreate(&et1); cudaEventCreate(&et2); cudaEventCreate(&et3); }
 
-    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
+    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs, compile_flags);
     if (tr) cudaEventRecord(et0);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
@@ -616,6 +675,7 @@ void run_gpu_preprocessor(
 
     CUDA_CHECK(cudaMemset(d_tu_ccnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_cnts + 5, 0, 15 * sizeof(uint32_t)));
+    if (C.vfile_bumps.ptr) CUDA_CHECK(cudaMemset(C.vfile_bumps.ptr, 0, 2 * sizeof(uint32_t)));
 
     const PpTuState* d_pch_st = (!save_as_pchs && C.num_pch_states > 0 && d_tu_pch_id)
                                 ? (const PpTuState*)C.pch_states.ptr : nullptr;
@@ -623,7 +683,7 @@ void run_gpu_preprocessor(
         num_tus, (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
         d_states, once_words);
 
-    PpVfsShared  sh   = make_vfs_shared(C);
+    PpVfsShared  sh   = make_vfs_shared(C, save_as_pchs ? nullptr : diag, compile_flags);
     PpP1HdrCache p1h  = make_p1_hdr_cache(C);
     PpIfFbCache  iffb = make_if_fb_cache(C);
     uint32_t* d_fb_tus = C.fb_tus.ensure<uint32_t>(num_tus + 1);
@@ -720,6 +780,10 @@ void run_gpu_preprocessor(
     std::vector<uint32_t> h_tu_coff(num_tus + 1);
     CUDA_CHECK(cudaMemcpy(h_tu_coff.data(), d_tu_coff_f, sizeof(uint32_t) * (num_tus + 1), cudaMemcpyDeviceToHost));
     uint32_t total_chunks = h_tu_coff[num_tus];
+    if (!save_as_pchs) {
+        C.last_num_tus = num_tus;
+        C.last_total_chunks = total_chunks;
+    }
 
     PpChunk*  d_flat_chunks = C.flat_chunks.ensure<PpChunk>(total_chunks + 1);
     uint32_t* d_cout_len    = C.cout_len.ensure<uint32_t>(total_chunks + 1);
@@ -971,7 +1035,7 @@ void run_gpu_pp_refresh_pch_states(
     bool heavy_hdrs = (vfs.num_files > 400 || linux_hdrs);
     CUDA_CHECK(cudaEventRecord(C.e0));
 
-    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
+    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs, 0u);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
     const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;

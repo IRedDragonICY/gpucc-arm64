@@ -12,6 +12,42 @@ static constexpr uint32_t FC_MAX_LOOPS    = 64;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
 static constexpr uint32_t FC_MAX_GOTOS    = 1024;
 static constexpr uint32_t FC_MAX_RETS     = 512;
+static constexpr uint32_t FC_MAX_LTAGS    = 64;
+static constexpr uint32_t FC_MAX_BIN_FRAMES = 512;
+static constexpr uint32_t FC_MAX_CALL_ARGS  = 512;
+
+struct LocalTagEntry {
+    uint64_t hash;
+    uint32_t off;
+    uint32_t len;
+    uint32_t type_id;
+    uint8_t  kind; // TY_STRUCT, TY_UNION, TY_ENUM
+    uint8_t  pad[3];
+};
+
+struct BinFrame {
+    uint8_t  kind;   // 0 = pending binary op (prec >= 3), 1 = opened non-cast '('
+    uint8_t  op;     // kind==0: binary op
+    uint8_t  prec;   // kind==0: operator precedence
+    uint8_t  flags;  // kind==0: bit0=lfloat, bit1=lhs_in_imm; kind==1: saved a.overflow
+    uint32_t u0;     // kind==0: decayed ltid;     kind==1: saved cur.end
+    uint32_t u1;     // kind==0: push_ir_pos;      kind==1: outer_rp
+    uint32_t u2;     // kind==0: after_push_pos;   kind==1: in_s
+    uint32_t u3;     // kind==0: push_rel_s;       kind==1: ir_s
+    uint32_t op_tok; // kind==0: token index of binary operator for diagnostics
+    uint8_t  lhs_cm; // kind==0: decayed LHS const_mask
+    uint8_t  pad_bf[3];
+    int64_t  imm;    // kind==0: constant LHS val; kind==1: (save_la << 32) | rel_s
+};
+
+struct CallArgSlot {
+    uint32_t tid;
+    int32_t  rbp_off;
+    uint8_t  cls_lo;
+    uint8_t  cls_hi;
+    uint8_t  n_eb;
+    uint8_t  flags;  // bit 0 = is_agg_mem, bit 1 = on_stack
+};
 
 struct SwitchCaseRec {
     int64_t  val;
@@ -34,6 +70,7 @@ struct LoopFrame {
     uint32_t cont_start;
     bool     is_switch;
     uint32_t local_base;
+    uint32_t scope_depth;
 };
 
 struct LabelRec {
@@ -132,16 +169,68 @@ struct FuncScratch {
     char              asm_inst[8192];
     DeclScratch       dscr;
     FuncProf          prof_buf;
+    // Block-scoped tags, qualifier masks for _Generic, & off-stack expression/call frames
+    uint32_t          ltag_base[FC_MAX_SCOPES];
+    LocalTagEntry     ltags[FC_MAX_LTAGS];
+    uint8_t           local_const_mask[FC_MAX_LOCALS]; // bits 0..5: const at ptr depth 0..5; bits 6..7: 1=signed char, 2=plain char, 3=uchar
+    uint8_t           local_vol_mask[FC_MAX_LOCALS];   // bits 0..5: volatile at ptr depth 0..5
+    uint8_t           local_flags[FC_MAX_LOCALS];      // LvalFlags (LVF_REGISTER, LVF_PARAM, LVF_LONG, LVF_LLONG)
+    uint32_t          bin_sp;
+    uint32_t          call_arg_sp;
+    BinFrame          bin_stk[FC_MAX_BIN_FRAMES];
+    CallArgSlot       call_args[FC_MAX_CALL_ARGS];
+    // VLA stack restoration tracking (scope exit, break/continue, backward goto!)
+    int32_t           vla_sp_slots[32];
+    uint32_t          vla_scope[32];
+    uint32_t          label_vla_cnt[FC_MAX_LABELS];
 };
 
-// Expression result metadata
+enum LvalFlags : uint8_t {
+    LVF_NONE       = 0,
+    LVF_REGISTER   = 1u << 0,
+    LVF_PARAM      = 1u << 1,
+    LVF_MEMBER     = 1u << 2,
+    LVF_DEREF      = 1u << 3,
+    LVF_NULL_CONST = 1u << 4,
+    LVF_CONSTEXPR  = 1u << 5,
+    LVF_LONG       = 1u << 6,
+    LVF_LLONG      = 1u << 7,
+};
+
+// Expression result metadata (12 bytes = 3x 32-bit PTX registers, zero stack-return ABI spills!)
 struct ExprVal {
     uint32_t type_id;
-    bool     is_lval;
-    uint8_t  bit_off;
-    uint8_t  bit_width;
-    uint8_t  addr_space; // 0=normal, 1=__seg_gs, 2=__seg_fs
+    int32_t  vla_stride_slot; // non-zero: stack slot holding 2D VLA row byte-stride!
+    uint32_t is_lval    : 1;
+    uint32_t bit_off    : 6;
+    uint32_t bit_width  : 7;
+    uint32_t addr_space : 2;  // 0=normal, 1=__seg_gs, 2=__seg_fs
+    uint32_t const_mask : 6;  // bits 0..5: const at pointer depth 0..5
+    uint32_t lval_flags : 6;  // LvalFlags
+    uint32_t _pad_ev    : 4;
+
+    __host__ __device__ constexpr ExprVal(
+        uint32_t tid = 0,
+        bool lval = false,
+        uint32_t boff = 0,
+        uint32_t bwid = 0,
+        uint32_t as = 0,
+        int32_t vla_s = 0,
+        uint32_t cm = 0,
+        uint32_t lfl = 0,
+        uint32_t /*ltok*/ = UINT32_MAX)
+        : type_id(tid),
+          vla_stride_slot(vla_s),
+          is_lval(lval ? 1u : 0u),
+          bit_off(boff & 0x3Fu),
+          bit_width(bwid & 0x7Fu),
+          addr_space(as & 0x3u),
+          const_mask(cm & 0x3Fu),
+          lval_flags(lfl & 0x3Fu),
+          _pad_ev(0u) {}
 };
+
+static_assert(sizeof(ExprVal) == 12, "ExprVal must remain 12 bytes (3 PTX registers)!");
 
 static constexpr uint32_t PAR_MAX_FUNCS           = 256;
 static constexpr uint32_t PAR_MAX_CHUNKS_PER_FUNC = 32;
@@ -243,6 +332,9 @@ struct ParFuncDesc {
     int32_t  snap_branch_depth;
 
     LocalVar          snap_locals[FC_MAX_LOCALS];
+    uint8_t           snap_local_const_mask[FC_MAX_LOCALS];
+    uint8_t           snap_local_vol_mask[FC_MAX_LOCALS];
+    uint8_t           snap_local_flags[FC_MAX_LOCALS];
     int16_t           snap_local_hash[256];
     LocalTypedefEntry snap_ltypedefs[128];
     uint32_t          snap_scope_base[FC_MAX_SCOPES];

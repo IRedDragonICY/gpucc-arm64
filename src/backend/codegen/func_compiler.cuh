@@ -32,8 +32,10 @@ struct FuncCompilerT {
 
     int32_t      frame_used;     // positive bytes allocated below rbp
     int32_t      max_frame_used; // peak frame_used across scope/call slot reuse
+    uint32_t     max_frame_align;// max alignment of any stack local (16 default, up to 4096)
     uint32_t     num_locals;
     uint32_t     num_ltypedefs;
+    uint32_t     num_ltags;
     uint32_t     scope_depth;
     uint32_t     num_breaks;
     uint32_t     num_conts;
@@ -43,6 +45,7 @@ struct FuncCompilerT {
     uint32_t     num_labels;
     uint32_t     num_gotos;
     uint32_t     num_rets;
+    uint32_t     num_vla_sp;
     uint32_t     static_seq;
     uint32_t     asm_seq;
     uint32_t     inline_depth;
@@ -72,9 +75,29 @@ struct FuncCompilerT {
     bool                     par_chunk_abort;
     bool                     par_ifchain_top;
     bool                     par_ifchain_has_more;
+    uint8_t                  diag_suppress;
+    uint32_t                 last_member_tok;
 
 
     __device__ __forceinline__ bool is_kernel_model() const;
+    __device__ __forceinline__ uint8_t decay_const_mask(uint32_t orig_tid, uint8_t cm) const;
+    __device__ __noinline__ void emit_err_at(uint32_t tok_pos, const char* msg);
+    __device__ __noinline__ void emit_err_slice_at(uint32_t tok_pos, const char* pre, const char* s, uint32_t len, const char* suf);
+    __device__ __noinline__ void emit_err_slice_at_off(uint32_t pp_off, uint32_t tok_len, const char* pre, const char* s, uint32_t len, const char* suf);
+    __device__ __noinline__ bool expect_tok(uint8_t want, const char* msg);
+    __device__ __noinline__ bool ty_has_const_member(uint32_t tid, int depth = 0) const;
+    __device__ __noinline__ void check_readonly_lval(const ExprVal& lv, uint32_t op_tok);
+    __device__ __noinline__ void check_scalar_cond(uint32_t tid, uint32_t err_tok);
+    __device__ __noinline__ bool check_ptr_arith_pointee(uint32_t ptr_tid, uint32_t op_tok);
+    __device__ __noinline__ bool check_assign_compat(uint32_t ltid, uint8_t lcm, const ExprVal& rhs, uint32_t err_tok, bool is_return = false);
+    __device__ __noinline__ bool check_binop_types(uint8_t op, uint32_t ltid, uint32_t rtid, uint32_t op_tok, uint8_t l_lfl = 0, uint8_t r_lfl = 0);
+    __device__ __noinline__ uint8_t find_typedef_const_mask(uint32_t ts, uint32_t te) const;
+    __device__ __noinline__ bool check_dup_local(uint32_t name_tok, bool is_extern = false);
+    __device__ __noinline__ bool eval_strict_int_const_expr(uint32_t s, uint32_t e, int64_t& out_val);
+    __device__ __noinline__ bool read_constexpr_scalar_from_bytes(uint32_t tid, const uint8_t* base, uint32_t cap, uint32_t off, int64_t& out_val) const;
+    __device__ __noinline__ bool eval_c23_const_expr(uint32_t s, uint32_t e, int64_t& out_val, int depth = 0);
+    __device__ __noinline__ uint32_t resolve_typeof_type(TokCursor& c, bool strip_quals, int depth, uint8_t* out_cm = nullptr);
+    __device__ __noinline__ uint32_t parse_local_type_name(TokCursor& c, int depth, LocalTypedefTable* lt, uint8_t* out_cm = nullptr);
     __device__ __forceinline__ uint32_t memo_idx(uint32_t s, uint32_t e) const;
     __device__ __forceinline__ void bump_const_memo();
     __device__ __forceinline__ void register_const_local(uint32_t idx);
@@ -84,9 +107,12 @@ struct FuncCompilerT {
     __device__ inline void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1);
     __device__ inline bool has_cleanup_in(uint32_t target) const;
     __device__ __noinline__ void emit_cleanups_down_to(uint32_t target);
+    __device__ inline void emit_vla_restore_down_to_scope(uint32_t target_scope);
     __device__ inline void push_scope();
     __device__ inline void pop_scope(bool run_cleanups = true, bool reclaim_frame = true);
     __device__ inline LocalTypedefTable get_ltabs() const;
+    __device__ inline int32_t find_local_tag(uint64_t h, const char* nm, uint32_t len) const;
+    __device__ inline void add_local_tag(uint64_t h, uint32_t off, uint32_t len, uint32_t tid, uint8_t kind);
     __device__ inline int32_t find_local(uint64_t h, const char* /*nm*/, uint32_t len) const;
     __device__ __forceinline__ int32_t find_global_sym_cached(uint64_t h, const char* nm, uint32_t nl) const;
     __device__ __forceinline__ bool find_field_cached(uint32_t agg_tid, uint64_t h, const char* nm, uint32_t nl,
@@ -114,13 +140,30 @@ struct FuncCompilerT {
     __device__ __noinline__ bool range_has_label(uint32_t s, uint32_t e) const;
     __device__ __noinline__ void skip_dead_stmt(int depth = 0);
     __device__ __noinline__ void skip_dead_expr(uint8_t stop1, uint8_t stop2 = TK_EOF);
-    __device__ __noinline__ int32_t find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t);
+    __device__ __noinline__ int32_t find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t, bool is_var = false);
     __device__ __noinline__ void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0);
     __device__ __forceinline__ void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0);
     __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0);
     __device__ __forceinline__ void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0);
+    __device__ __forceinline__ uint32_t bitfield_promoted_tid(uint32_t tid, uint8_t bw) const;
+    __device__ __noinline__ void emit_load_raw_nbytes(uint8_t dst, uint8_t breg, int32_t disp, uint32_t nbytes, uint8_t seg, uint8_t tmp);
+    __device__ __noinline__ void emit_store_raw_nbytes(uint8_t src, uint8_t breg, int32_t disp, uint32_t nbytes, uint8_t seg, uint8_t tmp);
     __device__ __noinline__ void emit_bitfield_extract(uint32_t tid, uint8_t bit_off, uint8_t bit_width);
+    __device__ __noinline__ void emit_bitfield_load_mem(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t bit_off, uint8_t bit_width, uint8_t seg = 0);
     __device__ __noinline__ void emit_bitfield_store(uint32_t tid, uint8_t dst_reg, uint8_t bit_off, uint8_t bit_width, uint8_t seg = 0);
+    __device__ __forceinline__ void emit_mfence();
+    __device__ __forceinline__ void emit_xchg_mr(uint8_t w, uint8_t base, int32_t disp, uint8_t reg);
+    __device__ __forceinline__ void emit_lock_xadd_mr(uint8_t w, uint8_t base, int32_t disp, uint8_t reg);
+    __device__ __forceinline__ void emit_lock_cmpxchg_mr(uint8_t w, uint8_t base, int32_t disp, uint8_t reg);
+    __device__ __forceinline__ void emit_lea_tls(uint8_t dst_reg, uint8_t is_ie, uint32_t sym_id, int32_t addend = 0);
+    __device__ __noinline__ void emit_atomic_store_val(uint32_t lv_tid, uint8_t base_reg, uint8_t seg = 0);
+    __device__ __noinline__ uint32_t emit_atomic_rmw(uint8_t binop, uint32_t lv_tid, uint32_t rhs_tid, bool is_post_inc_dec, int64_t inc_dec_step = 0);
+    __device__ __forceinline__ uint32_t char_lit_type(uint16_t fl) const;
+    __device__ __noinline__ uint16_t scan_str_concat_kind(uint32_t start_pos) const;
+    __device__ __noinline__ uint32_t emit_wide_str_rodata(uint32_t& out_len);
+    __device__ __noinline__ uint32_t emit_utf16_str_rodata(uint32_t& out_len);
+    __device__ __noinline__ uint32_t emit_utf8_str_rodata(uint32_t& out_len);
+    __device__ __noinline__ ExprVal emit_str_lit_expr();
     __device__ __forceinline__ void emit_cast(uint32_t from_tid, uint32_t to_tid);
     __device__ __noinline__ void emit_cast_slow(uint32_t from_tid, uint32_t to_tid);
     __device__ __noinline__ uint32_t emit_branch_cond_slow(uint32_t tid, bool jump_if_zero);
@@ -130,7 +173,7 @@ struct FuncCompilerT {
     __device__ __noinline__ bool try_extract_global_sym_expr(
         uint32_t es, uint32_t ee, bool allow_deref, uint32_t& out_sid, int64_t& out_add);
     __device__ __noinline__ bool try_gen_call_inline(int32_t direct_sym, int depth, ExprVal& out_val);
-    __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth);
+    __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth, uint32_t call_tok = UINT32_MAX);
     __device__ __noinline__ ExprVal gen_addr(int depth);
     __device__ __noinline__ ExprVal gen_primary_addr(int depth);
     __device__ __noinline__ ExprVal gen_postfix_addr(ExprVal v, int depth);
@@ -138,6 +181,10 @@ struct FuncCompilerT {
     __device__ __noinline__ ExprVal gen_primary_stmt_expr(int depth);
     __device__ __noinline__ bool try_gen_primary_complit(int depth, ExprVal& out);
     __device__ __noinline__ ExprVal gen_primary_builtin(uint8_t k, int depth);
+    __device__ __noinline__ int64_t classify_type_gcc(uint32_t tid) const;
+    __device__ __noinline__ bool resolve_generic_selection(int depth, uint32_t& out_win_s, uint32_t& out_win_e, uint32_t& out_after);
+    __device__ __noinline__ bool try_gen_atomic_builtin(const char* nm, uint32_t nl, int depth, ExprVal& out_val);
+    __device__ __noinline__ bool try_gen_named_builtin(uint64_t h, const char* nm, uint32_t nl, int depth, ExprVal& out_val);
     __device__ __noinline__ ExprVal gen_postfix(int depth);
     __device__ __noinline__ ExprVal gen_unary(int depth);
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid);
@@ -145,8 +192,8 @@ struct FuncCompilerT {
     __device__ __forceinline__ uint32_t int_lit_type(uint64_t val, uint16_t fl) const;
     __device__ __noinline__ bool try_peek_imm_leaf_slow(uint32_t& out_next, int64_t& out_val, uint32_t& out_tid) const;
     __device__ __forceinline__ bool try_peek_imm_leaf(uint32_t& out_next, int64_t& out_val, uint32_t& out_tid) const;
-    __device__ __noinline__ bool try_peek_local_scalar_leaf_slow(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid) const;
-    __device__ __forceinline__ bool try_peek_local_scalar_leaf(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid) const;
+    __device__ __noinline__ bool try_peek_local_scalar_leaf_slow(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid, int32_t* out_li = nullptr) const;
+    __device__ __forceinline__ bool try_peek_local_scalar_leaf(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid, int32_t* out_li = nullptr) const;
     __device__ __noinline__ bool try_fold_int_const(uint8_t op, uint32_t ltid, int64_t lv, uint32_t rtid, int64_t rv,
                                                     int64_t& out_v, uint32_t& out_tid) const;
     __device__ __forceinline__ bool try_emit_binary_op_imm(uint8_t op, uint32_t ltid, int64_t rval, uint32_t rtid, uint32_t& out_tid);
@@ -155,18 +202,6 @@ struct FuncCompilerT {
     __device__ __noinline__ uint32_t emit_binary_op_fast_ni(uint8_t op, uint32_t ltid, uint32_t rtid);
     __device__ __noinline__ bool try_gen_binop_arr_leaf(ExprVal& out_lhs);
     __device__ __noinline__ void skip_logical_rhs(uint8_t stop_op);
-
-    struct BinFrame {
-        uint8_t  kind;   // 0 = pending binary op (prec >= 3), 1 = opened non-cast '('
-        uint8_t  op;     // kind==0: binary op
-        uint8_t  prec;   // kind==0: operator precedence
-        uint8_t  flags;  // kind==0: bit0=lfloat, bit1=lhs_in_imm; kind==1: saved a.overflow
-        uint32_t u0;     // kind==0: decayed ltid;     kind==1: saved cur.end
-        uint32_t u1;     // kind==0: push_ir_pos;      kind==1: outer_rp
-        uint32_t u2;     // kind==0: after_push_pos;   kind==1: in_s
-        uint32_t u3;     // kind==0: push_rel_s;       kind==1: ir_s
-        int64_t  imm;    // kind==0: constant LHS val; kind==1: (save_la << 32) | rel_s
-    };
 
     __device__ __noinline__ ExprVal gen_binop(int min_prec, int depth);
     __device__ __noinline__ ExprVal gen_cond_tail(ExprVal c, uint32_t cond_s, uint32_t ir_s, uint32_t rel_s, bool ovf_s, int depth);
@@ -178,7 +213,9 @@ struct FuncCompilerT {
     __device__ __noinline__ bool try_count_static_int_array_fast(uint32_t& out_cnt) const;
     __device__ __noinline__ bool try_eval_fast_const_fp(uint32_t s, uint32_t e, double& out_d) const;
     __device__ __noinline__ bool try_emit_static_int_array_fast(uint32_t doff, uint32_t decl_tid);
+    __device__ __noinline__ bool eval_constexpr_init_bytes(uint32_t tid, uint8_t* dst, uint32_t max_sz, uint32_t base_off, int depth);
     __device__ __noinline__ void gen_local_decl(int depth);
+    __device__ __noinline__ void gen_static_assert();
     __device__ __noinline__ void gen_inline_asm(int depth);
     __device__ __forceinline__ bool if_cond_maybe_const(uint32_t cs, uint32_t ce) const;
     __device__ __noinline__ void gen_stmt_switch(int depth);

@@ -46,7 +46,7 @@ __global__ void k_vfs_dfa_reduce(
                 prev_def = true;
             }
         } else {
-            acc = op(acc, dfa_char_trans(c));
+            acc = op(acc, pp_dfa_trans_at(data, s + i, c));
             prev_def = false;
             if (c == '\n') nl++;
         }
@@ -81,7 +81,8 @@ __device__ __forceinline__ uint32_t vfs_scan_chunk_dirs(
                 if (prev != ' ' && prev != '\t') { ok = false; break; }
                 ls--;
             }
-            if (ok && ls >= 2 && data[ls - 1] == '\n' && data[ls - 2] == '\\') ok = false;
+            if (ok && ((ls >= 2 && data[ls - 1] == '\n' && data[ls - 2] == '\\') ||
+                       (ls >= 3 && data[ls - 1] == '\n' && data[ls - 2] == '\r' && data[ls - 3] == '\\'))) ok = false;
             if (ok) {
                 if (emit) {
                     uint32_t end_p = i + 1;
@@ -94,21 +95,23 @@ __device__ __forceinline__ uint32_t vfs_scan_chunk_dirs(
                             if (ch == '*' && end_p + 1 < n && data[end_p + 1] == '/') { in_bcom = false; end_p += 2; continue; }
                             end_p++; continue;
                         }
-                        if (ch == '\\' && end_p + 1 < n && data[end_p + 1] == '\n') { end_nl++; end_p += 2; continue; }
+                        uint32_t spl = pp_line_splice_len(data, end_p, n);
+                        if (spl) { end_nl++; end_p += spl; continue; }
                         if (ch == '\n') { end_nl++; end_p++; break; }
                         if (!in_str && !in_chr) {
                             if (ch == '/' && end_p + 1 < n && data[end_p + 1] == '*') { in_bcom = true; end_p += 2; continue; }
                             if (ch == '/' && end_p + 1 < n && data[end_p + 1] == '/') {
                                 end_p += 2;
                                 while (end_p < n && data[end_p] != '\n' && data[end_p] != '\0') {
-                                    if (data[end_p] == '\\' && end_p + 1 < n && data[end_p + 1] == '\n') { end_nl++; end_p += 2; }
+                                    uint32_t lspl = pp_line_splice_len(data, end_p, n);
+                                    if (lspl) { end_nl++; end_p += lspl; }
                                     else end_p++;
                                 }
                                 if (end_p < n && data[end_p] == '\n') { end_nl++; end_p++; }
                                 break;
                             }
                             if (ch == '"') in_str = true;
-                            else if (ch == '\'') in_chr = true;
+                            else if (ch == '\'' && !pp_is_digit_sep_quote(data, end_p, 0u)) in_chr = true;
                         } else if (in_str) {
                             if (ch == '\\' && end_p + 1 < n) { end_p += 2; continue; }
                             if (ch == '"') in_str = false;
@@ -133,7 +136,7 @@ __device__ __forceinline__ uint32_t vfs_scan_chunk_dirs(
                 cnt++;
             }
         }
-        st = dfa_apply(dfa_char_trans(c), st);
+        st = dfa_apply(pp_dfa_trans_at(data, i, c), st);
         if (c == '\n') nl++;
     }
     return cnt;
@@ -199,10 +202,11 @@ __global__ void k_vfs_dir_count(
                 if (prev != ' ' && prev != '\t') { ok = false; break; }
                 ls--;
             }
-            if (ok && ls >= 2 && data[ls - 1] == '\n' && data[ls - 2] == '\\') ok = false;
+            if (ok && ((ls >= 2 && data[ls - 1] == '\n' && data[ls - 2] == '\\') ||
+                       (ls >= 3 && data[ls - 1] == '\n' && data[ls - 2] == '\r' && data[ls - 3] == '\\'))) ok = false;
             if (ok) cnt++;
         }
-        st = dfa_apply(dfa_char_trans(c), st);
+        st = dfa_apply(pp_dfa_trans_at(data, s + off, c), st);
     }
     chunk_dcnt[cid] = cnt;
 }
@@ -393,6 +397,39 @@ __device__ __noinline__ uint32_t vfs_parse_define_shared(
     d.has_named_va = has_named_va;
     d.flags        = (num_params < 0 && blen == 0) ? VMD_EMPTY : 0;
 
+    // Validate C99 6.10.3.3: '##' cannot appear at either end of a macro replacement list
+    if (blen >= 2u) {
+        const char* bptr = clean + p;
+        if (bptr[0] == '#' && bptr[1] == '#') {
+            d.extra_flags |= VMDX_ERR_PASTE_EDGE;
+        } else if (bptr[blen - 1u] == '#' && bptr[blen - 2u] == '#') {
+            bool last_is_hh = false;
+            uint32_t bi = 0u;
+            while (bi < blen) {
+                char bc = bptr[bi];
+                if (bc == ' ' || bc == '\t') { bi++; continue; }
+                if (bc == '"' || bc == '\'') {
+                    last_is_hh = false;
+                    char q = bc; bi++;
+                    while (bi < blen && bptr[bi] != q) {
+                        if (bptr[bi] == '\\' && bi + 1u < blen) bi += 2u;
+                        else bi++;
+                    }
+                    if (bi < blen) bi++;
+                    continue;
+                }
+                if (bc == '#' && bi + 1u < blen && bptr[bi + 1u] == '#') {
+                    last_is_hh = true;
+                    bi += 2u;
+                    continue;
+                }
+                last_is_hh = false;
+                bi++;
+            }
+            if (last_is_hh) d.extra_flags |= VMDX_ERR_PASTE_EDGE;
+        }
+    }
+
     // Pass B over param list (only when pcnt > 0): emit directly into d_params!
     if (pcnt > 0) {
         uint32_t pstart = atomicAdd(d_num_params, (uint32_t)pcnt);
@@ -408,7 +445,15 @@ __device__ __noinline__ uint32_t vfs_parse_define_shared(
                     uint32_t ps = q;
                     while (q < clen && is_ident_cont_ch((unsigned char)clean[q])) q++;
                     uint32_t pl = q - ps;
-                    d_params[pstart + k] = {fnv1a_hash(clean + ps, pl), copy_txt(clean + ps, pl), pl};
+                    uint64_t ph = fnv1a_hash(clean + ps, pl);
+                    for (int j = 0; j < k; j++) {
+                        const VfsMacroParam& prev = d_params[pstart + j];
+                        if (prev.hash == ph && prev.len == pl && dev_streq(d_text + prev.off, prev.len, clean + ps, pl)) {
+                            d.extra_flags |= VMDX_ERR_DUP_PARAM;
+                            break;
+                        }
+                    }
+                    d_params[pstart + k] = {ph, copy_txt(clean + ps, pl), pl};
                     k++;
                     while (q < clen && (clean[q] == ' ' || clean[q] == '\t')) q++;
                     if (q + 2 < clen && clean[q] == '.' && clean[q+1] == '.' && clean[q+2] == '.') break;
@@ -446,15 +491,38 @@ __global__ void k_vfs_predecode_dirs(
     uint32_t g_end = (d.global_end > file_end) ? file_end : d.global_end;
 
     uint32_t dp = d.global_hash + 1;
-    while (dp < g_end && (data[dp] == ' ' || data[dp] == '\t')) dp++;
+    while (dp < g_end) {
+        if (data[dp] == ' ' || data[dp] == '\t') { dp++; continue; }
+        uint32_t spl = pp_line_splice_len(data, dp, g_end);
+        if (spl) { dp += spl; continue; }
+        break;
+    }
     uint32_t kw_s = dp;
     while (dp < g_end && is_ident_cont_ch((unsigned char)data[dp])) dp++;
+    const char* kw_ptr = data + kw_s;
     uint32_t kw_l = dp - kw_s;
+    char kw_buf[24];
+    if (dp < g_end && data[dp] == '\\' && pp_line_splice_len(data, dp, g_end) > 0u) {
+        uint32_t kl = 0;
+        for (uint32_t q = kw_s; q < dp && kl < sizeof(kw_buf); q++) kw_buf[kl++] = data[q];
+        while (dp < g_end) {
+            uint32_t spl = pp_line_splice_len(data, dp, g_end);
+            if (spl) { dp += spl; continue; }
+            if (is_ident_cont_ch((unsigned char)data[dp])) {
+                if (kl < sizeof(kw_buf)) kw_buf[kl++] = data[dp];
+                dp++;
+                continue;
+            }
+            break;
+        }
+        kw_ptr = kw_buf;
+        kw_l = kl;
+    }
     uint32_t rest_s = dp, rest_e = g_end;
     if (rest_e > rest_s && data[rest_e - 1] == '\n') rest_e--;
     uint32_t rlen = (rest_e > rest_s) ? (rest_e - rest_s) : 0;
 
-    if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "define")) {
+    if (kw_l == 6 && dev_streq_cstr(kw_ptr, 6, "define")) {
         d.kind = DIR_DEFINE;
         uint32_t did_m = vfs_parse_define_shared(
             data + rest_s, rlen,
@@ -463,8 +531,13 @@ __global__ void k_vfs_predecode_dirs(
             d_text, d_text_used, max_text,
             d_global_macro_bloom);
         d.macro_def_id = did_m;
-        if (did_m != UINT32_MAX) d.arg_hash = d_defs[did_m].name_hash;
-    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "undef")) {
+        if (did_m != UINT32_MAX) {
+            d.arg_hash = d_defs[did_m].name_hash;
+            if (d_defs[did_m].extra_flags & (VMDX_ERR_PASTE_EDGE | VMDX_ERR_DUP_PARAM)) {
+                d._pad[1] |= DIR_ERR_DEFINE_BAD;
+            }
+        }
+    } else if (kw_l == 5 && dev_streq_cstr(kw_ptr, 5, "undef")) {
         d.kind = DIR_UNDEF;
         uint32_t k = rest_s;
         while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
@@ -476,21 +549,21 @@ __global__ void k_vfs_predecode_dirs(
             d.arg_hash = fnv1a_hash(data + ns, k - ns);
             bloom_set_atomic(d_global_undef_bloom, PP_UBLOOM_MASK, d.arg_hash);
         }
-    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "ifdef")) {
+    } else if (kw_l == 5 && dev_streq_cstr(kw_ptr, 5, "ifdef")) {
         d.kind = DIR_IFDEF;
         uint32_t k = rest_s;
         while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
         uint32_t ns = k;
         while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
         if (k > ns) { d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns); }
-    } else if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "ifndef")) {
+    } else if (kw_l == 6 && dev_streq_cstr(kw_ptr, 6, "ifndef")) {
         d.kind = DIR_IFNDEF;
         uint32_t k = rest_s;
         while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
         uint32_t ns = k;
         while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
         if (k > ns) { d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns); }
-    } else if (kw_l == 2 && dev_streq_cstr(data + kw_s, 2, "if")) {
+    } else if (kw_l == 2 && dev_streq_cstr(kw_ptr, 2, "if")) {
         d.kind = DIR_IF;
         // Fast-fold simple `#if 0`, `#if 1`, `#if defined(X)`, `#if !defined(X)`!
         char cl[256]; uint32_t cln = 0;
@@ -539,7 +612,7 @@ __global__ void k_vfs_predecode_dirs(
             d.arg_off = rest_s;
             d.arg_len = rlen;
         }
-    } else if (kw_l == 4 && dev_streq_cstr(data + kw_s, 4, "elif")) {
+    } else if (kw_l == 4 && dev_streq_cstr(kw_ptr, 4, "elif")) {
         d.kind = DIR_ELIF;
         bool clean_expr = true;
         for (uint32_t q = rest_s; q < rest_e; q++) {
@@ -556,14 +629,34 @@ __global__ void k_vfs_predecode_dirs(
         d._pad[0] = clean_expr ? 1 : 0;
         d.arg_off = rest_s;
         d.arg_len = rlen;
-    } else if (kw_l == 4 && dev_streq_cstr(data + kw_s, 4, "else")) {
+    } else if (kw_l == 7 && dev_streq_cstr(kw_ptr, 7, "elifdef")) {
+        d.kind = DIR_ELIFDEF;
+        uint32_t k = rest_s;
+        while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
+        if (k < rest_e && is_ident_start_ch((unsigned char)data[k])) {
+            uint32_t ns = k;
+            while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
+            d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns);
+        }
+    } else if (kw_l == 8 && dev_streq_cstr(kw_ptr, 8, "elifndef")) {
+        d.kind = DIR_ELIFNDEF;
+        uint32_t k = rest_s;
+        while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
+        if (k < rest_e && is_ident_start_ch((unsigned char)data[k])) {
+            uint32_t ns = k;
+            while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
+            d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns);
+        }
+    } else if (kw_l == 4 && dev_streq_cstr(kw_ptr, 4, "else")) {
         d.kind = DIR_ELSE;
-    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "endif")) {
+    } else if (kw_l == 5 && dev_streq_cstr(kw_ptr, 5, "endif")) {
         d.kind = DIR_ENDIF;
-    } else if ((kw_l == 7 && dev_streq_cstr(data + kw_s, 7, "include")) ||
-               (kw_l == 12 && dev_streq_cstr(data + kw_s, 12, "include_next"))) {
+    } else if ((kw_l == 7 && dev_streq_cstr(kw_ptr, 7, "include")) ||
+               (kw_l == 12 && dev_streq_cstr(kw_ptr, 12, "include_next"))) {
         bool is_next = (kw_l == 12);
         d.kind = is_next ? DIR_INCLUDE_NEXT : DIR_INCLUDE;
+        d.arg_off = rest_s;
+        d.arg_len = rlen;
         char cl[384]; uint32_t cln = 0;
         pp_strip_comments_and_splice(data + rest_s, rlen, cl, sizeof(cl), cln);
         uint32_t k = 0; while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
@@ -580,13 +673,57 @@ __global__ void k_vfs_predecode_dirs(
         } else {
             d.resolved_fid = -2; // computed `#include MACRO`
         }
-    } else if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "pragma")) {
+    } else if (kw_l == 5 && dev_streq_cstr(kw_ptr, 5, "error")) {
+        d.kind = DIR_ERROR;
+        d.arg_off = rest_s;
+        d.arg_len = rlen;
+    } else if (kw_l == 7 && dev_streq_cstr(kw_ptr, 7, "warning")) {
+        d.kind = DIR_WARNING;
+        d.arg_off = rest_s;
+        d.arg_len = rlen;
+    } else if (kw_l == 4 && dev_streq_cstr(kw_ptr, 4, "line")) {
+        d.kind = DIR_LINE;
+        d.arg_off = rest_s;
+        d.arg_len = rlen;
+    } else if (kw_l == 6 && dev_streq_cstr(kw_ptr, 6, "pragma")) {
         char cl[128]; uint32_t cln = 0;
         pp_strip_comments_and_splice(data + rest_s, rlen, cl, sizeof(cl), cln);
         uint32_t k = 0; while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
         if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "once")) d.kind = DIR_PRAGMA_ONCE;
         else if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "pack") &&
                  (cln - k == 4 || !is_ident_cont_ch((unsigned char)cl[k + 4]))) d.kind = DIR_PRAGMA_PACK;
+        else if ((cln - k >= 10 && dev_streq_cstr(cl + k, 10, "push_macro") &&
+                  (cln - k == 10 || !is_ident_cont_ch((unsigned char)cl[k + 10]))) ||
+                 (cln - k >= 9 && dev_streq_cstr(cl + k, 9, "pop_macro") &&
+                  (cln - k == 9 || !is_ident_cont_ch((unsigned char)cl[k + 9])))) {
+            bool is_push = (cl[k + 1] == 'u');
+            k += is_push ? 10u : 9u;
+            while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
+            if (k < cln && cl[k] == '(') {
+                k++;
+                while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
+                if (k < cln && cl[k] == '"') {
+                    uint32_t ms = ++k;
+                    while (k < cln && cl[k] != '"') k++;
+                    uint32_t ml = k - ms;
+                    if (k < cln && ml > 0) {
+                        uint32_t rk = rest_s;
+                        while (rk + ml <= rest_e) {
+                            if (rk > rest_s && data[rk - 1] == '"' && dev_streq(data + rk, ml, cl + ms, ml) &&
+                                rk + ml < rest_e && data[rk + ml] == '"') {
+                                d.kind     = is_push ? DIR_PRAGMA_PUSH_MACRO : DIR_PRAGMA_POP_MACRO;
+                                d.arg_off  = rk;
+                                d.arg_len  = ml;
+                                d.arg_hash = fnv1a_hash(data + rk, ml);
+                                if (!is_push) bloom_set_atomic(d_global_undef_bloom, PP_UBLOOM_MASK, d.arg_hash);
+                                break;
+                            }
+                            rk++;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -676,6 +813,10 @@ __global__ void k_vfs_classify_macros(
             i++;
             while (i < bl) {
                 unsigned char nc = (unsigned char)b[i];
+                if (nc == '\'' && i + 1 < bl && is_ident_cont_ch((unsigned char)b[i + 1])) {
+                    i += 2;
+                    continue;
+                }
                 if (is_ident_cont_ch(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
                         i++;
@@ -695,12 +836,23 @@ __global__ void k_vfs_classify_macros(
                 h ^= (unsigned char)b[j++]; h *= 1099511628211ULL;
             }
             uint32_t ilen = j - i;
+            if (j < bl && pp_is_lit_prefix_for_quote(b + i, ilen, b[j])) {
+                char q = b[j++];
+                while (j < bl && b[j] != q) { if (b[j] == '\\' && j + 1 < bl) j += 2; else j++; }
+                if (j < bl) j++;
+                i = j; continue;
+            }
             bool is_spec = pp_is_special_builtin(b + i, ilen);
             bool in_gb = bloom_test_ldg(d_global_macro_bloom, PP_GBLOOM_MASK, h);
             if (simple && (is_spec || in_gb)) {
                 simple = false;
             }
             if (m.num_params >= 0) {
+                if (m.is_variadic && ilen == 10 && dev_streq_cstr(b + i, 10, "__VA_OPT__")) {
+                    uses_param = true;
+                    func_nr = false;
+                    i = j; continue;
+                }
                 bool is_param = false;
                 if (func_nr || !is_repeater) {
                     is_param = (m.is_variadic && !m.has_named_va && ilen == 11 && dev_streq_cstr(b + i, 11, "__VA_ARGS__"));
@@ -844,6 +996,12 @@ __global__ void k_vfs_classify_macros(
                         h ^= (unsigned char)b[j++]; h *= 1099511628211ULL;
                     }
                     uint32_t ilen = j - p;
+                    if (j < bl && pp_is_lit_prefix_for_quote(b + p, ilen, b[j])) {
+                        char q = b[j++];
+                        while (j < bl && b[j] != q) { if (b[j] == '\\' && j + 1 < bl) j += 2; else j++; }
+                        if (j < bl) j++;
+                        p = j; continue;
+                    }
                     int pidx = -1;
                     for (int k = 0; k < tot_p; k++) {
                         const VfsMacroParam& pr = d_params[m.param_start + k];
@@ -950,6 +1108,12 @@ __global__ void k_vfs_classify_macros(
                             ih ^= (unsigned char)b[j++]; ih *= 1099511628211ULL;
                         }
                         uint32_t il = j - p;
+                        if (j < bl && pp_is_lit_prefix_for_quote(b + p, il, b[j])) {
+                            char q = b[j++];
+                            while (j < bl && b[j] != q) { if (b[j] == '\\' && j + 1 < bl) j += 2; else j++; }
+                            if (j < bl) j++;
+                            p = j; continue;
+                        }
                         if ((il == pr.len && ih == pr.hash && dev_streq(d_text + pr.off, pr.len, b + p, il)) ||
                             pp_is_special_builtin(b + p, il) ||
                             bloom_test_ldg(d_global_macro_bloom, PP_GBLOOM_MASK, ih)) {
@@ -1132,6 +1296,12 @@ __global__ void k_vfs_propagate_heavy_macros(
             while (j < bl && is_ident_cont_ch((unsigned char)b[j])) {
                 h ^= (unsigned char)b[j++]; h *= 1099511628211ULL;
             }
+            if (j < bl && pp_is_lit_prefix_for_quote(b + i, j - i, b[j])) {
+                char q = b[j++];
+                while (j < bl && b[j] != q) { if (b[j] == '\\' && j + 1 < bl) j += 2; else j++; }
+                if (j < bl) j++;
+                i = j; continue;
+            }
             if (bloom_test_ldg(d_hbloom_in, PP_HBLOOM_MASK, h)) {
                 bloom_set_atomic(d_hbloom_out, PP_HBLOOM_MASK, m.name_hash);
                 return;
@@ -1188,12 +1358,14 @@ __global__ void k_vfs_classify_gaps(
             ws_only = false;
             if (c == '(') { pbal++; p++; continue; }
             if (c == ')') { if (pbal > 0) pbal--; p++; continue; }
-            if (c == '\\' && p + 1 < ge && data[p+1] == '\n') { raw_safe = false; p += 2; continue; }
+            uint32_t spl = pp_line_splice_len(data, p, ge);
+            if (spl) { raw_safe = false; p += spl; continue; }
             if (c == '"' || c == '\'') {
                 char q = (char)c; p++;
                 while (p < ge && data[p] != q) {
+                    uint32_t qspl = pp_line_splice_len(data, p, ge);
+                    if (qspl) { raw_safe = false; p += qspl; continue; }
                     if (data[p] == '\\' && p + 1 < ge) {
-                        if (data[p+1] == '\n') raw_safe = false;
                         p += 2;
                     } else p++;
                 }
@@ -1206,6 +1378,17 @@ __global__ void k_vfs_classify_gaps(
                 uint32_t j = p + 1;
                 while (j < ge && is_ident_cont_ch((unsigned char)data[j])) {
                     h ^= (unsigned char)data[j++]; h *= 1099511628211ULL;
+                }
+                if (j < ge && pp_is_lit_prefix_for_quote(data + p, j - p, data[j])) {
+                    char q = data[j++];
+                    while (j < ge && data[j] != q) {
+                        uint32_t qspl = pp_line_splice_len(data, j, ge);
+                        if (qspl) { raw_safe = false; j += qspl; continue; }
+                        if (data[j] == '\\' && j + 1 < ge) j += 2;
+                        else j++;
+                    }
+                    if (j < ge) j++;
+                    p = j; continue;
                 }
                 if (raw_safe && (pp_is_special_builtin(data + p, j - p) ||
                                  bloom_test_ldg(d_global_macro_bloom, PP_GBLOOM_MASK, h))) {
@@ -1228,7 +1411,7 @@ __global__ void k_vfs_classify_gaps(
         if (has_heavy) gf |= GAP_HAS_HEAVY;
     } else if (glen <= 8192u) {
         uint8_t dk = d_dirs[did].kind;
-        bool is_cond = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
+        bool is_cond = pp_is_cond_dir(dk);
         if (is_cond) {
             int pbal = 0;
             uint32_t p = gs;
@@ -1243,7 +1426,7 @@ __global__ void k_vfs_classify_gaps(
                     p += 2; while (p + 1 < ge && !(data[p] == '*' && data[p+1] == '/')) p++;
                     if (p + 1 < ge) p += 2; continue;
                 }
-                if (c == '"' || c == '\'') {
+                if (c == '"' || (c == '\'' && !pp_is_digit_sep_quote(data, p, gs))) {
                     char q = (char)c; p++;
                     while (p < ge && data[p] != q) { if (data[p] == '\\' && p + 1 < ge) p += 2; else p++; }
                     if (p < ge) p++; continue;
@@ -1280,21 +1463,29 @@ __global__ void k_vfs_link_if_and_guards(
     // 1. Link #if/#ifdef/#ifndef -> matching #elif/#else/#endif
     uint32_t stk_open[PP_MAX_IF_DEPTH];
     uint32_t stk_prev[PP_MAX_IF_DEPTH];
+    uint8_t  stk_saw_else[PP_MAX_IF_DEPTH];
     int sp = 0;
 
     for (uint32_t i = ds; i < de; i++) {
         uint8_t k = d_dirs[i].kind;
-        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
+        if (!pp_is_cond_dir(k)) continue; // Skip #define/#undef/#include/#pragma/#line/#error/#warning (~80% of dirs!)
         d_dirs[i].alt_dir_idx   = de;
         d_dirs[i].endif_dir_idx = de;
         if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
             if (sp < (int)PP_MAX_IF_DEPTH) {
                 stk_open[sp] = i;
                 stk_prev[sp] = i;
+                stk_saw_else[sp] = 0;
                 sp++;
             }
-        } else if (k == DIR_ELIF || k == DIR_ELIF_0 || k == DIR_ELIF_1 || k == DIR_ELSE) {
+        } else if (k == DIR_ELIF || k == DIR_ELIF_0 || k == DIR_ELIF_1 || k == DIR_ELIFDEF || k == DIR_ELIFNDEF || k == DIR_ELSE) {
             if (sp > 0) {
+                if (stk_saw_else[sp - 1]) {
+                    d_dirs[i]._pad[1] |= (k == DIR_ELSE) ? DIR_ERR_ELSE_AFTER_ELSE : DIR_ERR_ELIF_AFTER_ELSE;
+                    d_dirs[stk_open[sp - 1]]._pad[1] |= DIR_ERR_HAS_BAD_ELSE;
+                } else if (k == DIR_ELSE) {
+                    stk_saw_else[sp - 1] = 1;
+                }
                 uint32_t prev = stk_prev[sp - 1];
                 d_dirs[prev].alt_dir_idx = i;
                 stk_prev[sp - 1] = i;
@@ -1364,7 +1555,7 @@ __global__ void k_vfs_mark_mutable_macros(
     const VfsDirEntry& d = d_dirs[did];
     if (d.kind == DIR_DEFINE && d.macro_def_id != UINT32_MAX) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d_defs[d.macro_def_id].name_hash);
-    } else if (d.kind == DIR_UNDEF && d.arg_len > 0) {
+    } else if ((d.kind == DIR_UNDEF || d.kind == DIR_PRAGMA_POP_MACRO) && d.arg_len > 0) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d.arg_hash);
     } else if ((d.kind == DIR_INCLUDE || d.kind == DIR_INCLUDE_NEXT) && d.resolved_fid >= 0) {
         uint32_t tf = (uint32_t)d.resolved_fid;
@@ -1391,7 +1582,7 @@ __global__ void k_vfs_mark_reinc_tmpl_macros(
     const VfsDirEntry& d = d_dirs[did];
     if (d.kind == DIR_DEFINE && d.macro_def_id != UINT32_MAX) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d_defs[d.macro_def_id].name_hash);
-    } else if (d.kind == DIR_UNDEF && d.arg_len > 0) {
+    } else if ((d.kind == DIR_UNDEF || d.kind == DIR_PRAGMA_POP_MACRO) && d.arg_len > 0) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d.arg_hash);
     }
 }
@@ -1420,7 +1611,8 @@ __global__ void k_vfs_fold_tmpl_ifdefs(
         if (d.arg_len > 0 && !bloom_test_ldg(d_mut_bloom, PP_GBLOOM_MASK, d.arg_hash)) {
             const PpTuState& ts = d_tmpl_state[0];
             bool is_def = (bloom_test(ts.bloom, PP_BLOOM_MASK, d.arg_hash) &&
-                           pp_find_macro_epoch(ts, sh, vfs.d_data + d.arg_off, d.arg_len, d.arg_hash, ts.epoch) >= 0);
+                           pp_find_macro_epoch(ts, sh, vfs.d_data + d.arg_off, d.arg_len, d.arg_hash, ts.epoch) >= 0) ||
+                          (d.arg_len == 17u && dev_streq_cstr(vfs.d_data + d.arg_off, 17u, "__has_c_attribute"));
             bool cond = (d.kind == DIR_IFDEF) ? is_def : !is_def;
             d.kind = cond ? DIR_IF_1 : DIR_IF_0;
             if (d_folded_cnt) atomicAdd(d_folded_cnt, 1u);
@@ -1497,44 +1689,52 @@ struct IfBcCompiler {
             p++;
             return;
         }
-        if (c == '\'') {
-            p++;
-            int64_t cv = 0;
-            if (p < end && data[p] == '\\') {
-                p++;
-                if (p >= end) { ok = false; return; }
-                cv = (int64_t)decode_escape_char(data, p, end);
-            } else if (p < end && data[p] != '\'') {
-                cv = (unsigned char)data[p++];
-            } else { ok = false; return; }
-            if (p >= end || data[p] != '\'') { ok = false; return; }
-            p++;
-            emit(IBC_PUSH_INT, 0u, (uint64_t)cv);
-            return;
+        {
+            PpIfVal cv_lit{0, false};
+            if (pp_parse_char_lit(data, p, end, cv_lit)) {
+                emit(IBC_PUSH_INT, cv_lit.is_u ? 1u : 0u, (uint64_t)cv_lit.val);
+                return;
+            }
         }
         if (is_digit_ch(c)) {
             uint64_t v = 0; bool is_u = false;
             if (c == '0' && p + 1 < end && (data[p + 1] == 'x' || data[p + 1] == 'X')) {
                 p += 2;
-                while (p < end && is_xdigit_ch((unsigned char)data[p])) {
+                while (p < end) {
+                    if (data[p] == '\'' && p + 1 < end && is_xdigit_ch((unsigned char)data[p + 1])) { p++; continue; }
+                    if (!is_xdigit_ch((unsigned char)data[p])) break;
                     char ch = data[p++];
                     uint64_t d = (ch >= '0' && ch <= '9') ? (ch - '0') : (ch >= 'a' && ch <= 'f') ? (ch - 'a' + 10) : (ch - 'A' + 10);
                     v = (v << 4) | d;
                 }
             } else if (c == '0' && p + 1 < end && (data[p + 1] == 'b' || data[p + 1] == 'B')) {
                 p += 2;
-                while (p < end && (data[p] == '0' || data[p] == '1')) v = (v << 1) | (data[p++] - '0');
+                while (p < end) {
+                    if (data[p] == '\'' && p + 1 < end && (data[p + 1] == '0' || data[p + 1] == '1')) { p++; continue; }
+                    if (data[p] != '0' && data[p] != '1') break;
+                    v = (v << 1) | (data[p++] - '0');
+                }
             } else if (c == '0') {
                 p++;
-                while (p < end && data[p] >= '0' && data[p] <= '7') v = (v << 3) | (data[p++] - '0');
+                while (p < end) {
+                    if (data[p] == '\'' && p + 1 < end && data[p + 1] >= '0' && data[p + 1] <= '7') { p++; continue; }
+                    if (data[p] < '0' || data[p] > '7') break;
+                    v = (v << 3) | (data[p++] - '0');
+                }
             } else {
-                while (p < end && is_digit_ch((unsigned char)data[p])) v = v * 10ULL + (data[p++] - '0');
+                while (p < end) {
+                    if (data[p] == '\'' && p + 1 < end && is_digit_ch((unsigned char)data[p + 1])) { p++; continue; }
+                    if (!is_digit_ch((unsigned char)data[p])) break;
+                    v = v * 10ULL + (data[p++] - '0');
+                }
             }
-            while (p < end && (data[p] == 'u' || data[p] == 'U' || data[p] == 'l' || data[p] == 'L')) {
-                if (data[p] == 'u' || data[p] == 'U') is_u = true;
-                p++;
+            while (p < end) {
+                if (data[p] == 'u' || data[p] == 'U') { is_u = true; p++; }
+                else if (data[p] == 'l' || data[p] == 'L') { p++; }
+                else if (p + 1 < end && ((data[p] == 'w' && data[p + 1] == 'b') || (data[p] == 'W' && data[p + 1] == 'B'))) { p += 2; }
+                else break;
             }
-            if (p < end && is_ident_cont_ch((unsigned char)data[p])) { ok = false; return; }
+            if (p < end && (is_ident_cont_ch((unsigned char)data[p]) || data[p] == '\'')) { ok = false; return; }
             if (!is_u && v > 0x7fffffffffffffffULL) is_u = true;
             emit(IBC_PUSH_INT, is_u ? 1u : 0u, v);
             return;
@@ -1567,7 +1767,10 @@ struct IfBcCompiler {
             }
             if (c == '_' && nl >= 8u && data[ns + 1] == '_' &&
                 ((nl == 8u && (dev_streq_cstr(data + ns, 8u, "__LINE__") || dev_streq_cstr(data + ns, 8u, "__FILE__"))) ||
-                 (nl == 11u && dev_streq_cstr(data + ns, 11u, "__COUNTER__")))) {
+                 (nl == 11u && dev_streq_cstr(data + ns, 11u, "__COUNTER__")) ||
+                 (nl == 13u && dev_streq_cstr(data + ns, 13u, "__has_include")) ||
+                 (nl == 17u && dev_streq_cstr(data + ns, 17u, "__has_c_attribute")) ||
+                 (nl == 18u && dev_streq_cstr(data + ns, 18u, "__has_include_next")))) {
                 ok = false; return;
             }
             skip_ws();

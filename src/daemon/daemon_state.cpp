@@ -14,7 +14,7 @@ void DaemonState::invalidate_vram_caches() {
 
 void DaemonState::init_once() {
     cudaFree(0);
-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 57344));
     (void)gpu_dev_info();
     bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
     h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
@@ -66,4 +66,15 @@ int8_t* DaemonState::ensure_d_pch_id(size_t n) {
         d_pch_id_cap = n;
     }
     return d_tu_pch_id;
+}
+
+GpuDiagArena DaemonState::ensure_diag_arena() {
+    if (!d_diag_recs) {
+        CUDA_CHECK(cudaMalloc(&d_diag_recs, sizeof(GpuDiagRec) * GPU_MAX_DIAGS));
+        CUDA_CHECK(cudaMemsetAsync(d_diag_recs, 0, sizeof(GpuDiagRec) * GPU_MAX_DIAGS));
+    }
+    if (!d_diag_cnt) {
+        CUDA_CHECK(cudaMalloc(&d_diag_cnt, sizeof(uint32_t)));
+    }
+    return GpuDiagArena{d_diag_recs, d_diag_cnt, GPU_MAX_DIAGS};
 }

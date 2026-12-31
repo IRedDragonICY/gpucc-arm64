@@ -157,6 +157,9 @@ struct PpExpCtx {
     const char*        root_out_buf;
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
+    uint32_t           tu_id = 0u;
+    uint32_t           chunk_src_off = UINT32_MAX;
+    uint32_t           root_call_off = UINT32_MAX;
 };
 
 // Forward declaration
@@ -173,7 +176,7 @@ inline __device__ __noinline__ bool pp_is_clean_span(const char* s, uint32_t len
         char c = s[i];
         if (c == '(') { pd++; i++; }
         else if (c == ')') { if (--pd < 0) return false; i++; }
-        else if (c == '"' || c == '\'') {
+        else if (c == '"' || (c == '\'' && !pp_is_digit_sep_quote(s, i, 0u))) {
             char q = c; i++;
             while (i < e && s[i] != q) {
                 if (s[i] == '\\') { if (i + 1 >= e) return false; i += 2; }
@@ -196,7 +199,7 @@ __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_
     if (ilen < 8u || s[0] != '_' || s[1] != '_') return false;
     if (pp_is_special_builtin(s, ilen)) return true;
     if (ilen == 13u) return dev_streq_cstr(s, 13, "__has_include");
-    if (ilen == 17u) return dev_streq_cstr(s, 17, "__INCLUDE_LEVEL__");
+    if (ilen == 17u) return dev_streq_cstr(s, 17, "__INCLUDE_LEVEL__") || dev_streq_cstr(s, 17, "__has_c_attribute");
     if (ilen == 18u) return dev_streq_cstr(s, 18, "__has_include_next");
     return false;
 }
@@ -213,7 +216,7 @@ __device__ __forceinline__ bool pp_slice_needs_expand(
     while (k < len) {
         unsigned char c = (unsigned char)s[k];
         if (c == '/' || c == '\\') return true;
-        if (c == '"' || c == '\'') {
+        if (c == '"' || (c == '\'' && !pp_is_digit_sep_quote(s, k, 0u))) {
             char q = (char)c; k++;
             while (k < len && s[k] != q) {
                 if (s[k] == '\\' && k + 1 < len) { if (s[k + 1] == '\n') return true; k += 2; }
@@ -227,6 +230,10 @@ __device__ __forceinline__ bool pp_slice_needs_expand(
             k++;
             while (k < len) {
                 unsigned char nc = (unsigned char)s[k];
+                if (nc == '\'' && k + 1 < len && is_ident_cont_ch((unsigned char)s[k + 1])) {
+                    k += 2;
+                    continue;
+                }
                 if (is_ident_cont_ch(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
                         k++;
@@ -246,6 +253,17 @@ __device__ __forceinline__ bool pp_slice_needs_expand(
                 ih ^= (unsigned char)s[j++]; ih *= 1099511628211ULL;
             }
             uint32_t ilen = j - k;
+            if (j < len && s[j] == '\\') return true;
+            if (j < len && pp_is_lit_prefix_for_quote(s + k, ilen, s[j])) {
+                char q = s[j++];
+                while (j < len && s[j] != q) {
+                    if (s[j] == '\\' && j + 1 < len) { if (s[j + 1] == '\n') return true; j += 2; }
+                    else j++;
+                }
+                if (j < len) j++;
+                k = j;
+                continue;
+            }
             if (c == '_' && ilen >= 8 && s[k + 1] == '_') {
                 if constexpr (TRACK_MUT) {
                     if (pp_is_special_builtin_mut(s + k, ilen)) {
@@ -283,30 +301,65 @@ inline __device__ __noinline__ void pp_emit_arg_stringified(
     if (valid) {
         const char* a = arg_buf + aoff;
         uint32_t al = alen;
-        while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
-        while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-        bool in_str = false, in_chr = false, prev_sp = false;
-        for (uint32_t k = 0; k < al; k++) {
+        bool in_str = false, in_chr = false;
+        bool emitted_any = false, pending_sp = false;
+        for (uint32_t k = 0; k < al; ) {
+            uint32_t spl = pp_line_splice_len(a, k, al);
+            if (spl) { k += spl; continue; }
             char ch = a[k];
-            if (!in_str && !in_chr && is_space_ch((unsigned char)ch)) {
-                if (!prev_sp) { dst.putc(' '); prev_sp = true; }
-                continue;
+            if (!in_str && !in_chr) {
+                if (is_space_ch((unsigned char)ch)) {
+                    if (emitted_any) pending_sp = true;
+                    k++; continue;
+                }
+                if (ch == '/' && k + 1 < al && a[k + 1] == '*') {
+                    k += 2;
+                    while (k < al) {
+                        uint32_t cspl = pp_line_splice_len(a, k, al);
+                        if (cspl) { k += cspl; continue; }
+                        if (a[k] == '*' && k + 1 < al && a[k + 1] == '/') { k += 2; break; }
+                        k++;
+                    }
+                    if (emitted_any) pending_sp = true;
+                    continue;
+                }
+                if (ch == '/' && k + 1 < al && a[k + 1] == '/') {
+                    k += 2;
+                    while (k < al && a[k] != '\n') {
+                        uint32_t lspl = pp_line_splice_len(a, k, al);
+                        if (lspl) k += lspl;
+                        else k++;
+                    }
+                    if (emitted_any) pending_sp = true;
+                    continue;
+                }
+                if (pending_sp) { dst.putc(' '); pending_sp = false; }
             }
-            prev_sp = false;
+            emitted_any = true;
             if (ch == '"' && !in_chr) {
                 in_str = !in_str;
                 dst.putc('\\'); dst.putc('"');
+                k++;
             } else if (ch == '\\') {
                 dst.putc('\\');
                 if (in_str || in_chr) dst.putc('\\');
-                if (k + 1 < al && (in_str || in_chr)) {
-                    k++;
-                    if (a[k] == '"' || a[k] == '\\') dst.putc('\\');
-                    dst.putc(a[k]);
+                k++;
+                if (k < al && (in_str || in_chr)) {
+                    while (k < al) {
+                        uint32_t es = pp_line_splice_len(a, k, al);
+                        if (es) k += es;
+                        else break;
+                    }
+                    if (k < al) {
+                        if (a[k] == '"' || a[k] == '\\') dst.putc('\\');
+                        dst.putc(a[k]);
+                        k++;
+                    }
                 }
             } else {
                 if (ch == '\'' && !in_str) in_chr = !in_chr;
                 dst.putc(ch);
+                k++;
             }
         }
     }
@@ -339,16 +392,18 @@ inline __device__ __noinline__ int pp_collect_func_args(
     const char* in, uint32_t in_len, uint32_t& k,
     const VfsMacroDef& m,
     uint32_t* arg_off, uint32_t* arg_len, int max_args,
-    uint32_t& out_lines)
+    uint32_t& out_lines,
+    int* out_total_nargs = nullptr)
 {
-    int nargs = 0, pdepth = 1;
+    int nargs = 0, total_nargs = 0, pdepth = 1;
     uint32_t cur_as = k, arg_lines = 0;
     while (k < in_len && pdepth > 0) {
         while (k < in_len && PP_ARG_CC[(unsigned char)__ldg(in + k)] == 0) k++;
         if (k >= in_len) break;
         char ac = __ldg(in + k);
         if (ac == '\n') { arg_lines++; k++; continue; }
-        if (ac == '\\' && k + 1 < in_len && in[k + 1] == '\n') { arg_lines++; k += 2; continue; }
+        uint32_t spl = pp_line_splice_len(in, k, in_len);
+        if (spl) { arg_lines++; k += spl; continue; }
         if (ac == '/' && k + 1 < in_len && in[k + 1] == '/') {
             k += 2; while (k < in_len && in[k] != '\n') k++; continue;
         }
@@ -361,7 +416,7 @@ inline __device__ __noinline__ int pp_collect_func_args(
             if (k + 1 < in_len) k += 2;
             continue;
         }
-        if (ac == '"' || ac == '\'') {
+        if (ac == '"' || (ac == '\'' && !pp_is_digit_sep_quote(in, k, cur_as))) {
             char q = ac; k++;
             while (k < in_len && in[k] != q) {
                 if (in[k] == '\\' && k + 1 < in_len) k += 2;
@@ -374,10 +429,32 @@ inline __device__ __noinline__ int pp_collect_func_args(
         if (ac == ')') {
             pdepth--;
             if (pdepth == 0) {
-                if (nargs < max_args && !(nargs == 0 && m.num_params == 0 && !m.is_variadic)) {
-                    arg_off[nargs] = cur_as;
-                    arg_len[nargs] = k - cur_as;
-                    nargs++;
+                bool omit_empty_zero = false;
+                if (total_nargs == 0 && m.num_params == 0 && !m.is_variadic) {
+                    omit_empty_zero = true;
+                    uint32_t q = cur_as;
+                    while (q < k) {
+                        char qc = in[q];
+                        if (is_space_ch((unsigned char)qc)) { q++; continue; }
+                        if (qc == '/' && q + 1 < k && in[q + 1] == '/') {
+                            q += 2; while (q < k && in[q] != '\n') q++; continue;
+                        }
+                        if (qc == '/' && q + 1 < k && in[q + 1] == '*') {
+                            q += 2; while (q + 1 < k && !(in[q] == '*' && in[q + 1] == '/')) q++;
+                            if (q + 1 < k) q += 2;
+                            continue;
+                        }
+                        omit_empty_zero = false;
+                        break;
+                    }
+                }
+                if (!omit_empty_zero) {
+                    if (nargs < max_args) {
+                        arg_off[nargs] = cur_as;
+                        arg_len[nargs] = k - cur_as;
+                        nargs++;
+                    }
+                    total_nargs++;
                 }
                 k++; break;
             }
@@ -390,6 +467,7 @@ inline __device__ __noinline__ int pp_collect_func_args(
                     arg_len[nargs] = k - cur_as;
                     nargs++;
                 }
+                total_nargs++;
                 cur_as = k + 1;
             }
             k++; continue;
@@ -397,6 +475,7 @@ inline __device__ __noinline__ int pp_collect_func_args(
         k++;
     }
     out_lines = arg_lines;
+    if (out_total_nargs) *out_total_nargs = total_nargs;
     return nargs;
 }
 
@@ -474,6 +553,97 @@ static __device__ __constant__ const uint8_t PP_CC_SUB[256] = {
 
 inline __device__ __noinline__ void pp_out_puts_ni(PpOutBuf& out, const char* s, uint32_t n) {
     out.puts(s, n);
+}
+
+// Parse `__VA_OPT__(...)` starting at index `j` (just after `__VA_OPT__`).
+// Returns: 0 = ok (opt_s..opt_e trimmed content, after_opt past ')'), 1 = missing '(', 2 = unterminated '('
+inline __device__ __noinline__ int pp_parse_va_opt_ni(
+    const char* body, uint32_t blen, uint32_t j,
+    uint32_t& opt_s, uint32_t& opt_e, uint32_t& after_opt)
+{
+    uint32_t q = j;
+    while (q < blen && is_space_ch((unsigned char)body[q])) q++;
+    if (q >= blen || body[q] != '(') {
+        opt_s = j; opt_e = j; after_opt = j;
+        return 1;
+    }
+    uint32_t inner_s = q + 1u;
+    q = inner_s;
+    int pd = 1;
+    while (q < blen && pd > 0) {
+        char ch = body[q];
+        if (ch == '"' || (ch == '\'' && !pp_is_digit_sep_quote(body, q, inner_s))) {
+            q++;
+            while (q < blen && body[q] != ch) {
+                if (body[q] == '\\' && q + 1u < blen) q += 2u;
+                else q++;
+            }
+            if (q < blen) q++;
+            continue;
+        }
+        if (ch == '/' && q + 1u < blen && body[q + 1u] == '*') {
+            q += 2u;
+            while (q + 1u < blen && !(body[q] == '*' && body[q + 1u] == '/')) q++;
+            if (q + 1u < blen) q += 2u;
+            continue;
+        }
+        if (ch == '/' && q + 1u < blen && body[q + 1u] == '/') {
+            q += 2u;
+            while (q < blen && body[q] != '\n') q++;
+            continue;
+        }
+        if (ch == '(') pd++;
+        else if (ch == ')') {
+            pd--;
+            if (pd == 0) {
+                uint32_t s = inner_s, e = q;
+                while (s < e && is_space_ch((unsigned char)body[s])) s++;
+                while (e > s && is_space_ch((unsigned char)body[e - 1u])) e--;
+                opt_s = s; opt_e = e; after_opt = q + 1u;
+                return 0;
+            }
+        }
+        q++;
+    }
+    opt_s = inner_s; opt_e = blen; after_opt = blen;
+    return 2;
+}
+
+inline __device__ __noinline__ bool pp_slice_has_tokens_ni(const char* s, uint32_t len) {
+    uint32_t k = 0;
+    while (k < len) {
+        uint32_t spl = pp_line_splice_len(s, k, len);
+        if (spl) { k += spl; continue; }
+        unsigned char c = (unsigned char)s[k];
+        if (is_space_ch(c)) { k++; continue; }
+        if (c == '/' && k + 1u < len && s[k + 1u] == '*') {
+            k += 2u;
+            while (k + 1u < len && !(s[k] == '*' && s[k + 1u] == '/')) k++;
+            if (k + 1u < len) k += 2u;
+            else return false;
+            continue;
+        }
+        if (c == '/' && k + 1u < len && s[k + 1u] == '/') {
+            k += 2u;
+            while (k < len && s[k] != '\n') k++;
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline __device__ __noinline__ void pp_emit_va_opt_diag_ni(
+    const PpExpCtx& ctx, uint32_t cur_line, int err_code)
+{
+    if (!ctx.sh || !ctx.sh->diag.d_recs) return;
+    if (ctx.deps) ctx.deps->overflow = true;
+    uint32_t off = (ctx.chunk_src_off != UINT32_MAX && ctx.root_call_off != UINT32_MAX)
+                       ? (ctx.chunk_src_off + ctx.root_call_off) : 0u;
+    const char* msg = (err_code == 1) ? "'__VA_OPT__' must be followed by '('"
+                                      : "unterminated '__VA_OPT__' argument";
+    diag_emit_raw(ctx.sh->diag.d_recs, ctx.sh->diag.d_cnt, ctx.sh->diag.cap,
+                  ctx.tu_id, DIAG_ERROR, DSTG_PP_RAW, ctx.file_id, off, 10u, cur_line, 0u, msg);
 }
 
 

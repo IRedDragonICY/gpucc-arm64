@@ -1,5 +1,6 @@
 #pragma once
 #include "core/dev_utils.cuh"
+#include "core/diag.hpp"
 #include <cstdint>
 
 static constexpr uint32_t PP_MAX_PARAMS     = 64;
@@ -34,7 +35,22 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16
+    DIR_ELIFDEF      = 16,
+    DIR_ELIFNDEF     = 17,
+    DIR_PRAGMA_PACK  = 18,
+    DIR_LINE         = 19,
+    DIR_PRAGMA_PUSH_MACRO = 20,
+    DIR_PRAGMA_POP_MACRO  = 21,
+    DIR_ERROR             = 22,
+    DIR_WARNING           = 23
+};
+
+enum DirErrFlags : uint8_t {
+    DIR_ERR_NONE            = 0,
+    DIR_ERR_ELSE_AFTER_ELSE = 1 << 0,
+    DIR_ERR_ELIF_AFTER_ELSE = 1 << 1,
+    DIR_ERR_HAS_BAD_ELSE    = 1 << 2,
+    DIR_ERR_DEFINE_BAD      = 1 << 3
 };
 
 enum GapFlags : uint8_t {
@@ -90,6 +106,8 @@ enum VmdExtraFlags : uint8_t {
     VMDX_SINGLE_IDENT   = 1 << 3, // object-like macro whose trimmed body is a single identifier (alias candidate!)
     VMDX_PAREN_ARG      = 1 << 4, // VMD_FUNC_NO_RESCAN whose trimmed body is literally `param_k` or `(param_k)`!
     VMDX_SIMPLE_PASTE   = 1 << 5, // 1-param single `PFX##P` or `P##SFX` template with no other macros -> direct emit!
+    VMDX_ERR_PASTE_EDGE = 1 << 6, // invalid '##' at start or end of macro replacement list
+    VMDX_ERR_DUP_PARAM  = 1 << 7, // duplicate macro parameter name in #define parameter list
 };
 
 // Pre-compiled template segment for VMD_FUNC_NO_RESCAN macros (crushes gf128mul.c / xpmdec.c 5x-10x!)
@@ -319,6 +337,17 @@ struct PpIfFbCache {
     const uint32_t* global_bloom;
 };
 
+struct PpVFileEntry {
+    uint32_t off;
+    uint32_t len;
+};
+
+struct PpMacroPushEntry {
+    uint64_t name_hash;
+    uint32_t def_id;   // UINT32_MAX if macro was undefined when pushed
+    uint32_t name_len;
+};
+
 struct PpVfsShared {
     const VfsMacroDef*   defs;
     const VfsMacroParam* params;
@@ -327,6 +356,13 @@ struct PpVfsShared {
     uint32_t             tmpl_pp_len;
     const IfBcInst*      if_bc;
     const VfsNrSeg*      nr_segs;
+    PpVFileEntry*        vfiles;
+    char*                vfile_text;
+    uint32_t*            vfile_bumps; // [0]=vfile_cnt, [1]=text_used
+    uint32_t             vfile_cap;
+    uint32_t             vfile_text_cap;
+    GpuDiagArena         diag;
+    uint32_t             compile_flags;
 };
 
 // Enriched VFS Directive Entry (built ONCE in Pass 0!)
@@ -403,6 +439,9 @@ struct PpIncFrame {
     uint32_t base_nl;
     uint32_t act_idx; // non-zero act_end => ftlc-style Pass-1 header replay frame!
     uint32_t act_end;
+    int32_t  line_bias; // virtual line offset set by #line directive
+    int32_t  vfile_id;  // -1 = real VFS file_id, >=0 = index into sh.vfiles
+    uint32_t entry_if_sp; // if_sp upon entering this file (prevents cross-file #endif/#else)
 };
 
 struct VfsSubChunk {
@@ -494,6 +533,80 @@ __device__ __forceinline__ bool bloom_test_ldg(const uint32_t* bloom, uint32_t m
     return ((__ldg(&bloom[b1 >> 5]) >> (b1 & 31)) & 1u) && ((__ldg(&bloom[b2 >> 5]) >> (b2 & 31)) & 1u);
 }
 
+__device__ __forceinline__ bool pp_is_cond_dir(uint8_t dk) {
+    return (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || (dk >= DIR_ELIF_0 && dk <= DIR_ELIFNDEF);
+}
+
+// True if s[pos] == '\'' is a C23 digit separator (follows an ident/digit char other than L/u/U/u8 prefix),
+// rather than a character literal opener.
+__device__ __forceinline__ bool pp_is_digit_sep_quote(const char* s, uint32_t pos, uint32_t base = 0u) {
+    if (pos <= base) return false;
+    unsigned char p1 = (unsigned char)s[pos - 1u];
+    if (!is_ident_cont_ch(p1)) return false;
+    if (p1 == 'L' || p1 == 'u' || p1 == 'U') {
+        if (pos <= base + 1u || !is_ident_cont_ch((unsigned char)s[pos - 2u])) return false;
+    } else if (p1 == '8' && pos >= base + 2u && s[pos - 2u] == 'u') {
+        if (pos <= base + 2u || !is_ident_cont_ch((unsigned char)s[pos - 3u])) return false;
+    }
+    return true;
+}
+
+// Context-aware DFA transition for '\'' that keeps S_CODE/S_SLASH in S_CODE on digit separators
+// while still closing S_CHR -> S_CODE inside character literals like 'a' or '1'!
+__device__ __forceinline__ uint64_t pp_dfa_trans_at(const char* data, uint32_t pos, unsigned char c) {
+    if (c == '\'' && pp_is_digit_sep_quote(data, pos, 0u)) {
+        return dfa_pack(S_CODE, S_LCOM, S_BCOM, S_STR, S_STR, S_CODE, S_CHR, S_CODE, S_BCOM);
+    }
+    return dfa_char_trans(c);
+}
+
+__device__ __forceinline__ uint32_t pp_line_splice_len(const char* s, uint32_t i, uint32_t n) {
+    if (s[i] != '\\') return 0u;
+    if (i + 1u < n && s[i + 1u] == '\n') return 2u;
+    if (i + 2u < n && s[i + 1u] == '\r' && s[i + 2u] == '\n') return 3u;
+    return 0u;
+}
+
+// Returns true if (id, ilen) is a C99/C11/C23 char/string literal encoding prefix
+// immediately followed (with no whitespace) by quote character q ('\'' or '"').
+__device__ __forceinline__ bool pp_is_lit_prefix_for_quote(const char* id, uint32_t ilen, char q) {
+    if (q != '\'' && q != '"') return false;
+    if (ilen == 1u) {
+        char c0 = id[0];
+        return c0 == 'L' || c0 == 'u' || c0 == 'U';
+    }
+    if (ilen == 2u) {
+        return id[0] == 'u' && id[1] == '8';
+    }
+    return false;
+}
+
+// Returns true if adjacent characters p and n would fuse into a single C99 pp-token
+__device__ __forceinline__ bool pp_tokens_would_fuse(unsigned char p, unsigned char n) {
+    if (p <= ' ' || n <= ' ') return false;
+    if ((is_ident_cont_ch(p) || p == '.') && (is_ident_cont_ch(n) || n == '.')) return true;
+    if ((p == 'e' || p == 'E' || p == 'p' || p == 'P') && (n == '+' || n == '-')) return true;
+    if ((p == 'L' || p == 'u' || p == 'U' || p == '8') && (n == '"' || n == '\'')) return true;
+    if (n == '=') {
+        return p == '+' || p == '-' || p == '*' || p == '/' || p == '%' ||
+               p == '&' || p == '|' || p == '^' || p == '!' || p == '=' ||
+               p == '<' || p == '>';
+    }
+    switch (p) {
+        case '+': return n == '+';
+        case '-': return n == '-' || n == '>';
+        case '<': return n == '<' || n == ':' || n == '%';
+        case '>': return n == '>';
+        case '&': return n == '&';
+        case '|': return n == '|';
+        case '/': return n == '/' || n == '*';
+        case '#': return n == '#';
+        case ':': return n == '>';
+        case '%': return n == '>' || n == ':';
+        default:  return false;
+    }
+}
+
 // ============================================================
 // VFS Path Normalization & Lookup
 
@@ -503,7 +616,8 @@ inline __device__ __noinline__ void pp_strip_comments_and_splice(
     uint32_t o = 0, i = 0;
     bool prev_ws = false;
     while (i < slen && o + 1 < dcap) {
-        if (src[i] == '\\' && i + 1 < slen && src[i + 1] == '\n') { i += 2; continue; }
+        uint32_t spl = pp_line_splice_len(src, i, slen);
+        if (spl) { i += spl; continue; }
         if (src[i] == '/' && i + 1 < slen && src[i + 1] == '/') break;
         if (src[i] == '/' && i + 1 < slen && src[i + 1] == '*') {
             i += 2;
@@ -512,10 +626,12 @@ inline __device__ __noinline__ void pp_strip_comments_and_splice(
             if (i + 1 < slen) i += 2;
             continue;
         }
-        if (src[i] == '"' || src[i] == '\'') {
+        if (src[i] == '"' || (src[i] == '\'' && !pp_is_digit_sep_quote(src, i, 0u))) {
             prev_ws = false;
             char q = src[i]; dst[o++] = src[i++];
             while (i < slen && src[i] != q && o + 2 < dcap) {
+                uint32_t qspl = pp_line_splice_len(src, i, slen);
+                if (qspl) { i += qspl; continue; }
                 if (src[i] == '\\' && i + 1 < slen) { dst[o++] = src[i++]; dst[o++] = src[i++]; }
                 else dst[o++] = src[i++];
             }
@@ -530,7 +646,7 @@ inline __device__ __noinline__ void pp_strip_comments_and_splice(
         prev_ws = false;
         dst[o++] = ch;
     }
-    while (o > 0 && (dst[o - 1] == ' ' || dst[o - 1] == '\t' || dst[o - 1] == '\n')) o--;
+    while (o > 0 && (dst[o - 1] == ' ' || dst[o - 1] == '\t' || dst[o - 1] == '\n' || dst[o - 1] == '\r')) o--;
     out_len = o;
 }
 

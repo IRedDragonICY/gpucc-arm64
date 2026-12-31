@@ -197,7 +197,10 @@ void HostVfsBuilder::scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector
         uint32_t m_cr = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_cr));
         while (__builtin_expect(m_cr != 0, 0)) {
             uint32_t bit = (uint32_t)__builtin_ctz(m_cr);
-            base[i + bit] = ' ';
+            size_t pos = i + bit;
+            if (!(pos > 0 && base[pos - 1] == '\\' && pos + 1 < rd && base[pos + 1] == '\n')) {
+                base[pos] = ' ';
+            }
             m_cr &= m_cr - 1;
         }
         uint32_t m_h = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_hash));
@@ -215,7 +218,10 @@ void HostVfsBuilder::scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector
         uint32_t m_cr = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_cr));
         while (__builtin_expect(m_cr != 0, 0)) {
             uint32_t bit = (uint32_t)__builtin_ctz(m_cr);
-            base[i + bit] = ' ';
+            size_t pos = i + bit;
+            if (!(pos > 0 && base[pos - 1] == '\\' && pos + 1 < rd && base[pos + 1] == '\n')) {
+                base[pos] = ' ';
+            }
             m_cr &= m_cr - 1;
         }
         uint32_t m_h = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_hash));
@@ -227,7 +233,11 @@ void HostVfsBuilder::scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector
     }
 #endif
     for (; i < rd; i++) {
-        if (base[i] == '\r') base[i] = ' ';
+        if (base[i] == '\r') {
+            if (!(i > 0 && base[i - 1] == '\\' && i + 1 < rd && base[i + 1] == '\n')) {
+                base[i] = ' ';
+            }
+        }
         else if (base[i] == '#') handle_hash(base + i);
     }
 }
@@ -853,10 +863,26 @@ std::string HostVfsBuilder::build_predefs_string(
     }
 
     std::string pd;
-    pd.reserve(4096);
+    pd.reserve(8192);
     pd += "#define __STDC__ 1\n";
     pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
-    pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
+    uint32_t std_bits = compile_flags & CF_STD_MASK;
+    if (std_bits == CF_STD_C89) {
+        // C89/C90: omit __STDC_VERSION__
+    } else if (std_bits == CF_STD_C23) {
+        pd += "#define __STDC_VERSION__ 202311L\n";
+    } else if (std_bits == CF_STD_C17) {
+        pd += "#define __STDC_VERSION__ 201710L\n";
+    } else if (std_bits == CF_STD_C11) {
+        pd += "#define __STDC_VERSION__ 201112L\n";
+    } else {
+        // C99 / GNU99 (or legacy compile_flags == 0)
+        if ((is_kernel && !(compile_flags & CF_STRICT_C99)) || is_c11) {
+            pd += "#define __STDC_VERSION__ 201112L\n";
+        } else {
+            pd += "#define __STDC_VERSION__ 199901L\n";
+        }
+    }
     pd +=
         "#define __GPUCC__ 1\n"
         "#define __x86_64__ 1\n"
@@ -867,6 +893,7 @@ std::string HostVfsBuilder::build_predefs_string(
         "#define _LP64 1\n"
         "#define __linux__ 1\n"
         "#define __linux 1\n"
+        "#define __gnu_linux__ 1\n"
         "#define linux 1\n"
         "#define __unix__ 1\n"
         "#define __unix 1\n"
@@ -874,6 +901,7 @@ std::string HostVfsBuilder::build_predefs_string(
         "#define __ELF__ 1\n"
         "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
         "#define __ORDER_BIG_ENDIAN__ 4321\n"
+        "#define __ORDER_PDP_ENDIAN__ 3412\n"
         "#define __BYTE_ORDER__ 1234\n"
         "#define __FLOAT_WORD_ORDER__ 1234\n"
         "#define __SIZEOF_POINTER__ 8\n"
@@ -884,36 +912,147 @@ std::string HostVfsBuilder::build_predefs_string(
         "#define __SIZEOF_FLOAT__ 4\n"
         "#define __SIZEOF_DOUBLE__ 8\n"
         "#define __SIZEOF_LONG_DOUBLE__ 16\n"
+        "#define __FLT_RADIX__ 2\n"
+        "#define __DECIMAL_DIG__ 21\n"
+        "#define __FLT_MANT_DIG__ 24\n"
+        "#define __FLT_DIG__ 6\n"
+        "#define __FLT_MIN_EXP__ (-125)\n"
+        "#define __FLT_MIN_10_EXP__ (-37)\n"
+        "#define __FLT_MAX_EXP__ 128\n"
+        "#define __FLT_MAX_10_EXP__ 38\n"
+        "#define __FLT_MAX__ 3.40282346638528859811704183484516925e+38F\n"
+        "#define __FLT_MIN__ 1.17549435082228750796873653722224568e-38F\n"
+        "#define __FLT_EPSILON__ 1.19209289550781250000000000000000000e-7F\n"
+        "#define __FLT_DENORM_MIN__ 1.40129846432481707092372958328991613e-45F\n"
+        "#define __DBL_MANT_DIG__ 53\n"
+        "#define __DBL_DIG__ 15\n"
+        "#define __DBL_MIN_EXP__ (-1021)\n"
+        "#define __DBL_MIN_10_EXP__ (-307)\n"
+        "#define __DBL_MAX_EXP__ 1024\n"
+        "#define __DBL_MAX_10_EXP__ 308\n"
+        "#define __DBL_MAX__ ((double)1.79769313486231570814527423731704357e+308L)\n"
+        "#define __DBL_MIN__ ((double)2.22507385850720138309023271733240406e-308L)\n"
+        "#define __DBL_EPSILON__ ((double)2.22044604925031308084726333618164062e-16L)\n"
+        "#define __DBL_DENORM_MIN__ ((double)4.94065645841246544176568792868221372e-324L)\n"
+        "#define __LDBL_MANT_DIG__ 64\n"
+        "#define __LDBL_DIG__ 18\n"
+        "#define __LDBL_MIN_EXP__ (-16381)\n"
+        "#define __LDBL_MIN_10_EXP__ (-4931)\n"
+        "#define __LDBL_MAX_EXP__ 16384\n"
+        "#define __LDBL_MAX_10_EXP__ 4932\n"
+        "#define __LDBL_MAX__ 1.79769313486231570814527423731704357e+308L\n"
+        "#define __LDBL_MIN__ 2.22507385850720138309023271733240406e-308L\n"
+        "#define __LDBL_EPSILON__ 2.22044604925031308084726333618164062e-16L\n"
         "#define __SIZEOF_INT128__ 16\n"
         "#define __SIZEOF_SIZE_T__ 8\n"
         "#define __SIZEOF_PTRDIFF_T__ 8\n"
         "#define __SIZEOF_WCHAR_T__ 4\n"
+        "#define __SIZEOF_WINT_T__ 4\n"
         "#define __CHAR_BIT__ 8\n"
-        "#define __SCHAR_MAX__ 127\n"
-        "#define __SHRT_MAX__ 32767\n"
-        "#define __INT_MAX__ 2147483647\n"
-        "#define __LONG_MAX__ 9223372036854775807L\n"
-        "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
-        "#define __SIZE_TYPE__ unsigned long\n"
-        "#define __PTRDIFF_TYPE__ long\n"
+        "#define __SCHAR_MAX__ 0x7f\n"
+        "#define __SHRT_MAX__ 0x7fff\n"
+        "#define __INT_MAX__ 0x7fffffff\n"
+        "#define __LONG_MAX__ 0x7fffffffffffffffL\n"
+        "#define __LONG_LONG_MAX__ 0x7fffffffffffffffLL\n"
+        "#define __WCHAR_MAX__ 0x7fffffff\n"
+        "#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)\n"
+        "#define __WINT_MAX__ 0xffffffffU\n"
+        "#define __WINT_MIN__ 0U\n"
+        "#define __SIG_ATOMIC_MAX__ 0x7fffffff\n"
+        "#define __SIG_ATOMIC_MIN__ (-__SIG_ATOMIC_MAX__ - 1)\n"
+        "#define __SIZE_MAX__ 0xffffffffffffffffUL\n"
+        "#define __PTRDIFF_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INTMAX_MAX__ 0x7fffffffffffffffL\n"
+        "#define __UINTMAX_MAX__ 0xffffffffffffffffUL\n"
+        "#define __INTPTR_MAX__ 0x7fffffffffffffffL\n"
+        "#define __UINTPTR_MAX__ 0xffffffffffffffffUL\n"
+        "#define __INT8_MAX__ 0x7f\n"
+        "#define __INT16_MAX__ 0x7fff\n"
+        "#define __INT32_MAX__ 0x7fffffff\n"
+        "#define __INT64_MAX__ 0x7fffffffffffffffL\n"
+        "#define __UINT8_MAX__ 0xff\n"
+        "#define __UINT16_MAX__ 0xffff\n"
+        "#define __UINT32_MAX__ 0xffffffffU\n"
+        "#define __UINT64_MAX__ 0xffffffffffffffffUL\n"
+        "#define __INT_LEAST8_MAX__ 0x7f\n"
+        "#define __INT_LEAST16_MAX__ 0x7fff\n"
+        "#define __INT_LEAST32_MAX__ 0x7fffffff\n"
+        "#define __INT_LEAST64_MAX__ 0x7fffffffffffffffL\n"
+        "#define __UINT_LEAST8_MAX__ 0xff\n"
+        "#define __UINT_LEAST16_MAX__ 0xffff\n"
+        "#define __UINT_LEAST32_MAX__ 0xffffffffU\n"
+        "#define __UINT_LEAST64_MAX__ 0xffffffffffffffffUL\n"
+        "#define __INT_FAST8_MAX__ 0x7f\n"
+        "#define __INT_FAST16_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT_FAST32_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT_FAST64_MAX__ 0x7fffffffffffffffL\n"
+        "#define __UINT_FAST8_MAX__ 0xff\n"
+        "#define __UINT_FAST16_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_FAST32_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_FAST64_MAX__ 0xffffffffffffffffUL\n"
+        "#define __SIZE_TYPE__ long unsigned int\n"
+        "#define __PTRDIFF_TYPE__ long int\n"
         "#define __WCHAR_TYPE__ int\n"
         "#define __WINT_TYPE__ unsigned int\n"
-        "#define __INTMAX_TYPE__ long\n"
-        "#define __UINTMAX_TYPE__ unsigned long\n"
-        "#define __INTPTR_TYPE__ long\n"
-        "#define __UINTPTR_TYPE__ unsigned long\n"
+        "#define __SIG_ATOMIC_TYPE__ int\n"
+        "#define __INTMAX_TYPE__ long int\n"
+        "#define __UINTMAX_TYPE__ long unsigned int\n"
+        "#define __INTPTR_TYPE__ long int\n"
+        "#define __UINTPTR_TYPE__ long unsigned int\n"
         "#define __INT8_TYPE__ signed char\n"
-        "#define __INT16_TYPE__ short\n"
+        "#define __INT16_TYPE__ short int\n"
         "#define __INT32_TYPE__ int\n"
-        "#define __INT64_TYPE__ long\n"
+        "#define __INT64_TYPE__ long int\n"
         "#define __UINT8_TYPE__ unsigned char\n"
-        "#define __UINT16_TYPE__ unsigned short\n"
+        "#define __UINT16_TYPE__ short unsigned int\n"
         "#define __UINT32_TYPE__ unsigned int\n"
-        "#define __UINT64_TYPE__ unsigned long\n"
+        "#define __UINT64_TYPE__ long unsigned int\n"
+        "#define __INT_LEAST8_TYPE__ signed char\n"
+        "#define __INT_LEAST16_TYPE__ short int\n"
+        "#define __INT_LEAST32_TYPE__ int\n"
+        "#define __INT_LEAST64_TYPE__ long int\n"
+        "#define __UINT_LEAST8_TYPE__ unsigned char\n"
+        "#define __UINT_LEAST16_TYPE__ short unsigned int\n"
+        "#define __UINT_LEAST32_TYPE__ unsigned int\n"
+        "#define __UINT_LEAST64_TYPE__ long unsigned int\n"
+        "#define __INT_FAST8_TYPE__ signed char\n"
+        "#define __INT_FAST16_TYPE__ long int\n"
+        "#define __INT_FAST32_TYPE__ long int\n"
+        "#define __INT_FAST64_TYPE__ long int\n"
+        "#define __UINT_FAST8_TYPE__ unsigned char\n"
+        "#define __UINT_FAST16_TYPE__ long unsigned int\n"
+        "#define __UINT_FAST32_TYPE__ long unsigned int\n"
+        "#define __UINT_FAST64_TYPE__ long unsigned int\n"
         "#define __DATE__ \"Dec 26 2026\"\n"
         "#define __TIME__ \"00:00:00\"\n"
-        "#define _Pragma(x)\n"
-        "#define static_assert _Static_assert\n";
+        "#define _Pragma(x)\n";
+    if (cf_is_c11_plus(compile_flags) || is_c11) {
+        pd +=
+            "#define __STDC_UTF_16__ 1\n"
+            "#define __STDC_UTF_32__ 1\n"
+            "#define __STDC_NO_COMPLEX__ 1\n"
+            "#define __CHAR16_TYPE__ short unsigned int\n"
+            "#define __CHAR32_TYPE__ unsigned int\n"
+            "#define __ATOMIC_RELAXED 0\n"
+            "#define __ATOMIC_CONSUME 1\n"
+            "#define __ATOMIC_ACQUIRE 2\n"
+            "#define __ATOMIC_RELEASE 3\n"
+            "#define __ATOMIC_ACQ_REL 4\n"
+            "#define __ATOMIC_SEQ_CST 5\n"
+            "#define __GCC_ATOMIC_BOOL_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_CHAR_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_SHORT_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_INT_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_LONG_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_LLONG_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_POINTER_LOCK_FREE 2\n";
+    }
+    if (cf_is_c23(compile_flags)) {
+        pd += "#define __CHAR8_TYPE__ unsigned char\n";
+    }
     if (compile_flags & CF_UNSIGNED_CHAR) {
         pd += "#define __CHAR_UNSIGNED__ 1\n";
     }

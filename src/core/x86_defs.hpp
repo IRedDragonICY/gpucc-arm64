@@ -40,6 +40,10 @@ enum ElfRelocType : uint8_t {
     R_X86_64_GOTPCREL      = 9,
     R_X86_64_32            = 10,
     R_X86_64_32S           = 11,
+    R_X86_64_DTPOFF64      = 17,
+    R_X86_64_DTPOFF32      = 21,
+    R_X86_64_GOTTPOFF      = 22,
+    R_X86_64_TPOFF32       = 23,
     R_X86_64_REX_GOTPCRELX = 42
 };
 
@@ -318,6 +322,38 @@ struct X64EncoderBase {
     GPUCC_HD void cvtsi2ss64(uint8_t xd, uint8_t rs) { self().emit8(0xF3); rex(true, xd, 0, rs); self().emit8(0x0F); self().emit8(0x2A); modrm(3, xd, rs); }
     GPUCC_HD void cvttsd2si64(uint8_t rd, uint8_t xs) { self().emit8(0xF2); rex(true, rd, 0, xs); self().emit8(0x0F); self().emit8(0x2C); modrm(3, rd, xs); }
     GPUCC_HD void cvttss2si64(uint8_t rd, uint8_t xs) { self().emit8(0xF3); rex(true, rd, 0, xs); self().emit8(0x0F); self().emit8(0x2C); modrm(3, rd, xs); }
+
+    // ---- Hardware Atomics (x86-64 LOCK / MFENCE / XCHG) ----
+    GPUCC_HD void mfence() { self().emit8(0x0F); self().emit8(0xAE); self().emit8(0xF0); }
+    GPUCC_HD void xchg_mr(uint8_t width, uint8_t base, int32_t disp, uint8_t reg) {
+        if (width == 2) self().emit8(0x66);
+        if (width == 8) rex(true, reg, 0, base);
+        else if (width == 1 && (reg >= 4 || base >= 8)) rex_force(false, reg, 0, base);
+        else rex(false, reg, 0, base);
+        self().emit8(width == 1 ? 0x86 : 0x87);
+        emit_mem_disp(reg, base, disp);
+    }
+    GPUCC_HD void lock_xadd_mr(uint8_t width, uint8_t base, int32_t disp, uint8_t reg) {
+        if (width == 2) self().emit8(0x66);
+        self().emit8(0xF0); // LOCK prefix
+        if (width == 8) rex(true, reg, 0, base);
+        else if (width == 1 && (reg >= 4 || base >= 8)) rex_force(false, reg, 0, base);
+        else rex(false, reg, 0, base);
+        self().emit8(0x0F);
+        self().emit8(width == 1 ? 0xC0 : 0xC1);
+        emit_mem_disp(reg, base, disp);
+    }
+    GPUCC_HD void lock_cmpxchg_mr(uint8_t width, uint8_t base, int32_t disp, uint8_t reg) {
+        if (width == 2) self().emit8(0x66);
+        self().emit8(0xF0); // LOCK prefix
+        if (width == 8) rex(true, reg, 0, base);
+        else if (width == 1 && (reg >= 4 || base >= 8)) rex_force(false, reg, 0, base);
+        else rex(false, reg, 0, base);
+        self().emit8(0x0F);
+        self().emit8(width == 1 ? 0xB0 : 0xB1);
+        emit_mem_disp(reg, base, disp);
+    }
+
     GPUCC_HD void raw_bytes(const uint8_t* b, uint8_t n) {
         for (uint8_t i = 0; i < n; i++) self().emit8(b[i]);
     }

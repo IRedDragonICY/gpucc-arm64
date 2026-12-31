@@ -524,14 +524,70 @@ __global__ void k_par_plan_splits(
     }
 
     if (best_sw_len >= par_min_region && best_sw_len * 2u >= fj.tok_len) {
+        auto skip_inner_switch = [&](uint32_t& pos, uint32_t lim) {
+            pos++; // consume TK_SWITCH
+            if (pos < lim && __ldg(kinds + pos) == TK_LPAREN) {
+                uint32_t sp = __ldg(match + pos);
+                if (sp != UINT32_MAX && sp < lim) {
+                    pos = sp + 1u;
+                } else {
+                    int pd = 1; pos++;
+                    while (pos < lim && pd > 0) {
+                        uint8_t pk = __ldg(kinds + pos++);
+                        if (pk == TK_LPAREN) pd++;
+                        else if (pk == TK_RPAREN) pd--;
+                    }
+                }
+            }
+            if (pos < lim && __ldg(kinds + pos) == TK_LBRACE) {
+                uint32_t sb = __ldg(match + pos);
+                if (sb != UINT32_MAX && sb < lim) { pos = sb + 1u; return; }
+            }
+            // Single-statement inner `switch (x) case 0: ...;` without `{}`
+            while (pos < lim && (__ldg(kinds + pos) == TK_CASE || __ldg(kinds + pos) == TK_DEFAULT)) {
+                pos++;
+                while (pos < lim && __ldg(kinds + pos) != TK_COLON) {
+                    uint8_t ck = __ldg(kinds + pos);
+                    if (ck == TK_LPAREN || ck == TK_LBRACK) {
+                        uint32_t cm = __ldg(match + pos);
+                        if (cm != UINT32_MAX && cm < lim) { pos = cm + 1u; continue; }
+                    }
+                    pos++;
+                }
+                if (pos < lim && __ldg(kinds + pos) == TK_COLON) pos++;
+            }
+        };
         uint32_t n_arms = 0;
         uint32_t p = best_sw_lb + 1u;
         bool prev_was_case_colon = false;
         while (p < best_sw_rb) {
             uint8_t k = __ldg(kinds + p);
+            if (k == TK_SWITCH) {
+                skip_inner_switch(p, best_sw_rb);
+                prev_was_case_colon = false;
+                continue;
+            }
             if (k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK) {
                 uint32_t m = __ldg(match + p);
                 if (m == UINT32_MAX || m >= best_sw_rb) { n_arms = 0; break; }
+                // Abort PAR_SWITCH only if a `{ ... }` BEFORE the first top-level `case` contains `case`/`default`
+                // (pre-arm skeleton would drop those cases; post-arm `{ ... case X: ... }` like sqlite3VdbeExec's
+                // OP_SorterNext/OP_Prev/OP_Next is compiled inside a single chunk and preserves all nested cases!).
+                if (k == TK_LBRACE && n_arms == 0u) {
+                    bool duff = false;
+                    uint32_t q = p + 1u;
+                    while (q < m) {
+                        uint8_t qk = __ldg(kinds + q);
+                        if (qk == TK_SWITCH) {
+                            skip_inner_switch(q, m);
+                            continue;
+                        } else if (qk == TK_CASE || qk == TK_DEFAULT) {
+                            duff = true; break;
+                        }
+                        q++;
+                    }
+                    if (duff) { n_arms = 0; break; }
+                }
                 p = m + 1u;
                 prev_was_case_colon = false;
                 continue;
@@ -791,7 +847,7 @@ __global__ void k_par_stitch(
     // 1. Copy PREFIX [0 .. hole_ir_pos) with suffix branch shifting
     for (uint32_t i = tid; i < pd.hole_ir_pos; i += blockDim.x) {
         IrOp o = skel_ops[i];
-        if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
+        if ((o.op == IR_JMP || o.op == IR_JCC || (o.op == IR_LEA && o.r2 == 255u)) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[i] = o;
@@ -800,7 +856,7 @@ __global__ void k_par_stitch(
     // 2. Copy SUFFIX [suffix_skel_pos .. skel_ir_len) with suffix branch shifting
     for (uint32_t i = tid; i < s_suffix_len; i += blockDim.x) {
         IrOp o = skel_ops[pd.suffix_skel_pos + i];
-        if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
+        if ((o.op == IR_JMP || o.op == IR_JCC || (o.op == IR_LEA && o.r2 == 255u)) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[s_suffix_base + i] = o;
@@ -814,7 +870,7 @@ __global__ void k_par_stitch(
         uint32_t cbase = s_chunk_base[c];
         for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x) {
             IrOp o = c_ops[i];
-            if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX) {
+            if ((o.op == IR_JMP || o.op == IR_JCC || (o.op == IR_LEA && o.r2 == 255u)) && o.imm != UINT32_MAX) {
                 o.imm += (uint64_t)cbase;
             }
             dst[cbase + i] = o;
@@ -904,9 +960,16 @@ __global__ void k_par_stitch(
             return UINT32_MAX;
         };
 
+        int32_t stitch_err = 0;
         for (uint32_t g = 0; g < pd.skel_num_gotos; g++) {
             uint32_t tgt = find_lbl(pd.skel_gotos[g]);
             if (tgt != UINT32_MAX) dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
+            else if (pd.skel_gotos[g].inline_id == 0u) {
+                const char* gnm = tu_str_ptr(env, d_src, pd.skel_gotos[g].off);
+                tu_emit_diag_slice(env, DIAG_ERROR, DSTG_CODEGEN, pd.skel_gotos[g].off, pd.skel_gotos[g].len,
+                                   "label '", gnm, pd.skel_gotos[g].len, "' used but not defined");
+                stitch_err = 1;
+            }
         }
         for (uint32_t c = 0; c < pd.num_chunks; c++) {
             if (s_chunk_drop[c]) continue;
@@ -915,11 +978,17 @@ __global__ void k_par_stitch(
             for (uint32_t g = 0; g < cr.num_gotos; g++) {
                 uint32_t tgt = find_lbl(cr.gotos[g]);
                 if (tgt != UINT32_MAX) dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
+                else if (cr.gotos[g].inline_id == 0u) {
+                    const char* gnm = tu_str_ptr(env, d_src, cr.gotos[g].off);
+                    tu_emit_diag_slice(env, DIAG_ERROR, DSTG_CODEGEN, cr.gotos[g].off, cr.gotos[g].len,
+                                       "label '", gnm, cr.gotos[g].len, "' used but not defined");
+                    stitch_err = 1;
+                }
             }
         }
 
         d_meta[jid] = {s_final_ir_off, s_final_len, 0, 0};
-        d_jobs[jid].error_code = 0;
+        d_jobs[jid].error_code = stitch_err;
     }
 }
 
@@ -1385,6 +1454,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     if (lane == 0u) {
         my_sc->memo_epoch  = 1u;
         my_sc->cache_epoch = 1u;
+        my_sc->dscr.init();
     }
     __syncwarp();
     if (lane != 0u) return;
@@ -1407,9 +1477,10 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             return;
         }
 
-        my_sc->dscr.field_sp = 0;
-        my_sc->dscr.param_sp = 0;
+        my_sc->dscr.init(nullptr, nullptr, nullptr, 0u, fj.tu_id);
         my_sc->if_jmp_sp     = 0;
+        my_sc->bin_sp        = 0;
+        my_sc->call_arg_sp   = 0;
 
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
         fc = {};
@@ -1471,9 +1542,10 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             return;
         }
         cr.ir_off = ir_off;
-        my_sc->dscr.field_sp = 0;
-        my_sc->dscr.param_sp = 0;
+        my_sc->dscr.init(nullptr, nullptr, nullptr, 0u, fj.tu_id);
         my_sc->if_jmp_sp     = 0;
+        my_sc->bin_sp        = 0;
+        my_sc->call_arg_sp   = 0;
 
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
         fc = {};

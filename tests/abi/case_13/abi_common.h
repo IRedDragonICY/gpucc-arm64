@@ -1,0 +1,43 @@
+/* Auto-generated System V AMD64 Cross-ABI test header (seed=3002) */
+#ifndef ABI_COMMON_H
+#define ABI_COMMON_H
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int g_abi_checks;
+
+typedef struct SBf0_s {
+    unsigned int a : 5;
+    signed int b : 7;
+    unsigned int c : 9;
+    signed int d : 11;
+} SBf0;
+
+SBf0 abi_bitfield_0(SBf0 byval, SBf0 *byptr, int32_t tag, double dx);
+typedef struct SBf1_s {
+    unsigned int a : 7;
+    signed int b : 10;
+    unsigned int c : 12;
+    unsigned int : 0;
+    signed int d : 25;
+    unsigned int e : 29;
+    double x;
+    int64_t y;
+} SBf1;
+
+SBf1 abi_bitfield_1(SBf1 byval, SBf1 *byptr, int32_t tag, double dx);
+typedef struct SBf2_s {
+    unsigned int a : 11;
+    signed int b : 13;
+    unsigned int c : 15;
+    double d;
+} SBf2;
+
+SBf2 abi_bitfield_2(SBf2 byval, SBf2 *byptr, int32_t tag, double dx);
+
+#endif /* ABI_COMMON_H */

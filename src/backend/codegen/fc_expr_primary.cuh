@@ -6,11 +6,13 @@
 // Emit function call! `fn_val` has either callee function type or fn-ptr type;
 // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
-__device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
+__device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_call(uint32_t fn_tid, int32_t direct_sym, int depth, uint32_t call_tok) {
     // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
     // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
     if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
-        env->syms[direct_sym].is_inline_asm == 3 && cur.kind() == TK_LPAREN) {
+        env->syms[direct_sym].is_inline_asm == 3 && cur.kind() == TK_LPAREN &&
+        fn_tid < env->max_types && env->types[fn_tid].kind == TY_FUNC &&
+        env->types[fn_tid].base == TID_VOID && !tu_is_strict_c99(*env)) {
         uint32_t lp = cur.pos;
         uint32_t rp = 0;
         {
@@ -48,8 +50,10 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (try_gen_call_inline(direct_sym, depth, inl_res)) return inl_res;
         }
     }
-    const TypeRec& ft = env->types[fn_tid];
-    uint32_t rtid = (ft.kind == TY_FUNC) ? ft.base : TID_I32;
+    TypeRec fallback_ft{};
+    fallback_ft.kind = TY_FUNC; fallback_ft.is_complete = 1; fallback_ft.size = 8; fallback_ft.align = 8; fallback_ft.base = TID_I32;
+    const TypeRec& ft = (fn_tid < env->max_types) ? env->types[fn_tid] : fallback_ft;
+    uint32_t rtid = (ft.kind == TY_FUNC && ft.base < env->max_types) ? ft.base : TID_I32;
     bool is_var = (ft.kind == TY_FUNC && ft.is_variadic != 0);
     uint32_t nparams = (ft.kind == TY_FUNC) ? ft.members_count : 0;
 
@@ -59,20 +63,14 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         ret_slot = alloc_stack(env->types[rtid].size, env->types[rtid].align);
     }
 
-    // Parse and evaluate arguments right-to-left? No, evaluate left-to-right into temp stack slots
-    // so nested calls inside arguments NEVER collide!
-    static constexpr int MAX_CALL_ARGS = 32;
-    struct ArgSlot {
-        uint32_t tid;
-        int32_t  rbp_off;
-        uint8_t  cls_lo, cls_hi, n_eb; // for structs <= 16B
-        bool     is_agg_mem;
-    };
-    ArgSlot args[MAX_CALL_ARGS];
+    // Parse and evaluate arguments left-to-right into temp stack slots
+    // using per-worker VRAM sc->call_args[] (LIFO-safe across nested calls -> saves ~600B CUDA stack per call!)
+    uint32_t arg_base = sc->call_arg_sp;
     int nargs = 0;
     int32_t f_before_args = frame_used;
     bool any_arg_expr_alloc = false;
 
+    uint32_t lp_tok = cur.pos;
     cur.match(TK_LPAREN);
     while (cur.pos < cur.end && cur.kind() != TK_RPAREN && cur.kind() != TK_EOF) {
         uint32_t arg_before = cur.pos;
@@ -85,13 +83,19 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (ak0 == TK_INT) {
                 uint64_t val = cur.tok_val();
                 a.mov_ri64(RAX, val);
-                av = {int_lit_type(val, cur.tok_flags()), false, 0, 0};
+                av = {int_lit_type(val, cur.tok_flags()), false, 0, 0, 0, 0, 0, (val == 0ULL) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
                 cur.pos++; arg_fast = true;
             } else if (ak0 == TK_CHAR) {
-                a.mov_ri64(RAX, cur.tok_val());
-                av = {TID_I32, false, 0, 0};
+                uint64_t cv = cur.tok_val();
+                a.mov_ri64(RAX, cv);
+                av = {char_lit_type(cur.tok_flags()), false, 0, 0, 0, 0, 0, (cv == 0ULL) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
                 cur.pos++; arg_fast = true;
-            } else if (ak0 == TK_STR) {
+            } else if (ak0 == TK_TRUE || ak0 == TK_FALSE) {
+                uint64_t bv = (ak0 == TK_TRUE) ? 1ULL : 0ULL;
+                a.mov_ri64(RAX, bv);
+                av = {TID_BOOL, false, 0, 0, 0, 0, 0, (bv == 0ULL) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
+                cur.pos++; arg_fast = true;
+            } else if (ak0 == TK_STR && !(cur.tok_flags() & (TF_WIDE | TF_UTF8 | TF_CHAR16 | TF_CHAR32))) {
                 uint32_t slen = 0;
                 uint32_t roff = emit_string_to_rodata(cur, *env, slen);
                 a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
@@ -103,14 +107,14 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                     const LocalVar& lv = sc->locals[li];
                     if (lv.kind == 3) {
                         a.mov_ri64(RAX, (uint64_t)lv.enum_val);
-                        av = {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
+                        av = {lv.type_id ? lv.type_id : TID_I32, false, 0, 0, 0, 0, 0, (lv.enum_val == 0) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
                         cur.pos++; arg_fast = true;
                     } else if (lv.kind == 0) {
                         const TypeRec& lt = env->types[lv.type_id];
                         if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                             lt.kind != TY_I128 && lt.kind != TY_U128 && lt.kind != TY_VOID && lt.kind != TY_FUNC) {
                             emit_load(lv.type_id, RBP, lv.rbp_off);
-                            av = {lv.type_id, true, 0, 0};
+                            av = {lv.type_id, true, 0, 0, 0, 0, (uint8_t)(sc->local_const_mask[li] & 0x3Fu), sc->local_flags[li], arg_before};
                             cur.pos++; arg_fast = true;
                         }
                     }
@@ -120,10 +124,15 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         if (!arg_fast) av = gen_assign(depth + 1);
         if (frame_used != f_pre_arg) any_arg_expr_alloc = true;
         uint32_t atid = ty_decay(*env, av.type_id);
+        if (atid < env->max_types && env->types[atid].kind == TY_VOID) {
+            emit_err_at(arg_before, "invalid use of void expression");
+        }
 
         // Convert argument to parameter type (or default argument promotions for variadics!)
         if (nargs < (int)nparams) {
-            uint32_t ptid = env->params[ft.members_start + nargs].type_id;
+            const FuncParamRec& fpar = env->params[ft.members_start + nargs];
+            uint32_t ptid = fpar.type_id;
+            check_assign_compat(ptid, fpar.const_mask, av, arg_before, false);
             if (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128) {
                 emit_cast(atid, ptid);
                 atid = ptid;
@@ -138,18 +147,19 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             }
         }
 
-        if (nargs < MAX_CALL_ARGS) {
-            ArgSlot& as = args[nargs++];
+        if (sc->call_arg_sp < FC_MAX_CALL_ARGS) {
+            CallArgSlot& as = sc->call_args[sc->call_arg_sp++];
+            nargs++;
             as.tid = atid;
             as.cls_lo = as.cls_hi = as.n_eb = 0;
-            as.is_agg_mem = false;
+            as.flags = 0;
             if (ty_is_agg(env->types[atid])) {
                 uint32_t sz = env->types[atid].size;
-                as.rbp_off = alloc_stack(sz ? sz : 8, 8);
+                as.rbp_off = alloc_stack(sz ? ((sz + 7u) & ~7u) : 8u, 8);
                 emit_store(atid, RBP, as.rbp_off);
                 SysvClass sc_cls = classify_sysv_agg(*env, atid);
                 as.cls_lo = sc_cls.lo; as.cls_hi = sc_cls.hi; as.n_eb = sc_cls.n_eightbytes;
-                as.is_agg_mem = (sc_cls.n_eightbytes == 0 && sz > 0);
+                if (sc_cls.n_eightbytes == 0 && sz > 0) as.flags |= 1u;
             } else {
                 as.rbp_off = alloc_stack(8, 8);
                 if (ty_is_float(env->types[atid])) {
@@ -160,10 +170,43 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 }
             }
         }
-        if (!cur.match(TK_COMMA)) break;
+        if (cur.kind() == TK_COMMA) {
+            cur.pos++;
+            if (cur.kind() == TK_RPAREN) {
+                emit_err_at(cur.pos, "expected expression");
+                break;
+            }
+        } else if (cur.kind() == TK_RPAREN) {
+            break;
+        } else {
+            emit_err_at(cur.pos, "expected ')' before token");
+            int pd = 0;
+            while (cur.pos < cur.end) {
+                uint8_t rk = cur.kind();
+                if (rk == TK_LPAREN) pd++;
+                else if (rk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                else if ((rk == TK_SEMI || rk == TK_RBRACE) && pd == 0) break;
+                cur.pos++;
+            }
+            break;
+        }
         if (cur.pos == arg_before) break;
     }
-    cur.match(TK_RPAREN);
+    expect_tok(TK_RPAREN, "expected ')' before token");
+
+    // Check prototype argument count (C99 §6.5.2.2p2)
+    bool has_proto = (ft.kind == TY_FUNC) &&
+                     (nparams > 0u || is_var ||
+                      (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
+                       (env->syms[direct_sym].sym_flags & SYMF_HAS_PROTO) != 0u));
+    if (has_proto) {
+        uint32_t err_t = (call_tok != UINT32_MAX) ? call_tok : lp_tok;
+        if (nargs < (int)nparams) {
+            emit_err_at(err_t, "too few arguments to function call");
+        } else if (!is_var && nargs > (int)nparams) {
+            emit_err_at(err_t, "too many arguments to function call");
+        }
+    }
 
     // Save indirect callee function pointer if not direct call
     int32_t fn_ptr_slot = 0;
@@ -178,14 +221,21 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     int gp_idx = ret_mem ? 1 : 0;
     int fp_idx = 0;
     int stack_qwords = 0;
-    bool on_stack[MAX_CALL_ARGS];
+    uint32_t max_stk_align = 16u;
+    CallArgSlot* args = sc->call_args + arg_base;
 
     for (int i = 0; i < nargs; i++) {
-        on_stack[i] = false;
+        args[i].flags &= ~2u;
         const TypeRec& at = env->types[args[i].tid];
         if (ty_is_agg(at)) {
-            if (args[i].is_agg_mem) {
-                on_stack[i] = true;
+            if (args[i].flags & 1u) {
+                args[i].flags |= 2u;
+                if (at.align >= 16) {
+                    uint32_t al = (at.align > 64u) ? 64u : (uint32_t)at.align;
+                    if (al > max_stk_align) max_stk_align = al;
+                    int aq = (int)(al >> 3);
+                    stack_qwords = (stack_qwords + aq - 1) & ~(aq - 1);
+                }
                 stack_qwords += (int)((at.size + 7) / 8);
             } else {
                 int need_gp = (args[i].cls_lo == SYSV_INT ? 1 : 0) + (args[i].n_eb == 2 && args[i].cls_hi == SYSV_INT ? 1 : 0);
@@ -194,39 +244,74 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                     gp_idx += need_gp;
                     fp_idx += need_fp;
                 } else {
-                    on_stack[i] = true;
+                    args[i].flags |= 2u;
+                    if (at.align >= 16) {
+                        uint32_t al = (at.align > 64u) ? 64u : (uint32_t)at.align;
+                        if (al > max_stk_align) max_stk_align = al;
+                        int aq = (int)(al >> 3);
+                        stack_qwords = (stack_qwords + aq - 1) & ~(aq - 1);
+                    }
                     stack_qwords += (int)((at.size + 7) / 8);
                 }
             }
         } else if (ty_is_float(at)) {
-            if (fp_idx < 8) fp_idx++;
-            else { on_stack[i] = true; stack_qwords++; }
+            if (at.kind == TY_F80) {
+                args[i].flags |= 2u;
+                if (stack_qwords & 1) stack_qwords++;
+                stack_qwords += 2;
+            } else if (fp_idx < 8) fp_idx++;
+            else { args[i].flags |= 2u; stack_qwords++; }
         } else {
             if (gp_idx < 6) gp_idx++;
-            else { on_stack[i] = true; stack_qwords++; }
+            else { args[i].flags |= 2u; stack_qwords++; }
         }
     }
 
-    // Dynamic 16-byte stack alignment + stack arg space!
-    int32_t stack_bytes = ((stack_qwords * 8 + 15) & ~15);
+    // Dynamic 16/32/64-byte stack alignment + stack arg space!
+    int32_t stk_al = (int32_t)max_stk_align;
+    int32_t stack_bytes = ((stack_qwords * 8 + stk_al - 1) & ~(stk_al - 1));
     a.mov_rr64(R11, RSP);
-    a.sub_ri64(RSP, 16);
-    a.and_ri64(RSP, -16);
+    a.sub_ri64(RSP, stk_al);
+    a.and_ri64(RSP, -stk_al);
     a.mov_mr64(RSP, 0, R11); // saved original RSP at [rsp + stack_bytes]!
     if (stack_bytes > 0) a.sub_ri64(RSP, stack_bytes);
 
     // Populate stack arguments at [rsp + off]
     int32_t stk_off = 0;
     for (int i = 0; i < nargs; i++) {
-        if (!on_stack[i]) continue;
+        if (!(args[i].flags & 2u)) continue;
         const TypeRec& at = env->types[args[i].tid];
         if (ty_is_agg(at)) {
+            if (at.align >= 16) {
+                int32_t al = (int32_t)((at.align > 64u) ? 64u : (uint32_t)at.align);
+                stk_off = (stk_off + al - 1) & ~(al - 1);
+            }
             int nq = (int)((at.size + 7) / 8);
-            for (int q = 0; q < nq; q++) {
-                a.mov_rm64(RAX, RBP, args[i].rbp_off + q * 8);
-                a.mov_mr64(RSP, stk_off + q * 8, RAX);
+            if (nq <= 8) {
+                for (int q = 0; q < nq; q++) {
+                    a.mov_rm64(RAX, RBP, args[i].rbp_off + q * 8);
+                    a.mov_mr64(RSP, stk_off + q * 8, RAX);
+                }
+            } else {
+                a.lea(RSI, RBP, args[i].rbp_off, at.size);
+                a.lea(RDI, RSP, stk_off);
+                a.mov_ri64(RCX, at.size);
+                a.rep_movsb();
             }
             stk_off += nq * 8;
+        } else if (at.kind == TY_F80) {
+            stk_off = (stk_off + 15) & ~15;
+            if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms && !env->syms[direct_sym].is_defined) {
+                // Extern libc call (e.g. printf("%Lf")): convert internal 64-bit IEEE-754 double to x87 80-bit extended!
+                a.lea(RAX, RBP, args[i].rbp_off, 16u);
+                a.lea(RCX, RSP, stk_off);
+                static const uint8_t f64_to_f80[4] = {0xDD, 0x00, 0xDB, 0x39}; // fldl (%rax); fstpt (%rcx)
+                a.raw_bytes(f64_to_f80, 4);
+            } else {
+                a.mov_rm64(RAX, RBP, args[i].rbp_off);
+                a.mov_mr64(RSP, stk_off, RAX);
+            }
+            stk_off += 16;
         } else {
             a.mov_rm64(RAX, RBP, args[i].rbp_off);
             a.mov_mr64(RSP, stk_off, RAX);
@@ -241,7 +326,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         a.lea(GP_REGS[gp_idx++], RBP, ret_slot, env->types[rtid].size ? env->types[rtid].size : 8);
     }
     for (int i = 0; i < nargs; i++) {
-        if (on_stack[i]) continue;
+        if (args[i].flags & 2u) continue;
         const TypeRec& at = env->types[args[i].tid];
         if (ty_is_agg(at)) {
             if (args[i].cls_lo == SYSV_INT) a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
@@ -257,6 +342,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
         }
     }
+    sc->call_arg_sp = arg_base;
 
     // SysV AMD64 variadic rule: AL = number of XMM registers passed (0..8)
     if (is_var || nparams == 0) {
@@ -312,14 +398,19 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 // Evaluate lvalue address into RAX (does NOT dereference final object!)
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_addr(int depth) {
-    if (depth > 128) return {TID_I32, true, 0, 0};
+    if (depth > 256) return {TID_I32, true, 0, 0};
     uint8_t k = cur.kind();
     if (k == TK_STAR) {
+        uint32_t star_tok = cur.pos;
         cur.pos++;
         ExprVal v = gen_unary(depth + 1);
         uint32_t dt = ty_decay(*env, v.type_id);
+        uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
+        if (env->types[dt].kind != TY_PTR) {
+            emit_err_at(star_tok, "invalid type argument of unary '*' (indirection requires pointer operand)");
+        }
         uint32_t elem = (env->types[dt].kind == TY_PTR) ? env->types[dt].base : TID_I8;
-        return {elem, true, 0, 0, env->types[elem].addr_space};
+        return {elem, true, 0, 0, env->types[elem].addr_space, 0, (uint8_t)((dcm >> 1) & 0x3Fu), LVF_DEREF, star_tok};
     }
     if (k == TK_LPAREN) {
         // GNU statement expression `({ ...; ptr; })->field` (e.g. `&PF_NO_TAIL(page, 1)->flags`!)
@@ -334,20 +425,29 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         bool probe_is_ty = is_type_start(probe, *env) ||
             (probe.kind() == TK_IDENT && lt.find(cur.ts->d_src, probe.tok_val(), probe.tok_str(), probe.tok_len()) >= 0);
         if (!probe_is_ty) {
+            uint8_t k1 = cur.kind(1);
+            bool can_be_lval = !(k1 == TK_INC || k1 == TK_DEC || k1 == TK_AMP ||
+                                 k1 == TK_PLUS || k1 == TK_MINUS || k1 == TK_TILDE ||
+                                 k1 == TK_BANG || k1 == TK_SIZEOF || k1 == TK_ALIGNOF);
             uint32_t save_p = cur.pos + 1;
             uint32_t save_c = a.pos;
             uint32_t save_r = a.num_relocs;
             cur.pos++;
-            ExprVal v = gen_addr(depth + 1);
-            if (cur.kind() != TK_RPAREN) {
-                // Inner expression was a non-lvalue like `(p + 4)` or `(c ? p : q)` -> evaluate as rvalue!
+            ExprVal v{};
+            if (can_be_lval) {
+                diag_suppress++;
+                v = gen_addr(depth + 1);
+                diag_suppress--;
+            }
+            if (!can_be_lval || cur.kind() != TK_RPAREN) {
+                // Inner expression was a non-lvalue like `(p + 4)`, `(--p)`, or `(c ? p : q)` -> evaluate as rvalue!
                 cur.pos = save_p;
                 a.pos = save_c;
                 a.num_relocs = save_r;
                 v = gen_expr(depth + 1);
                 v.is_lval = false;
             }
-            cur.match(TK_RPAREN);
+            expect_tok(TK_RPAREN, "expected ')' before token");
             return gen_postfix_addr(v, depth + 1);
         }
     }
@@ -359,7 +459,22 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_primary_addr(int depth) {
+    if (cur.kind() == TK_GENERIC) {
+        uint32_t ws = 0, we = 0, after_generic = 0;
+        if (!resolve_generic_selection(depth, ws, we, after_generic)) {
+            cur.pos = after_generic;
+            return {TID_I32, false, 0, 0};
+        }
+        TokCursor saved_c = cur;
+        cur.pos = ws;
+        cur.end = we;
+        ExprVal res = gen_addr(depth + 1);
+        cur = saved_c;
+        cur.pos = after_generic;
+        return res;
+    }
     if (cur.kind() == TK_IDENT) {
+        uint32_t id_tok = cur.pos;
         uint64_t h = cur.tok_val();
         const char* nm = cur.tok_str();
         uint32_t nl = cur.tok_len();
@@ -367,49 +482,61 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         int32_t li = find_local(h, nm, nl);
         if (li >= 0) {
             LocalVar& lv = sc->locals[li];
+            uint8_t lcm = sc->local_const_mask[li] & 0x3Fu;
+            uint8_t lfl = sc->local_flags[li];
             if (lv.kind == 0) {
-                if (lv.known_kind == 1) { lv.known_kind = 0; const_memo_epoch++; } // address taken / mutated via pointer!
+                if (lv.known_kind == 1 && (lfl & LVF_CONSTEXPR) == 0u) { lv.known_kind = 0; const_memo_epoch++; } // address taken / mutated via pointer!
                 uint32_t lsz = env->types[lv.type_id].size ? env->types[lv.type_id].size : 8;
                 a.lea(RAX, RBP, lv.rbp_off, lsz);
-                return {lv.type_id, true, 0, 0};
+                return {lv.type_id, true, 0, 0, 0, 0, lcm, lfl, id_tok};
             } else if (lv.kind == 4) {
                 // VLA: stack slot holds base pointer to VLA buffer (already a value, not ptr-to-ptr!)
                 a.mov_rm64(RAX, RBP, lv.rbp_off);
-                return {lv.type_id, false, 0, 0};
+                int32_t stride_s = (lv.known_kind == 5) ? (int32_t)lv.enum_val : 0;
+                return {lv.type_id, false, 0, 0, 0, stride_s, lcm, lfl, id_tok};
             } else if (lv.kind == 1) {
                 emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
-                return {lv.type_id, true, 0, 0};
+                return {lv.type_id, true, 0, 0, 0, 0, lcm, lfl, id_tok};
+            } else if (lv.kind == 3) {
+                a.mov_ri64(RAX, (uint64_t)lv.enum_val);
+                return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
             }
         }
         uint64_t pt_sym0 = prof ? clock64() : 0ULL;
         int32_t sid = find_global_sym_cached(h, nm, nl);
         if (prof) { prof->clk_sym += (clock64() - pt_sym0); prof->cnt_sym++; }
         if (sid >= 0) {
-            if (env->syms[sid].kind == SYM_FUNC && cur.kind() == TK_LPAREN) {
-                ExprVal rv = gen_call(env->syms[sid].type_id, sid, depth + 1);
+            const SymRec& sr = env->syms[sid];
+            if (sr.kind == SYM_ENUMVAL) {
+                a.mov_ri64(RAX, (uint64_t)sr.val);
+                return {TID_I32, false, 0, 0};
+            }
+            if (sr.kind == SYM_FUNC && cur.kind() == TK_LPAREN) {
+                ExprVal rv = gen_call(sr.type_id, sid, depth + 1, id_tok);
                 rv.is_lval = false;
                 return rv;
             }
             emit_sym_addr(RAX, (uint32_t)sid);
-            return {env->syms[sid].type_id, true, 0, 0};
+            uint8_t gcm = sr.const_mask & 0x3Fu;
+            if (gcm == 0u && sr.kind == SYM_VAR && sr.section == SEC_RODATA) gcm = 1u;
+            return {sr.type_id, true, 0, 0, 0, 0, gcm, LVF_NONE, id_tok};
         }
+        emit_err_slice_at(id_tok, "use of undeclared identifier '", nm, nl, "'");
         a.mov_ri64(RAX, 0);
-        return {TID_I32, true, 0, 0};
+        return {TID_I32, false, 0, 0};
     }
     if (cur.kind() == TK_STR) {
-        uint32_t slen = 0;
-        uint32_t roff = emit_string_to_rodata(cur, *env, slen);
-        a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-        return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+        return emit_str_lit_expr();
     }
     if (cur.kind() == TK_LPAREN) {
         TokCursor probe{cur.ts, cur.pos + 1, cur.end};
         LocalTypedefTable lt = get_ltabs();
-        bool probe_is_ty = is_type_start(probe, *env) ||
-            (probe.kind() == TK_IDENT && lt.find(cur.ts->d_src, probe.tok_val(), probe.tok_str(), probe.tok_len()) >= 0);
+        uint8_t pk0 = probe.kind();
+        bool probe_is_ty = (pk0 == TK_ATOMIC || pk0 == TK_TYPEOF_UNQUAL) || is_type_start(probe, *env) ||
+            (pk0 == TK_IDENT && lt.find(cur.ts->d_src, probe.tok_val(), probe.tok_str(), probe.tok_len()) >= 0);
         if (probe_is_ty) {
             cur.pos++;
-            uint32_t tid = parse_type_name(cur, *env, 0, &lt);
+            uint32_t tid = parse_local_type_name(cur, 0, &lt);
             cur.match(TK_RPAREN);
             if (cur.kind() == TK_LBRACE) {
                 if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
@@ -440,7 +567,21 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     while (cur.pos < cur.end) {
         uint8_t k = cur.kind();
         if (k == TK_LBRACK) {
+            uint32_t lb_tok = cur.pos;
             cur.pos++;
+            if (v.vla_stride_slot != 0) {
+                // 2D VLA outer subscript `M[i]` -> `base + i * runtime_row_stride`, returns row pointer!
+                a.push(RAX);
+                ExprVal iv = gen_expr(depth + 1);
+                expect_tok(TK_RBRACK, "expected ']' before token");
+                if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                a.mov_rm64(RCX, RBP, v.vla_stride_slot);
+                a.imul_rr64(RAX, RCX);
+                a.pop(RCX);
+                a.add_rr64(RAX, RCX);
+                v = {v.type_id, false, 0, 0, 0, 0, v.const_mask, 0, lb_tok};
+                continue;
+            }
             bool was_ptr = (env->types[v.type_id].kind == TY_PTR);
             // If v is a pointer lvalue (not array), load pointer value first!
             if (was_ptr && v.is_lval) {
@@ -448,48 +589,87 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 a.mov_rm64(RAX, RAX, 0);
             }
             uint32_t ptid = ty_decay(*env, v.type_id);
+            uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
             uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
             uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
             a.push(RAX);
             ExprVal iv = gen_expr(depth + 1);
-            cur.match(TK_RBRACK);
+            expect_tok(TK_RBRACK, "expected ']' before token");
+            bool bt_is_ptr = (env->types[v.type_id].kind == TY_PTR || env->types[v.type_id].kind == TY_ARRAY);
+            bool iv_is_ptr = (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY);
+            if (!bt_is_ptr && !iv_is_ptr) {
+                emit_err_at(lb_tok, "subscripted value is neither array nor pointer");
+            } else if (bt_is_ptr && !ty_is_int(env->types[iv.type_id])) {
+                emit_err_at(lb_tok, "array subscript is not an integer");
+            } else if (iv_is_ptr && !ty_is_int(env->types[v.type_id])) {
+                emit_err_at(lb_tok, "array subscript is not an integer");
+            } else {
+                check_ptr_arith_pointee(bt_is_ptr ? ptid : ty_decay(*env, iv.type_id), lb_tok);
+            }
             if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
             uint32_t esz = env->types[elem_tid].size;
             if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
             a.pop(RCX);
             a.add_rr64(RAX, RCX);
-            v = {elem_tid, true, 0, 0, new_as};
+            v = {elem_tid, true, 0, 0, new_as, 0, (uint8_t)((dcm >> 1) & 0x3Fu), LVF_DEREF, lb_tok};
         } else if (k == TK_DOT || k == TK_ARROW) {
             bool is_arrow = (k == TK_ARROW);
+            uint32_t op_tok = cur.pos;
             cur.pos++;
             uint8_t new_as = v.addr_space;
+            uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
+            bool base_ok = true;
             if (is_arrow) {
                 if (v.is_lval && env->types[v.type_id].kind == TY_PTR) {
                     if (v.addr_space) a.set_next_seg(v.addr_space);
                     a.mov_rm64(RAX, RAX, 0);
                 }
                 uint32_t dt = ty_decay(*env, v.type_id);
-                if (env->types[dt].kind == TY_PTR) v.type_id = env->types[dt].base;
+                if (env->types[dt].kind != TY_PTR ||
+                    (env->types[env->types[dt].base].kind != TY_STRUCT && env->types[env->types[dt].base].kind != TY_UNION)) {
+                    emit_err_at(op_tok, "invalid type argument of '->' (member reference type is not a pointer to struct/union)");
+                    base_ok = false;
+                } else {
+                    v.type_id = env->types[dt].base;
+                }
                 new_as = env->types[v.type_id].addr_space;
+            } else {
+                if (env->types[v.type_id].kind != TY_STRUCT && env->types[v.type_id].kind != TY_UNION) {
+                    emit_err_at(op_tok, "request for member in something not a structure or union");
+                    base_ok = false;
+                }
             }
             FieldRec f{}; uint32_t ex = 0;
+            uint32_t field_tok = cur.pos;
             if (cur.kind() == TK_IDENT) {
-                find_field_cached(v.type_id, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex);
+                bool found = find_field_cached(v.type_id, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex);
+                if (!found && base_ok) {
+                    emit_err_slice_at(field_tok, "struct/union has no member named '", cur.tok_str(), cur.tok_len(), "'");
+                }
                 cur.pos++;
+            } else {
+                emit_err_at(op_tok, "expected identifier after '.' or '->'");
             }
             uint32_t off = f.offset + ex;
             if (off > 0) a.add_ri64(RAX, (int32_t)off);
             if (!new_as) new_as = env->types[f.type_id].addr_space;
-            v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
+            uint8_t obj_c = is_arrow ? ((dcm >> 1) & 1u) : (v.const_mask & 1u);
+            uint8_t res_cm = (uint8_t)(obj_c | (f.const_mask & 0x3Fu));
+            last_member_tok = field_tok;
+            v = {f.type_id, is_arrow ? true : (bool)v.is_lval, f.bit_offset, f.bit_width, new_as, 0, res_cm, LVF_MEMBER, field_tok};
         } else if (k == TK_LPAREN) {
             // Function call returning struct or pointer used as base of .field or [i]!
+            uint32_t lp_tok = cur.pos;
             uint32_t ftid = v.type_id;
             if (env->types[ftid].kind == TY_PTR) {
                 if (v.is_lval) a.mov_rm64(RAX, RAX, 0);
                 ftid = env->types[ftid].base;
             }
+            if (env->types[ftid].kind != TY_FUNC) {
+                emit_err_at(lp_tok, "called object type is not a function or function pointer");
+            }
             a.push(RAX);
-            v = gen_call(ftid, -1, depth + 1);
+            v = gen_call(ftid, -1, depth + 1, lp_tok);
         } else {
             break;
         }
@@ -500,7 +680,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_primary(int depth) {
-    if (depth > 128) return {TID_I32, false, 0, 0};
+    if (depth > 256) return {TID_I32, false, 0, 0};
     uint8_t k = cur.kind();
 
     if (k == TK_INT) {
@@ -511,16 +691,32 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         uint32_t tid = TID_I32;
         bool is_u = (fl & TF_UNSIGNED) != 0;
         bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-        if (is_l) tid = is_u ? TID_U64 : TID_I64;
+        if (is_l) tid = (is_u || val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64;
         else if (is_u) tid = (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
         else if (val > 0x7FFFFFFFULL) tid = (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
-        return {tid, false, 0, 0};
+        return {tid, false, 0, 0, 0, 0, 0, (val == 0ULL) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
     }
     if (k == TK_CHAR) {
         uint64_t val = cur.tok_val();
+        uint16_t fl  = cur.tok_flags();
         cur.pos++;
         a.mov_ri64(RAX, val);
-        return {TID_I32, false, 0, 0};
+        return {char_lit_type(fl), false, 0, 0, 0, 0, 0, (val == 0ULL) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
+    }
+    if (k == TK_TRUE) {
+        cur.pos++;
+        a.mov_ri64(RAX, 1);
+        return {TID_BOOL, false, 0, 0};
+    }
+    if (k == TK_FALSE) {
+        cur.pos++;
+        a.mov_ri64(RAX, 0);
+        return {TID_BOOL, false, 0, 0, 0, 0, 0, LVF_NULL_CONST, UINT32_MAX};
+    }
+    if (k == TK_NULLPTR) {
+        cur.pos++;
+        a.mov_ri64(RAX, 0);
+        return {TID_NULLPTR, false, 0, 0, 0, 0, 0, LVF_NULL_CONST, UINT32_MAX};
     }
     if (k == TK_FLOAT) {
         uint64_t bits = cur.tok_val();
@@ -531,15 +727,23 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         return {is_f32 ? TID_F32 : ((fl & TF_LDOUBLE) ? TID_F80 : TID_F64), false, 0, 0};
     }
     if (k == TK_STR) {
-        uint32_t slen = 0;
-        uint32_t roff = emit_string_to_rodata(cur, *env, slen);
-        a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-        return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+        return emit_str_lit_expr();
     }
     if (k == TK_IDENT) {
+        uint32_t id_tok = cur.pos;
         uint64_t h = cur.tok_val();
         const char* nm = cur.tok_str();
         uint32_t nl = cur.tok_len();
+        // Unified `alloca(...)`, `__atomic_*`, `__sync_*`, & `__builtin_*(...)` lowering (fast O(1) prefix pre-filter!)
+        if (cur.kind(1) == TK_LPAREN &&
+            ((nl == 6u && h == fnv1a_cstr("alloca")) ||
+             (nl > 10u && nm[0] == '_' && nm[1] == '_' && nm[2] == 'b') ||
+             (nl > 9u  && nm[0] == '_' && nm[1] == '_' && nm[2] == 'a') ||
+             (nl > 13u && nm[0] == '_' && nm[1] == '_' && nm[2] == 'c') ||
+             (nl > 7u  && nm[0] == '_' && nm[1] == '_' && nm[2] == 's'))) {
+            ExprVal bv{};
+            if (try_gen_named_builtin(h, nm, nl, depth, bv)) return bv;
+        }
         // C99 __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ (hash-filtered: 0 d_src reads for 99.9% of idents!)
         constexpr uint64_t H_FUNC   = fnv1a_cstr("__func__");
         constexpr uint64_t H_FN     = fnv1a_cstr("__FUNCTION__");
@@ -555,27 +759,30 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 env->rodata[roff + i] = (uint8_t)fnm_p[i];
             if (roff + fs.name_len < env->rodata_cap) env->rodata[roff + fs.name_len] = 0;
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, fs.name_len + 1, true), true, 0, 0};
+            return {tu_make_array(*env, TID_I8, fs.name_len + 1, true), true, 0, 0, 0, 0, 1u, LVF_NONE, id_tok};
         }
         cur.pos++;
 
         int32_t li = find_local(h, nm, nl);
         if (li >= 0) {
             const LocalVar& lv = sc->locals[li];
+            uint8_t lcm = sc->local_const_mask[li] & 0x3Fu;
+            uint8_t lfl = sc->local_flags[li];
             if (lv.kind == 3) { // local enumval
                 a.mov_ri64(RAX, (uint64_t)lv.enum_val);
-                return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
+                return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0, 0, 0, 0, (lv.enum_val == 0) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
             }
             if (lv.kind == 4) { // VLA
                 a.mov_rm64(RAX, RBP, lv.rbp_off);
-                return {lv.type_id, true, 0, 0};
+                int32_t stride_s = (lv.known_kind == 5) ? (int32_t)lv.enum_val : 0;
+                return {lv.type_id, true, 0, 0, 0, stride_s, lcm, lfl, id_tok};
             }
             if (lv.kind == 1) { // static local
                 emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
                 if (env->types[lv.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[lv.type_id]) && env->types[lv.type_id].kind != TY_VA_LIST) {
                     emit_load(lv.type_id, RAX, 0);
                 }
-                return {lv.type_id, true, 0, 0};
+                return {lv.type_id, true, 0, 0, 0, 0, lcm, lfl, id_tok};
             }
             // Stack local
             if (env->types[lv.type_id].kind == TY_ARRAY || ty_is_agg(env->types[lv.type_id]) || env->types[lv.type_id].kind == TY_VA_LIST) {
@@ -584,7 +791,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             } else {
                 emit_load(lv.type_id, RBP, lv.rbp_off);
             }
-            return {lv.type_id, true, 0, 0};
+            return {lv.type_id, true, 0, 0, 0, 0, lcm, lfl, id_tok};
         }
 
         uint64_t pt_sym0 = prof ? clock64() : 0ULL;
@@ -594,12 +801,12 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             const SymRec& sr = env->syms[sid];
             if (sr.kind == SYM_ENUMVAL) {
                 a.mov_ri64(RAX, (uint64_t)sr.val);
-                return {TID_I32, false, 0, 0};
+                return {TID_I32, false, 0, 0, 0, 0, 0, (sr.val == 0) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
             }
             if (sr.kind == SYM_FUNC) {
                 // Direct call fast-path if followed immediately by '('!
                 if (cur.kind() == TK_LPAREN) {
-                    return gen_call(sr.type_id, sid, depth + 1);
+                    return gen_call(sr.type_id, sid, depth + 1, id_tok);
                 }
                 emit_sym_addr(RAX, (uint32_t)sid);
                 return {sr.type_id, false, 0, 0};
@@ -623,19 +830,25 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (env->types[sr.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[sr.type_id]) && env->types[sr.type_id].kind != TY_VA_LIST) {
                 emit_load(sr.type_id, RAX, 0);
             }
-            return {sr.type_id, true, 0, 0};
+            uint8_t gcm = sr.const_mask & 0x3Fu;
+            if (gcm == 0u && sr.section == SEC_RODATA) gcm = 1u;
+            return {sr.type_id, true, 0, 0, 0, 0, gcm, LVF_NONE, id_tok};
         }
 
-        // Implicit external function call (C89/legacy compatibility)
+        // Implicit external function call (rejected in strict C99, allowed in legacy GNU/C89)
         if (cur.kind() == TK_LPAREN) {
+            if (tu_is_strict_c99(*env)) {
+                emit_err_slice_at(id_tok, "implicit declaration of function '", nm, nl, "' is invalid in C99");
+            }
             SymRec sr{};
             sr.name_hash = h; sr.name_off = tag_cur_off(cur.ts->d_off[cur.pos - 1]); sr.name_len = nl;
             TypeRec ft{}; ft.kind = TY_FUNC; ft.base = TID_I32; ft.is_complete = 1; ft.size = 8; ft.align = 8;
             sr.type_id = tu_alloc_type(*env, ft);
             sr.kind = SYM_FUNC; sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
             sid = tu_add_sym(*env, env->sym_hash, sr);
-            return gen_call(sr.type_id, sid, depth + 1);
+            return gen_call(sr.type_id, sid, depth + 1, id_tok);
         }
+        emit_err_slice_at(id_tok, "use of undeclared identifier '", nm, nl, "'");
         a.mov_ri64(RAX, 0);
         return {TID_I32, false, 0, 0};
     }
@@ -686,16 +899,16 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint32_t tid = TID_I32;
             bool is_u = (fl & TF_UNSIGNED) != 0;
             bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-            if (is_l) tid = is_u ? TID_U64 : TID_I64;
+            if (is_l) tid = (is_u || val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64;
             else if (is_u) tid = (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
             else if (val > 0x7FFFFFFFULL) tid = (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
             if ((tid == TID_I32 || tid == TID_U32) && val <= 0xFFFFFFFFULL) a.mov_ri32(RAX, (uint32_t)val);
             else a.mov_ri64(RAX, val);
             cur.pos += 1 + peeled;
-            return {tid, false, 0, 0};
+            return {tid, false, 0, 0, 0, 0, 0, (val == 0ULL) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u, UINT32_MAX};
         }
         ExprVal v = gen_expr(depth + 1);
-        for (uint32_t pi = 0; pi < peeled; pi++) cur.match(TK_RPAREN);
+        for (uint32_t pi = 0; pi < peeled; pi++) expect_tok(TK_RPAREN, "expected ')' before token");
         return v;
     }
 
@@ -708,12 +921,16 @@ template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_postfix(int depth) {
     // Arch E Fast-Path: direct stack-local scalar `i++` / `i--` (ZERO IR_LEA, ZERO PUSH/POP -> unblocks RegAlloc!)
     if (cur.kind() == TK_IDENT && (cur.kind(1) == TK_INC || cur.kind(1) == TK_DEC)) {
+        uint8_t k2_peek = cur.kind(2);
         int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
-        if (li >= 0 && sc->locals[li].kind == 0) {
+        if (li >= 0 && sc->locals[li].kind == 0 && (sc->local_const_mask[li] & 1u) == 0u &&
+            k2_peek != TK_LBRACK && k2_peek != TK_DOT && k2_peek != TK_ARROW && k2_peek != TK_LPAREN) {
             uint32_t ltid = sc->locals[li].type_id;
             const TypeRec& lt = env->types[ltid];
-            if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
+            if (!lt.is_atomic && lt.kind != TY_NULLPTR &&
+                !ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                 lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                if (lt.kind == TY_PTR) check_ptr_arith_pointee(ltid, cur.pos + 1u);
                 if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                 bool is_inc = (cur.kind(1) == TK_INC);
                 int32_t slot = sc->locals[li].rbp_off;
@@ -726,52 +943,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 emit_cast(TID_I64, ltid);
                 emit_store(ltid, RBP, slot);
                 a.mov_rr64(RAX, R11); // return old value!
-                ExprVal v = {ltid, false, 0, 0};
-                // Continue postfix loop if followed by `[i]` or `->f` (e.g. `*p++` or `p++[0]`)!
-                uint8_t nk = cur.kind();
-                if (nk != TK_LBRACK && nk != TK_DOT && nk != TK_ARROW && nk != TK_LPAREN) return v;
-                // Fall into postfix loop with v!
-                uint32_t save_pos = cur.pos, save_code = a.pos, save_rel = a.num_relocs;
-                (void)save_pos; (void)save_code; (void)save_rel;
-                while (cur.pos < cur.end) {
-                    uint8_t k2 = cur.kind();
-                    if (k2 == TK_LBRACK) {
-                        cur.pos++;
-                        bool was_ptr = (env->types[v.type_id].kind == TY_PTR);
-                        uint32_t ptid = ty_decay(*env, v.type_id);
-                        uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
-                        uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
-                        a.push(RAX);
-                        ExprVal iv = gen_expr(depth + 1);
-                        cur.match(TK_RBRACK);
-                        if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
-                        uint32_t esz = env->types[elem_tid].size;
-                        if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
-                        a.pop(RCX);
-                        a.add_rr64(RAX, RCX);
-                        if (env->types[elem_tid].kind != TY_ARRAY && !ty_is_agg(env->types[elem_tid])) emit_load(elem_tid, RAX, 0, new_as);
-                        v = {elem_tid, true, 0, 0, new_as};
-                    } else if (k2 == TK_ARROW) {
-                        cur.pos++;
-                        uint32_t dt = ty_decay(*env, v.type_id);
-                        if (env->types[dt].kind == TY_PTR) v.type_id = env->types[dt].base;
-                        uint8_t new_as = env->types[v.type_id].addr_space;
-                        FieldRec f{}; uint32_t ex = 0;
-                        if (cur.kind() == TK_IDENT) {
-                            find_field_cached(v.type_id, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex);
-                            cur.pos++;
-                        }
-                        uint32_t off = f.offset + ex;
-                        if (off > 0) a.add_ri64(RAX, (int32_t)off);
-                        if (!new_as) new_as = env->types[f.type_id].addr_space;
-                        if (env->types[f.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[f.type_id])) {
-                            emit_load(f.type_id, RAX, 0, new_as);
-                            if (f.bit_width > 0) emit_bitfield_extract(f.type_id, f.bit_offset, f.bit_width);
-                        }
-                        v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
-                    } else break;
-                }
-                return v;
+                return {ltid, false, 0, 0, 0, 0, (uint8_t)(sc->local_const_mask[li] & ~1u & 0x3Fu), 0, UINT32_MAX};
             }
         }
     }
@@ -780,23 +952,49 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     uint32_t save_code = a.pos;
     uint32_t save_rel = a.num_relocs;
 
-    ExprVal v = gen_primary(depth + 1);
+    ExprVal v = gen_primary(depth);
 
     while (cur.pos < cur.end) {
         uint8_t k = cur.kind();
         if (k == TK_LBRACK) {
+            uint32_t lb_tok = cur.pos;
             cur.pos++;
+            if (v.vla_stride_slot != 0) {
+                // 2D VLA outer subscript `M[i]` -> `base + i * runtime_row_stride`, returns row pointer!
+                a.push(RAX);
+                ExprVal iv = gen_expr(depth + 1);
+                expect_tok(TK_RBRACK, "expected ']' before token");
+                if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                a.mov_rm64(RCX, RBP, v.vla_stride_slot);
+                a.imul_rr64(RAX, RCX);
+                a.pop(RCX);
+                a.add_rr64(RAX, RCX);
+                v = {v.type_id, false, 0, 0, 0, 0, v.const_mask, 0, lb_tok};
+                continue;
+            }
             bool was_ptr = (env->types[v.type_id].kind == TY_PTR);
             uint32_t ptid = ty_decay(*env, v.type_id);
             uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
             uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
             a.push(RAX);
             ExprVal iv = gen_expr(depth + 1);
-            cur.match(TK_RBRACK);
+            expect_tok(TK_RBRACK, "expected ']' before token");
+            bool bt_is_ptr = (env->types[v.type_id].kind == TY_PTR || env->types[v.type_id].kind == TY_ARRAY);
+            bool iv_is_ptr = (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY);
+            if (!bt_is_ptr && !iv_is_ptr) {
+                emit_err_at(lb_tok, "subscripted value is neither array nor pointer");
+            } else if (bt_is_ptr && !ty_is_int(env->types[iv.type_id])) {
+                emit_err_at(lb_tok, "array subscript is not an integer");
+            } else if (iv_is_ptr && !ty_is_int(env->types[v.type_id])) {
+                emit_err_at(lb_tok, "array subscript is not an integer");
+            } else {
+                check_ptr_arith_pointee(bt_is_ptr ? ptid : ty_decay(*env, iv.type_id), lb_tok);
+            }
+            uint8_t dcm = bt_is_ptr ? decay_const_mask(v.type_id, v.const_mask)
+                                    : decay_const_mask(iv.type_id, iv.const_mask);
             if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
             // Handle reversed `idx[ptr]` too!
-            if (env->types[v.type_id].kind != TY_PTR && env->types[v.type_id].kind != TY_ARRAY &&
-                (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY)) {
+            if (!bt_is_ptr && iv_is_ptr) {
                 uint32_t dt = ty_decay(*env, iv.type_id);
                 elem_tid = env->types[dt].base;
                 new_as = env->types[elem_tid].addr_space;
@@ -813,39 +1011,92 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (env->types[elem_tid].kind != TY_ARRAY && !ty_is_agg(env->types[elem_tid])) {
                 emit_load(elem_tid, RAX, 0, new_as);
             }
-            v = {elem_tid, true, 0, 0, new_as};
+            v = {elem_tid, true, 0, 0, new_as, 0, (uint8_t)((dcm >> 1) & 0x3Fu), LVF_DEREF, lb_tok};
         } else if (k == TK_DOT || k == TK_ARROW) {
             bool is_arrow = (k == TK_ARROW);
+            uint32_t op_tok = cur.pos;
             cur.pos++;
             uint8_t new_as = v.addr_space;
+            uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
+            bool base_ok = true;
             if (is_arrow) {
                 uint32_t dt = ty_decay(*env, v.type_id);
-                if (env->types[dt].kind == TY_PTR) v.type_id = env->types[dt].base;
+                if (env->types[dt].kind != TY_PTR ||
+                    (env->types[env->types[dt].base].kind != TY_STRUCT && env->types[env->types[dt].base].kind != TY_UNION)) {
+                    emit_err_at(op_tok, "invalid type argument of '->' (member reference type is not a pointer to struct/union)");
+                    base_ok = false;
+                } else {
+                    v.type_id = env->types[dt].base;
+                }
                 new_as = env->types[v.type_id].addr_space;
+            } else {
+                if (env->types[v.type_id].kind != TY_STRUCT && env->types[v.type_id].kind != TY_UNION) {
+                    emit_err_at(op_tok, "request for member in something not a structure or union");
+                    base_ok = false;
+                }
             }
             FieldRec f{}; uint32_t ex = 0;
+            uint32_t field_tok = cur.pos;
             if (cur.kind() == TK_IDENT) {
-                find_field_cached(v.type_id, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex);
+                bool found = find_field_cached(v.type_id, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex);
+                if (!found && base_ok) {
+                    emit_err_slice_at(field_tok, "struct/union has no member named '", cur.tok_str(), cur.tok_len(), "'");
+                }
                 cur.pos++;
+            } else {
+                emit_err_at(op_tok, "expected identifier after '.' or '->'");
             }
             uint32_t off = f.offset + ex;
             if (off > 0) a.add_ri64(RAX, (int32_t)off);
             if (!new_as) new_as = env->types[f.type_id].addr_space;
             if (env->types[f.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[f.type_id])) {
-                emit_load(f.type_id, RAX, 0, new_as);
-                if (f.bit_width > 0) emit_bitfield_extract(f.type_id, f.bit_offset, f.bit_width);
+                if (f.bit_width > 0) emit_bitfield_load_mem(f.type_id, RAX, 0, f.bit_offset, f.bit_width, new_as);
+                else emit_load(f.type_id, RAX, 0, new_as);
             }
-            v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
+            uint32_t f_res_tid = (f.bit_width > 0) ? bitfield_promoted_tid(f.type_id, f.bit_width) : f.type_id;
+            uint8_t obj_c = is_arrow ? ((dcm >> 1) & 1u) : (v.const_mask & 1u);
+            uint8_t res_cm = (uint8_t)(obj_c | (f.const_mask & 0x3Fu));
+            last_member_tok = field_tok;
+            v = {f_res_tid, is_arrow ? true : (bool)v.is_lval, f.bit_offset, f.bit_width, new_as, 0, res_cm, LVF_MEMBER, field_tok};
         } else if (k == TK_LPAREN) {
             // Indirect call (function pointer or computed callee in RAX)
+            uint32_t lp_tok = cur.pos;
             uint32_t ftid = v.type_id;
-            if (env->types[ftid].kind == TY_PTR) ftid = env->types[ftid].base;
+            bool valid_callee = false;
+            if (env->types[ftid].kind == TY_FUNC) {
+                valid_callee = true;
+            } else if (env->types[ftid].kind == TY_PTR && env->types[env->types[ftid].base].kind == TY_FUNC) {
+                ftid = env->types[ftid].base;
+                valid_callee = true;
+            }
+            if (!valid_callee) {
+                emit_err_at(lp_tok, "called object type is not a function or function pointer");
+            }
             a.push(RAX);
-            v = gen_call(ftid, -1, depth + 1);
+            v = gen_call(ftid, -1, depth + 1, lp_tok);
         } else if (k == TK_INC || k == TK_DEC) {
             bool is_inc = (k == TK_INC);
+            uint32_t op_tok = cur.pos;
             ExprVal lv = v;
             const TypeRec& vt_inc = env->types[v.type_id];
+            if (!v.is_lval) {
+                emit_err_at(op_tok, "lvalue required as increment operand");
+                cur.pos++;
+                break;
+            }
+            if (vt_inc.kind == TY_NULLPTR) {
+                emit_err_at(op_tok, "invalid operand of type 'nullptr_t' to increment/decrement");
+                cur.pos++;
+                break;
+            }
+            if (vt_inc.kind == TY_ARRAY ||
+                (!ty_is_scalar(vt_inc) && vt_inc.kind != TY_I128 && vt_inc.kind != TY_U128)) {
+                emit_err_at(op_tok, "lvalue required as increment operand (cannot increment array or non-scalar type)");
+                cur.pos++;
+                break;
+            }
+            check_readonly_lval(v, op_tok);
+            if (vt_inc.kind == TY_PTR) check_ptr_arith_pointee(v.type_id, op_tok);
             bool popped_addr = (v.is_lval && v.bit_width == 0 &&
                                 !ty_is_agg(vt_inc) && vt_inc.kind != TY_ARRAY &&
                                 vt_inc.kind != TY_VA_LIST && vt_inc.kind != TY_FUNC &&
@@ -855,11 +1106,33 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 cur.pos = save_pos;
                 a.pos = save_code;
                 a.num_relocs = save_rel;
+                diag_suppress++;
                 lv = gen_addr(depth + 1);
+                diag_suppress--;
             }
             cur.pos++; // consume ++/--
+            if (env->types[lv.type_id].is_atomic && lv.bit_width == 0) {
+                a.mov_rr64(RCX, RAX);
+                int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
+                if (!is_inc) step = -step;
+                uint32_t res_t = emit_atomic_rmw(is_inc ? TK_PLUS : TK_MINUS, lv.type_id, TID_I64, true, step);
+                v = {res_t, false, 0, 0};
+                break;
+            }
             a.push(RAX); // save lvalue address
-            if (ty_is_float(env->types[lv.type_id])) {
+            if (env->types[lv.type_id].kind == TY_I128 || env->types[lv.type_id].kind == TY_U128) {
+                int32_t old_s = alloc_stack(16, 16);
+                a.mov_rm64(R8, RAX, 0);
+                a.mov_rm64(R9, RAX, 8);
+                a.mov_mr64(RBP, old_s, R8);
+                a.mov_mr64(RBP, old_s + 8, R9);
+                if (is_inc) { a.add_ri64(R8, 1); a.setcc(CC_B, RCX); a.add_rr64(R9, RCX); }
+                else { a.sub_ri64(R8, 1); a.setcc(CC_B, RCX); a.sub_rr64(R9, RCX); }
+                a.pop(RCX);
+                a.mov_mr64(RCX, 0, R8);
+                a.mov_mr64(RCX, 8, R9);
+                a.lea(RAX, RBP, old_s, 16);
+            } else if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
                 a.movsd_rr(XMM2, XMM0); // old value
                 emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32); // 1.0 in XMM0
@@ -874,8 +1147,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 emit_store(lv.type_id, RCX, 0);
                 a.movsd_rr(XMM0, XMM2); // return OLD value!
             } else {
-                emit_load(lv.type_id, RAX, 0, lv.addr_space);
-                if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
+                if (lv.bit_width > 0) emit_bitfield_load_mem(lv.type_id, RAX, 0, lv.bit_off, lv.bit_width, lv.addr_space);
+                else emit_load(lv.type_id, RAX, 0, lv.addr_space);
                 a.mov_rr64(R11, RAX); // save OLD value
                 int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
                 if (!is_inc) step = -step;
@@ -886,7 +1159,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                 else emit_store(lv.type_id, RCX, 0, lv.addr_space);
                 a.pop(RAX); // return OLD value!
             }
-            v = {lv.type_id, false, 0, 0};
+            v = {lv.bit_width > 0 ? bitfield_promoted_tid(lv.type_id, lv.bit_width) : lv.type_id, false, 0, 0};
             break;
         } else {
             break;
@@ -898,9 +1171,9 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_unary(int depth) {
-    if (depth > 128) return {TID_I32, false, 0, 0};
+    if (depth > 256) return {TID_I32, false, 0, 0};
     uint8_t k = cur.kind();
-    if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
+    if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth); }
 
     // Cast `(Type)unary` vs compound literal `(Type){...}` vs grouped expr `(expr)`
     if (k == TK_LPAREN) {
@@ -918,21 +1191,52 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         if (maybe_type) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
             LocalTypedefTable lt_u = get_ltabs();
-            if (is_type_start(probe, *env, &lt_u)) {
+            uint8_t pk0 = probe.kind();
+            if (pk0 == TK_ATOMIC || pk0 == TK_TYPEOF_UNQUAL || is_type_start(probe, *env, &lt_u)) {
                 uint32_t save = cur.pos;
                 cur.pos++;
-                uint32_t tid = parse_type_name(cur, *env, 0, &lt_u);
+                uint8_t cast_cm_p = 0u;
+                uint32_t tid = parse_local_type_name(cur, 0, &lt_u, &cast_cm_p);
                 if (cur.kind() == TK_RPAREN) {
+                    uint32_t rp_tok = cur.pos;
                     cur.pos++;
                     if (cur.kind() == TK_LBRACE) {
                         // Compound literal -> handle in gen_postfix!
                         cur.pos = save;
                         return gen_postfix(depth + 1);
                     }
+                    uint8_t base_td_cm = find_typedef_const_mask(save + 1u, rp_tok);
+                    uint8_t cast_cm = (pk0 == TK_TYPEOF_UNQUAL) ? cast_cm_p : compute_decl_const_mask(cur.kinds, save + 1u, rp_tok, base_td_cm);
                     ExprVal v = gen_unary(depth + 1);
                     uint32_t from = ty_decay(*env, v.type_id);
-                    emit_cast(from, tid);
-                    return {tid, false, 0, 0};
+                    const TypeRec& dst_t = env->types[tid];
+                    const TypeRec& src_t = env->types[from];
+                    if (dst_t.kind != TY_VOID) {
+                        if (src_t.kind == TY_NULLPTR && dst_t.kind != TY_BOOL && dst_t.kind != TY_PTR && dst_t.kind != TY_NULLPTR) {
+                            emit_err_at(save, "incompatible types: cannot convert 'nullptr_t' to integer/arithmetic type");
+                        } else if (dst_t.kind == TY_NULLPTR && src_t.kind != TY_NULLPTR && (v.lval_flags & LVF_NULL_CONST) == 0u) {
+                            emit_err_at(save, "cannot convert non-null expression to 'nullptr_t'");
+                        }
+                        bool allow_gnu_agg_cast = !tu_is_pedantic_err(*env) &&
+                            ((dst_t.kind == TY_STRUCT && src_t.kind == TY_STRUCT && tid == from) ||
+                             dst_t.kind == TY_UNION);
+                        if (!allow_gnu_agg_cast) {
+                            if (dst_t.kind == TY_STRUCT || dst_t.kind == TY_UNION ||
+                                (!ty_is_scalar(dst_t) && dst_t.kind != TY_I128 && dst_t.kind != TY_U128)) {
+                                emit_err_at(save, "conversion to non-scalar type requested");
+                            } else if (!ty_is_scalar(src_t) && src_t.kind != TY_I128 && src_t.kind != TY_U128) {
+                                emit_err_at(save, "used non-scalar type where arithmetic or pointer type is required");
+                            }
+                        }
+                    }
+                    uint8_t lf = 0u;
+                    if ((v.lval_flags & LVF_NULL_CONST) &&
+                        (ty_is_int(dst_t) || dst_t.kind == TY_NULLPTR || (dst_t.kind == TY_PTR && dst_t.base == TID_VOID))) {
+                        lf = LVF_NULL_CONST;
+                    }
+                    uint32_t res_tid = tu_strip_atomic(*env, tid);
+                    emit_cast(from, res_tid);
+                    return {res_tid, false, 0, 0, 0, 0, cast_cm, lf, UINT32_MAX};
                 }
                 cur.pos = save;
             }
@@ -941,18 +1245,59 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
     if (k == TK_SIZEOF || k == TK_ALIGNOF) {
         bool is_al = (k == TK_ALIGNOF);
+        uint32_t sz_tok = cur.pos;
         cur.pos++;
+        auto check_sizeof_tid = [&](uint32_t chk_tid) {
+            if (chk_tid >= env->max_types) return;
+            const TypeRec& st = env->types[chk_tid];
+            if (st.kind == TY_VOID || st.kind == TY_FUNC) {
+                if (tu_is_pedantic_err(*env)) {
+                    emit_err_at(sz_tok, "invalid application of 'sizeof' to a void type");
+                }
+            } else if (!st.is_complete) {
+                emit_err_at(sz_tok, "invalid application of 'sizeof' to incomplete type");
+            }
+        };
+        // Dynamic `sizeof(vla_typedef)` or `sizeof(vla_var)` / `sizeof vla_var` (C99 §6.5.3.4p2)
+        if (!is_al) {
+            uint32_t idp = UINT32_MAX, endp = UINT32_MAX;
+            if (cur.kind() == TK_LPAREN && cur.kind(1) == TK_IDENT && cur.kind(2) == TK_RPAREN) {
+                idp = cur.pos + 1u; endp = cur.pos + 3u;
+            } else if (cur.kind() == TK_IDENT) {
+                idp = cur.pos; endp = cur.pos + 1u;
+            }
+            if (idp != UINT32_MAX) {
+                int32_t li = find_local(__ldg(cur.vals + idp), cur.src + __ldg(cur.offs + idp), __ldg(cur.lens + idp));
+                if (li >= 0) {
+                    const LocalVar& lv = sc->locals[li];
+                    if (lv.kind == 2 && lv.rbp_off != 0) {
+                        a.mov_rm64(RAX, RBP, lv.rbp_off);
+                        cur.pos = endp;
+                        return {TID_U64, false, 0, 0};
+                    }
+                    if (lv.kind == 4 && lv.known_sym_id != 0) {
+                        a.mov_rm64(RAX, RBP, lv.known_sym_id);
+                        cur.pos = endp;
+                        return {TID_U64, false, 0, 0};
+                    }
+                }
+            }
+        }
         uint32_t tid = TID_I32;
         if (cur.kind() == TK_LPAREN) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
             LocalTypedefTable lt_s = get_ltabs();
-            if (is_type_start(probe, *env, &lt_s)) {
+            uint8_t spk = probe.kind();
+            if (spk == TK_ATOMIC || spk == TK_TYPEOF_UNQUAL || is_type_start(probe, *env, &lt_s)) {
                 uint32_t save = cur.pos;
                 cur.pos++;
-                tid = parse_type_name(cur, *env, 0, &lt_s);
+                tid = parse_local_type_name(cur, 0, &lt_s);
                 if (cur.kind() == TK_RPAREN) {
                     cur.pos++;
-                    a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
+                    check_sizeof_tid(tid);
+                    uint32_t sz_val = is_al ? env->types[tid].align
+                                            : ((env->types[tid].kind == TY_VOID) ? 1u : env->types[tid].size);
+                    a.mov_ri64(RAX, sz_val);
                     return {TID_U64, false, 0, 0};
                 }
                 cur.pos = save;
@@ -965,27 +1310,55 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         a.pos = save_code;
         a.num_relocs = save_rel;
         tid = v.type_id;
-        a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
+        check_sizeof_tid(tid);
+        uint32_t sz_val = is_al ? env->types[tid].align
+                                : ((env->types[tid].kind == TY_VOID) ? 1u : env->types[tid].size);
+        a.mov_ri64(RAX, sz_val);
         return {TID_U64, false, 0, 0};
     }
 
+    if (k == TK_LAND && cur.kind(1) == TK_IDENT) {
+        // GNU C computed goto label address `&&label`!
+        cur.pos++;
+        uint32_t lea_ir = a.pos;
+        a.lea(RAX, 255, (int32_t)UINT32_MAX);
+        if (num_gotos < FC_MAX_GOTOS) {
+            sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), lea_ir, cur_inline_id};
+        }
+        cur.pos++;
+        return {TID_VOIDPTR, false, 0, 0};
+    }
     if (k == TK_AMP) {
+        uint32_t amp_tok = cur.pos;
         cur.pos++;
         ExprVal lv = gen_addr(depth + 1);
+        if (lv.bit_width > 0) {
+            emit_err_at(amp_tok, "cannot take address of bit-field");
+        } else if ((lv.lval_flags & LVF_REGISTER) != 0u) {
+            emit_err_at(amp_tok, "address of register variable requested");
+        } else if (!lv.is_lval) {
+            emit_err_at(amp_tok, "lvalue required as unary '&' operand");
+        }
         uint32_t ptid = lv.addr_space ? tu_make_ptr(*env, tu_make_addr_space(*env, lv.type_id, lv.addr_space))
                                       : tu_make_ptr(*env, lv.type_id);
-        return {ptid, false, 0, 0};
+        uint8_t ptr_cm = (uint8_t)((lv.const_mask << 1) & 0x3Fu);
+        return {ptid, false, 0, 0, 0, 0, ptr_cm, 0, UINT32_MAX};
     }
     if (k == TK_STAR) {
+        uint32_t star_tok = cur.pos;
         cur.pos++;
         ExprVal v = gen_unary(depth + 1);
         uint32_t pt = ty_decay(*env, v.type_id);
+        uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
+        if (env->types[pt].kind != TY_PTR) {
+            emit_err_at(star_tok, "invalid type argument of unary '*' (indirection requires pointer operand)");
+        }
         uint32_t elem = (env->types[pt].kind == TY_PTR) ? env->types[pt].base : TID_I8;
         uint8_t as = env->types[elem].addr_space;
         if (env->types[elem].kind != TY_ARRAY && !ty_is_agg(env->types[elem]) && env->types[elem].kind != TY_FUNC) {
             emit_load(elem, RAX, 0, as);
         }
-        return {elem, true, 0, 0, as};
+        return {elem, true, 0, 0, as, 0, (uint8_t)((dcm >> 1) & 0x3Fu), LVF_DEREF, star_tok};
     }
     if (k == TK_PLUS) {
         cur.pos++;
@@ -998,10 +1371,31 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         cur.pos++;
         ExprVal v = gen_unary(depth + 1);
         uint32_t dt = ty_decay(*env, v.type_id);
+        if (env->types[dt].kind == TY_I128 || env->types[dt].kind == TY_U128) {
+            a.mov_rm64(R8, RAX, 0);
+            a.mov_rm64(R9, RAX, 8);
+            a.xor_rr32(RAX, RAX);
+            a.sub_rr64(RAX, R8);
+            a.setcc(CC_B, RCX);
+            a.xor_rr32(RDX, RDX);
+            a.sub_rr64(RDX, R9);
+            a.sub_rr64(RDX, RCX);
+            int32_t s = alloc_stack(16, 16);
+            a.mov_mr64(RBP, s, RAX);
+            a.mov_mr64(RBP, s + 8, RDX);
+            a.lea(RAX, RBP, s, 16);
+            return {dt, false, 0, 0};
+        }
         if (ty_is_float(env->types[dt])) {
-            a.pxor_xx(XMM1, XMM1);
-            if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
-            else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
+            // IEEE-754 exact sign-bit flip (preserves -0.0 and -NaN, unlike `0.0 - x`!)
+            a.movq_rx(RAX, XMM0);
+            if (env->types[dt].kind == TY_F32) {
+                a.xor_ri32(RAX, (int32_t)0x80000000u);
+            } else {
+                a.mov_ri64(RCX, 0x8000000000000000ULL);
+                a.xor_rr64(RAX, RCX);
+            }
+            a.movq_xr(XMM0, RAX);
         } else {
             uint32_t pt = ty_int_promote(*env, dt);
             emit_cast(dt, pt);
@@ -1012,18 +1406,44 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         return {dt, false, 0, 0};
     }
     if (k == TK_TILDE) {
+        uint32_t op_tok = cur.pos;
         cur.pos++;
         ExprVal v = gen_unary(depth + 1);
-        uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+        uint32_t vt = ty_decay(*env, v.type_id);
+        if (!ty_is_int(env->types[vt]) && env->types[vt].kind != TY_I128 && env->types[vt].kind != TY_U128) {
+            emit_err_at(op_tok, "wrong type argument to bit-complement");
+        }
+        if (env->types[vt].kind == TY_I128 || env->types[vt].kind == TY_U128) {
+            a.mov_rm64(R8, RAX, 0);
+            a.mov_rm64(R9, RAX, 8);
+            a.not64(R8);
+            a.not64(R9);
+            int32_t s = alloc_stack(16, 16);
+            a.mov_mr64(RBP, s, R8);
+            a.mov_mr64(RBP, s + 8, R9);
+            a.lea(RAX, RBP, s, 16);
+            return {vt, false, 0, 0};
+        }
+        uint32_t dt = ty_int_promote(*env, vt);
         emit_cast(v.type_id, dt);
         if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
         else a.not64(RAX);
         return {dt, false, 0, 0};
     }
     if (k == TK_BANG) {
+        uint32_t op_tok = cur.pos;
         cur.pos++;
         ExprVal v = gen_unary(depth + 1);
         uint32_t dt = ty_decay(*env, v.type_id);
+        check_scalar_cond(dt, op_tok);
+        if (env->types[dt].kind == TY_I128 || env->types[dt].kind == TY_U128) {
+            a.mov_rm64(RCX, RAX, 8);
+            a.mov_rm64(RAX, RAX, 0);
+            a.or_rr64(RAX, RCX);
+            a.test_rr64(RAX, RAX);
+            a.setcc(CC_E, RAX);
+            return {TID_I32, false, 0, 0};
+        }
         if (ty_is_float(env->types[dt])) {
             a.pxor_xx(XMM1, XMM1);
             if (env->types[dt].kind == TY_F32) a.ucomiss(XMM0, XMM1);
@@ -1039,17 +1459,20 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     }
     if (k == TK_INC || k == TK_DEC) {
         bool is_inc = (k == TK_INC);
+        uint32_t op_tok = cur.pos;
         // Arch E Fast-Path: direct stack-local scalar `++i` / `--i` (ZERO IR_LEA, ZERO PUSH/POP!)
         if (cur.kind(1) == TK_IDENT) {
             uint8_t nk = cur.kind(2);
             if (nk != TK_LBRACK && nk != TK_DOT && nk != TK_ARROW && nk != TK_LPAREN) {
                 uint32_t ip = cur.pos + 1;
                 int32_t li = find_local(cur.ts->d_val[ip], cur.ts->d_src + cur.ts->d_off[ip], cur.ts->d_len[ip]);
-                if (li >= 0 && sc->locals[li].kind == 0) {
+                if (li >= 0 && sc->locals[li].kind == 0 && (sc->local_const_mask[li] & 1u) == 0u) {
                     uint32_t ltid = sc->locals[li].type_id;
                     const TypeRec& lt = env->types[ltid];
-                    if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
+                    if (!lt.is_atomic && lt.kind != TY_NULLPTR &&
+                        !ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                         lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                        if (lt.kind == TY_PTR) check_ptr_arith_pointee(ltid, op_tok);
                         if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                         int32_t slot = sc->locals[li].rbp_off;
                         cur.pos += 2;
@@ -1066,8 +1489,40 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         }
         cur.pos++;
         ExprVal lv = gen_addr(depth + 1);
+        if (!lv.is_lval) {
+            emit_err_at(op_tok, "lvalue required as increment operand");
+            return {lv.type_id, false, 0, 0};
+        }
+        const TypeRec& lvt = env->types[lv.type_id];
+        if (lvt.kind == TY_NULLPTR) {
+            emit_err_at(op_tok, "invalid operand of type 'nullptr_t' to increment/decrement");
+            return {lv.type_id, false, 0, 0};
+        }
+        if (lvt.kind == TY_ARRAY ||
+            (!ty_is_scalar(lvt) && lvt.kind != TY_I128 && lvt.kind != TY_U128)) {
+            emit_err_at(op_tok, "lvalue required as increment operand (cannot increment array or non-scalar type)");
+            return {lv.type_id, false, 0, 0};
+        }
+        check_readonly_lval(lv, op_tok);
+        if (lvt.kind == TY_PTR) check_ptr_arith_pointee(lv.type_id, op_tok);
+        if (lvt.is_atomic && lv.bit_width == 0) {
+            a.mov_rr64(RCX, RAX);
+            int64_t step = (lvt.kind == TY_PTR) ? (int64_t)(env->types[lvt.base].size ? env->types[lvt.base].size : 1) : 1;
+            if (!is_inc) step = -step;
+            uint32_t res_t = emit_atomic_rmw(is_inc ? TK_PLUS : TK_MINUS, lv.type_id, TID_I64, false, step);
+            return {res_t, false, 0, 0};
+        }
         a.push(RAX);
-        if (ty_is_float(env->types[lv.type_id])) {
+        if (env->types[lv.type_id].kind == TY_I128 || env->types[lv.type_id].kind == TY_U128) {
+            a.mov_rm64(R8, RAX, 0);
+            a.mov_rm64(R9, RAX, 8);
+            if (is_inc) { a.add_ri64(R8, 1); a.setcc(CC_B, RCX); a.add_rr64(R9, RCX); }
+            else { a.sub_ri64(R8, 1); a.setcc(CC_B, RCX); a.sub_rr64(R9, RCX); }
+            a.pop(RCX);
+            a.mov_mr64(RCX, 0, R8);
+            a.mov_mr64(RCX, 8, R9);
+            a.mov_rr64(RAX, RCX);
+        } else if (ty_is_float(env->types[lv.type_id])) {
             emit_load(lv.type_id, RAX, 0);
             a.movsd_rr(XMM2, XMM0);
             emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32);
@@ -1081,8 +1536,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             a.pop(RCX);
             emit_store(lv.type_id, RCX, 0);
         } else {
-            emit_load(lv.type_id, RAX, 0, lv.addr_space);
-            if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
+            if (lv.bit_width > 0) emit_bitfield_load_mem(lv.type_id, RAX, 0, lv.bit_off, lv.bit_width, lv.addr_space);
+            else emit_load(lv.type_id, RAX, 0, lv.addr_space);
             int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
             if (!is_inc) step = -step;
             a.add_ri64(RAX, (int32_t)step);
@@ -1091,8 +1546,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
             else emit_store(lv.type_id, RCX, 0, lv.addr_space);
         }
-        return {lv.type_id, false, 0, 0};
+        return {lv.bit_width > 0 ? bitfield_promoted_tid(lv.type_id, lv.bit_width) : lv.type_id, false, 0, 0};
     }
-    return gen_postfix(depth + 1);
+    return gen_postfix(depth);
 }
 

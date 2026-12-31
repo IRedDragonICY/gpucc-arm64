@@ -61,12 +61,13 @@ __global__ void k_pp_presplit_emit(
     uint32_t soff = d_gap_sub_off[c.dir_id];
     uint32_t scnt = d_gap_sub_cnt[c.dir_id];
     uint32_t inherit_cache = c.flags & CHK_CACHEABLE;
+    int32_t line_bias = (scnt > 0) ? ((int32_t)c.line_start - (int32_t)d_vfs_subchunks[soff].line_start) : 0;
     for (uint32_t k = 0; k < scnt; k++) {
         VfsSubChunk sc = d_vfs_subchunks[soff + k];
         PpChunk pc = c;
         pc.src_off    = sc.src_off;
         pc.src_len    = sc.src_len;
-        pc.line_start = sc.line_start;
+        pc.line_start = (uint32_t)((int32_t)sc.line_start + line_bias);
         pc.flags      = (sc.flags & CHK_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : (CHK_NORMAL | inherit_cache | (sc.flags & CHK_HEAVY));
         pc.dir_id     = UINT32_MAX;
         d_flat_chunks[out_base + k] = pc;
@@ -367,7 +368,7 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         uint64_t soff = 0;
         const char* final_src = w_out;
         PpOutBuf out{w_out, worker_out_cap - 1u, 0, false};
-        PpExpCtx ectx{&st, &sh, &vfs, bloom, &scr, dlog, hc.global_bloom, nullptr, nullptr, c.file_id, c.epoch, false, false, my_cc, my_cc_text, w_out, 9999, {}};
+        PpExpCtx ectx{&st, &sh, &vfs, bloom, &scr, dlog, hc.global_bloom, nullptr, nullptr, c.file_id, c.epoch, false, false, my_cc, my_cc_text, w_out, 9999, {}, c.tu_id, (c.flags & CHK_HAS_CONT) ? UINT32_MAX : c.src_off, UINT32_MAX};
         for (int attempt = 0; attempt < 2; attempt++) {
             pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
             out.putc('\n');
@@ -557,7 +558,13 @@ __global__ void k_pp_gather_chunks(
                 for (uint32_t i = lane; i < n4; i += 32) d4[i] = s4[i];
                 for (uint32_t i = (n4 << 2) + lane; i < rem; i += 32) d_al[i] = s_al[i];
             } else {
-                uint32_t n4 = rem >> 2;
+                if (head < smis) {
+                    if (lane < 4u) d_al[lane] = s_al[lane];
+                    d_al += 4; s_al += 4; rem -= 4; head += 4;
+                }
+                uint32_t avail_s = rem + smis;
+                uint32_t n_words = avail_s >> 2;
+                uint32_t n4 = (n_words >= 2u) ? (n_words - 1u) : 0u;
                 const uint32_t* sp = (const uint32_t*)((uintptr_t)s_al & ~uintptr_t(3u));
                 uint32_t*       d4 = (uint32_t*)d_al;
                 uint32_t sh = smis << 3;

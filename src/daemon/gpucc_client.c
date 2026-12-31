@@ -43,15 +43,18 @@ static int buf_str(Buf *b, const char *s, size_t n) {
     return 1;
 }
 
-static int relay_str_fd(int sock_fd, int dst_fd) {
+static int relay_str_fd_timeout(int sock_fd, int dst_fd, int64_t deadline_ms) {
     uint32_t len = 0;
-    if (!gpucc_read_u32_fd(sock_fd, &len) || len > (64u << 20)) return 0;
+    int r = gpucc_read_u32_fd_timeout(sock_fd, &len, deadline_ms);
+    if (r != 1) return r;
+    if (len > (64u << 20)) return 0;
     if (len == 0) return 1;
     uint8_t stack_buf[8192];
     uint32_t rem = len;
     while (rem > 0) {
         uint32_t chunk = rem > sizeof(stack_buf) ? (uint32_t)sizeof(stack_buf) : rem;
-        if (!gpucc_read_all_fd(sock_fd, stack_buf, chunk)) return 0;
+        r = gpucc_read_all_fd_timeout(sock_fd, stack_buf, chunk, deadline_ms);
+        if (r != 1) return r;
         if (!gpucc_write_all_fd(dst_fd, stack_buf, chunk)) return 0;
         rem -= chunk;
     }
@@ -87,12 +90,17 @@ int main(int argc, char **argv) {
     int stop_cmd = 0;
     const char *sock_path = NULL;
     char default_sock[256];
+    int timeout_ms = gpucc_default_timeout_ms();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--daemon-stop") == 0) {
             stop_cmd = 1;
         } else if (strcmp(argv[i], "--daemon-sock") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
+        } else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
+            timeout_ms = gpucc_parse_timeout_ms(argv[++i]);
+        } else if (strncmp(argv[i], "--timeout-ms=", 13) == 0) {
+            timeout_ms = gpucc_parse_timeout_ms(argv[i] + 13);
         }
     }
     if (!sock_path) {
@@ -100,34 +108,19 @@ int main(int argc, char **argv) {
         sock_path = default_sock;
     }
 
-    int fd = gpucc_connect_daemon_sock(sock_path);
-    if (fd < 0 && !stop_cmd) {
+    int fd = -1;
+    if (stop_cmd) {
+        fd = gpucc_connect_daemon_sock(sock_path);
+    } else {
         char exe_path[4096];
-        if (resolve_daemon_exe(exe_path, sizeof(exe_path))) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                setsid();
-                int devnull = open("/dev/null", O_RDWR);
-                if (devnull >= 0) {
-                    dup2(devnull, STDIN_FILENO);
-                    dup2(devnull, STDOUT_FILENO);
-                    dup2(devnull, STDERR_FILENO);
-                    if (devnull > 2) close(devnull);
-                }
-                unsetenv("GPUCC_DAEMON");
-                char *dargv[] = { exe_path, (char *)"--daemon", (char *)"--daemon-sock", (char *)sock_path, NULL };
-                execv(exe_path, dargv);
-                _exit(127);
-            }
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = gpucc_connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
-            }
-        }
+        const char *exe = resolve_daemon_exe(exe_path, sizeof(exe_path)) ? exe_path : NULL;
+        fd = gpucc_connect_or_spawn_daemon(sock_path, exe);
     }
     if (fd < 0) {
-        if (stop_cmd) _exit(0);
+        if (stop_cmd) {
+            gpucc_unlink_daemon_lock(sock_path);
+            _exit(0);
+        }
         fprintf(stderr, "gpucc-client: cannot connect to daemon at %s\n", sock_path);
         _exit(1);
     }
@@ -167,18 +160,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    int ok = gpucc_write_all_fd(fd, req.data, req.len);
+    int64_t deadline_ms = (timeout_ms > 0) ? (gpucc_now_ms() + (int64_t)timeout_ms) : 0;
+
+    int wr = gpucc_write_all_fd_timeout(fd, req.data, req.len, deadline_ms);
     if (req.heap) free(req.data);
-    if (!ok) {
+    if (wr != 1) {
         close(fd);
+        if (wr < 0) {
+            gpucc_kill_wedged_daemon(sock_path, timeout_ms);
+            _exit(124);
+        }
         _exit(1);
     }
 
     uint32_t rc_u = 1;
-    if (!gpucc_read_u32_fd(fd, &rc_u) ||
-        !relay_str_fd(fd, STDOUT_FILENO) ||
-        !relay_str_fd(fd, STDERR_FILENO)) {
+    int r1 = gpucc_read_u32_fd_timeout(fd, &rc_u, deadline_ms);
+    int r2 = (r1 == 1) ? relay_str_fd_timeout(fd, STDOUT_FILENO, deadline_ms) : r1;
+    int r3 = (r2 == 1) ? relay_str_fd_timeout(fd, STDERR_FILENO, deadline_ms) : r2;
+    if (r3 != 1) {
         close(fd);
+        if (r3 < 0) {
+            gpucc_kill_wedged_daemon(sock_path, timeout_ms);
+            _exit(124);
+        }
         _exit(1);
     }
     close(fd);

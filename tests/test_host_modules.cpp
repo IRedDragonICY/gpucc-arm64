@@ -4,6 +4,7 @@
 #include "host/asm/mini_elf_builder.hpp"
 #include "host/elf/ar_writer.hpp"
 #include "host/elf/elf_merge.hpp"
+#include "host/verify/ir_elf_verify.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -134,6 +135,321 @@ static int test_cli_parser() {
     CHECK((opt.compile_flags & CF_KERNEL_MODEL) != 0);
     CHECK((opt.compile_flags & CF_NO_SSE) != 0);
     CHECK(fast_stem("/a/b/hello.c") == "hello");
+
+    // Test new testability CLI flags (-E, --dump-pp, --dump-tokens, --dump-ir, --verify*, --timeout-ms)
+    {
+        const char* argv2_c[] = {
+            "gpucc", "-E", "--timeout-ms", "5000", "a.c", "-o", "a.i"
+        };
+        int argc2 = (int)(sizeof(argv2_c) / sizeof(argv2_c[0]));
+        std::vector<char*> argv2(argc2);
+        for (int i = 0; i < argc2; i++) argv2[i] = const_cast<char*>(argv2_c[i]);
+        CliOpts o2;
+        CHECK(parse_cli_opts(argc2, argv2.data(), o2));
+        CHECK(o2.dump_pp);
+        CHECK(!o2.dump_tokens && !o2.dump_ir);
+        CHECK(o2.inputs.size() == 1 && o2.inputs[0] == "a.c");
+        CHECK(o2.out_file == "a.i");
+    }
+    {
+        const char* argv3_c[] = {
+            "gpucc", "--dump-pp", "--dump-tokens", "--dump-ir", "--verify", "--timeout-ms=1234", "b.c"
+        };
+        int argc3 = (int)(sizeof(argv3_c) / sizeof(argv3_c[0]));
+        std::vector<char*> argv3(argc3);
+        for (int i = 0; i < argc3; i++) argv3[i] = const_cast<char*>(argv3_c[i]);
+        CliOpts o3;
+        CHECK(parse_cli_opts(argc3, argv3.data(), o3));
+        CHECK(o3.dump_pp && o3.dump_tokens && o3.dump_ir);
+        CHECK(o3.verify_ir && o3.verify_elf && o3.verify_braces);
+        CHECK(o3.inputs.size() == 1 && o3.inputs[0] == "b.c");
+    }
+    {
+        const char* argv4_c[] = { "gpucc", "--verify-ir", "--verify-elf", "c.c" };
+        int argc4 = (int)(sizeof(argv4_c) / sizeof(argv4_c[0]));
+        std::vector<char*> argv4(argc4);
+        for (int i = 0; i < argc4; i++) argv4[i] = const_cast<char*>(argv4_c[i]);
+        CliOpts o4;
+        CHECK(parse_cli_opts(argc4, argv4.data(), o4));
+        CHECK(o4.verify_ir && o4.verify_elf && !o4.verify_braces);
+    }
+
+    // Default standard must be -std=gnu17 (CF_STD_C17 without CF_STRICT_C99, is_c11 == true)
+    {
+        CliOpts def_opt;
+        CHECK((def_opt.compile_flags & CF_STD_MASK) == CF_STD_C17);
+        CHECK((def_opt.compile_flags & CF_STRICT_C99) == 0);
+        CHECK(def_opt.is_c11);
+        CHECK(cf_is_c11_plus(def_opt.compile_flags));
+        CHECK(cf_is_c17_plus(def_opt.compile_flags));
+        CHECK(!cf_is_c23(def_opt.compile_flags));
+    }
+
+    // Multi-standard -std=* matrix and -pthread flag tests
+    auto parse_with_flags = [](std::initializer_list<const char*> args_list, CliOpts& out) -> bool {
+        std::vector<char*> av;
+        av.push_back(const_cast<char*>("gpucc"));
+        for (const char* s : args_list) av.push_back(const_cast<char*>(s));
+        av.push_back(const_cast<char*>("unit.c"));
+        return parse_cli_opts((int)av.size(), av.data(), out);
+    };
+
+    // -std=c89
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c89"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C89);
+        CHECK((o.compile_flags & CF_STRICT_C99) != 0);
+        CHECK(!o.is_c11);
+        CHECK(!cf_is_c11_plus(o.compile_flags));
+    }
+    // -std=c99
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c99"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == 0);
+        CHECK((o.compile_flags & CF_STRICT_C99) != 0);
+        CHECK(!o.is_c11);
+        CHECK(!cf_is_c11_plus(o.compile_flags));
+    }
+    // -std=c11
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c11"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C11);
+        CHECK((o.compile_flags & CF_STRICT_C99) != 0);
+        CHECK(o.is_c11);
+        CHECK(cf_is_c11_plus(o.compile_flags));
+        CHECK(!cf_is_c17_plus(o.compile_flags));
+        CHECK(!cf_is_c23(o.compile_flags));
+    }
+    // -std=c17
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c17"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C17);
+        CHECK((o.compile_flags & CF_STRICT_C99) != 0);
+        CHECK(o.is_c11);
+        CHECK(cf_is_c11_plus(o.compile_flags));
+        CHECK(cf_is_c17_plus(o.compile_flags));
+        CHECK(!cf_is_c23(o.compile_flags));
+    }
+    // -std=c23 and -std=c2x
+    for (const char* std_flag : {"-std=c23", "-std=c2x"}) {
+        CliOpts o;
+        CHECK(parse_with_flags({std_flag}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C23);
+        CHECK((o.compile_flags & CF_STRICT_C99) != 0);
+        CHECK(o.is_c11);
+        CHECK(cf_is_c11_plus(o.compile_flags));
+        CHECK(cf_is_c17_plus(o.compile_flags));
+        CHECK(cf_is_c23(o.compile_flags));
+    }
+    // -std=gnu11
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c23", "-std=gnu11"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C11);
+        CHECK((o.compile_flags & CF_STRICT_C99) == 0);
+        CHECK(o.is_c11);
+        CHECK(cf_is_c11_plus(o.compile_flags));
+        CHECK(!cf_is_c17_plus(o.compile_flags));
+    }
+    // -std=gnu17
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c99", "-std=gnu17"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C17);
+        CHECK((o.compile_flags & CF_STRICT_C99) == 0);
+        CHECK(o.is_c11);
+        CHECK(cf_is_c17_plus(o.compile_flags));
+        CHECK(!cf_is_c23(o.compile_flags));
+    }
+    // -std=gnu23
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c11", "-std=gnu23"}, o));
+        CHECK((o.compile_flags & CF_STD_MASK) == CF_STD_C23);
+        CHECK((o.compile_flags & CF_STRICT_C99) == 0);
+        CHECK(o.is_c11);
+        CHECK(cf_is_c23(o.compile_flags));
+    }
+    // -pthread adds -D_REENTRANT=1 and forwards -pthread to linker
+    {
+        CliOpts o;
+        CHECK(parse_with_flags({"-std=c11", "-pthread"}, o));
+        bool found_reentrant = false;
+        for (const auto& d : o.defines) {
+            if (d == "_REENTRANT=1") found_reentrant = true;
+        }
+        bool found_pthread_link = false;
+        for (const auto& lf : o.link_flags) {
+            if (lf == "-pthread") found_pthread_link = true;
+        }
+        CHECK(found_reentrant);
+        CHECK(found_pthread_link);
+    }
+    return 0;
+}
+
+static int test_ir_verifier() {
+    CHECK(strcmp(ir_opcode_name(IR_NOP), "IR_NOP") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_JMP), "IR_JMP") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_RAW_BYTES), "IR_RAW_BYTES") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_MFENCE), "IR_MFENCE") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_XCHG_MR), "IR_XCHG_MR") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_LOCK_XADD_MR), "IR_LOCK_XADD_MR") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_LOCK_CMPXCHG_MR), "IR_LOCK_CMPXCHG_MR") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_LEA_TLS), "IR_LEA_TLS") == 0);
+    CHECK(strcmp(ir_opcode_name((uint8_t)(IR_LEA_TLS + 1)), "IR_UNKNOWN") == 0);
+    CHECK(strcmp(ir_opcode_name(255), "IR_UNKNOWN") == 0);
+
+    std::vector<IrOp> ops(4);
+    memset(ops.data(), 0, sizeof(IrOp) * ops.size());
+    ops[0] = {IR_MOV_RI32, 0, 0, 0, 0, 42};
+    ops[1] = {IR_RAW_BYTES, 1, 0, 0, 0, 0x90};
+    ops[2] = {IR_JCC, 0, 0, 0, 0, 4}; // branch to function end (ir_len) is valid!
+    ops[3] = {IR_RET, 0, 0, 0, 0, 0};
+
+    IrFuncMeta meta{10, 4, 0, 0};
+    std::string err;
+    CHECK(verify_ir_function("good_fn", meta, 100, ops.data(), err));
+
+    // OOB arena range
+    IrFuncMeta bad_meta{98, 4, 0, 0};
+    CHECK(!verify_ir_function("oob_fn", bad_meta, 100, ops.data(), err));
+    CHECK(!err.empty());
+
+    // Invalid opcode (IR_LEA_TLS is the max valid opcode)
+    auto bad_ops = ops;
+    bad_ops[1].op = (uint8_t)(IR_LEA_TLS + 1);
+    CHECK(!verify_ir_function("bad_op_fn", meta, 100, bad_ops.data(), err));
+
+    // Valid & invalid C11 atomic and TLS opcodes
+    {
+        auto c11_ops = ops;
+        c11_ops[1] = {IR_MFENCE, 0, 0, 0, 0, 0};
+        CHECK(verify_ir_function("good_mfence", meta, 100, c11_ops.data(), err));
+
+        const uint8_t atomic_ops[] = {IR_XCHG_MR, IR_LOCK_XADD_MR, IR_LOCK_CMPXCHG_MR};
+        const uint32_t valid_widths[] = {1u, 2u, 4u, 8u};
+        const uint32_t invalid_widths[] = {0u, 3u, 5u, 16u};
+        for (uint8_t aop : atomic_ops) {
+            for (uint32_t w : valid_widths) {
+                c11_ops[1] = {aop, 0, 5, 0, w, (uint64_t)(uint32_t)(-8)};
+                CHECK(verify_ir_function("good_atomic_op", meta, 100, c11_ops.data(), err));
+            }
+            for (uint32_t bad_w : invalid_widths) {
+                c11_ops[1] = {aop, 0, 5, 0, bad_w, 0};
+                CHECK(!verify_ir_function("bad_atomic_width", meta, 100, c11_ops.data(), err));
+            }
+        }
+
+        // IR_LEA_TLS: r2 = 0 (Local-Exec TPOFF32) and r2 = 1 (Initial-Exec GOTTPOFF) are valid; r2 >= 2 is invalid
+        c11_ops[1] = {IR_LEA_TLS, 0, 0, 0, 0, 1};
+        CHECK(verify_ir_function("good_tls_le", meta, 100, c11_ops.data(), err));
+        c11_ops[1] = {IR_LEA_TLS, 0, 1, 0, 0, 1};
+        CHECK(verify_ir_function("good_tls_ie", meta, 100, c11_ops.data(), err));
+        c11_ops[1] = {IR_LEA_TLS, 0, 2, 0, 0, 1};
+        CHECK(!verify_ir_function("bad_tls_model_2", meta, 100, c11_ops.data(), err));
+        c11_ops[1] = {IR_LEA_TLS, 0, 255, 0, 0, 1};
+        CHECK(!verify_ir_function("bad_tls_model_255", meta, 100, c11_ops.data(), err));
+    }
+
+    // Invalid IR_RAW_BYTES length (0 and 9)
+    bad_ops = ops;
+    bad_ops[1].r1 = 0;
+    CHECK(!verify_ir_function("bad_raw0", meta, 100, bad_ops.data(), err));
+    bad_ops[1].r1 = 9;
+    CHECK(!verify_ir_function("bad_raw9", meta, 100, bad_ops.data(), err));
+
+    // OOB jump target (> ir_len and unpatched UINT32_MAX)
+    bad_ops = ops;
+    bad_ops[2].imm = 5;
+    CHECK(!verify_ir_function("bad_jmp_oob", meta, 100, bad_ops.data(), err));
+    bad_ops[2].imm = UINT32_MAX;
+    CHECK(!verify_ir_function("bad_jmp_unpatched", meta, 100, bad_ops.data(), err));
+    return 0;
+}
+
+static int test_elf_verifier() {
+    using namespace host_mini_asm;
+    MiniElfBuilder elf;
+    uint32_t text_idx = elf.get_or_add_sec(".text", elf64::SHF_ALLOC | elf64::SHF_EXECINSTR, 16);
+    HostX64Enc enc(elf.secs[text_idx].data, elf.secs[text_idx].relocs);
+    MiniFuncAsmCtx fctx;
+    const char* snippet =
+        "pushq %rbp\n"
+        "movq %rsp, %rbp\n"
+        "call ext_helper\n"
+        "popq %rbp\n"
+        "ret\n";
+    CHECK(match_or_emit_inline_asm(snippet, true, text_idx, &enc, &elf, &fctx));
+    elf.define_func_sym("caller_fn", LINK_EXTERN, 0, text_idx, 0, elf.secs[text_idx].data.size());
+
+    std::vector<uint8_t> valid_obj;
+    elf.emit_elf(valid_obj);
+
+    std::string err;
+    CHECK(verify_elf64_obj(valid_obj.data(), valid_obj.size(), err));
+
+    // 1. Corrupted magic
+    {
+        auto bad = valid_obj;
+        bad[0] = 0x00;
+        CHECK(!verify_elf64_obj(bad.data(), bad.size(), err));
+    }
+
+    // 2. Truncated section (shrink buffer below section header table / section end)
+    {
+        auto bad = valid_obj;
+        bad.resize(sizeof(elf64::Ehdr) + 4);
+        CHECK(!verify_elf64_obj(bad.data(), bad.size(), err));
+    }
+    {
+        auto bad = valid_obj;
+        auto* eh = reinterpret_cast<elf64::Ehdr*>(bad.data());
+        auto* sh = reinterpret_cast<elf64::Shdr*>(bad.data() + eh->e_shoff);
+        sh[1].sh_size = bad.size() + 4096;
+        CHECK(!verify_elf64_obj(bad.data(), bad.size(), err));
+    }
+
+    // 3. OOB symbol st_name
+    {
+        auto bad = valid_obj;
+        auto* eh = reinterpret_cast<elf64::Ehdr*>(bad.data());
+        auto* sh = reinterpret_cast<elf64::Shdr*>(bad.data() + eh->e_shoff);
+        bool mutated = false;
+        for (uint16_t i = 0; i < eh->e_shnum; i++) {
+            if (sh[i].sh_type == elf64::SHT_SYMTAB && sh[i].sh_size >= sizeof(elf64::Sym) * 2) {
+                auto* syms = reinterpret_cast<elf64::Sym*>(bad.data() + sh[i].sh_offset);
+                syms[1].st_name = 0x00FFFFFFu;
+                mutated = true;
+                break;
+            }
+        }
+        CHECK(mutated);
+        CHECK(!verify_elf64_obj(bad.data(), bad.size(), err));
+    }
+
+    // 4. OOB relocation symbol index
+    {
+        auto bad = valid_obj;
+        auto* eh = reinterpret_cast<elf64::Ehdr*>(bad.data());
+        auto* sh = reinterpret_cast<elf64::Shdr*>(bad.data() + eh->e_shoff);
+        bool mutated = false;
+        for (uint16_t i = 0; i < eh->e_shnum; i++) {
+            if (sh[i].sh_type == elf64::SHT_RELA && sh[i].sh_size >= sizeof(elf64::Rela)) {
+                auto* relas = reinterpret_cast<elf64::Rela*>(bad.data() + sh[i].sh_offset);
+                relas[0].r_info = (9999ULL << 32) | (relas[0].r_info & 0xFFFFFFFFULL);
+                mutated = true;
+                break;
+            }
+        }
+        CHECK(mutated);
+        CHECK(!verify_elf64_obj(bad.data(), bad.size(), err));
+    }
+
     return 0;
 }
 
@@ -142,6 +458,8 @@ int main() {
     if (test_elf_merge() != 0) return 1;
     if (test_ar_writer() != 0) return 1;
     if (test_cli_parser() != 0) return 1;
+    if (test_ir_verifier() != 0) return 1;
+    if (test_elf_verifier() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");
     return 0;
 }

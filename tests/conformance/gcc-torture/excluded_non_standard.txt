@@ -1,0 +1,226 @@
+# Non-standard / UB / non-x86_64 / non-portable tests excluded from gcc-torture
+# Validated against gcc -std=gnu99 -O0 -w -lm AND clang -std=gnu99 -O0 -w -fsanitize=undefined -fno-sanitize-recover=undefined -lm
+# Active: 1479 / 1702 | Excluded: 223
+20000412-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20000412-3.c:14:10: error: call to undeclared function 'f'; ISO C99 and later do not support implicit function declara
+20000717-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20000717-3.c:5:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wi
+20000822-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20000822-1.c:15:3: error: function definition is not allowed here
+20001111-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20001111-1.c:40:3: error: use of unknown builtin '__builtin_exit' [-Wimplicit-function-declaration]
+20001121-1.c # gcc compile fail: /usr/bin/ld: /tmp/cchQsB39.o: in function `main':
+20010209-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20010209-1.c:9:3: error: function definition is not allowed here
+20010605-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20010605-1.c:6:5: error: function definition is not allowed here
+20010605-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20010605-2.c:18:3: error: call to undeclared library function 'exit' with type 'void (int) __attribute__((noreturn))';
+20011121-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20011121-1.c:18:64: runtime error: member access within null pointer of type 'struct s'
+20020107-1.c # gcc compile fail: /usr/bin/ld: /tmp/ccL9HD1E.o: in function `main':
+20020314-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20020314-1.c:14:7: error: call to undeclared library function 'alloca' with type 'void *(unsigned long)'; ISO C99 and 
+20020412-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20020412-1.c:24:10: error: fields must have a constant size: 'variable length array in structure' extension will never
+20020508-2.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20020508-2.c:45:7: runtime error: left shift of 4660 by 28 places cannot be represented in type 'int'
+20020508-3.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20020508-3.c:39:7: runtime error: left shift of negative value -3532
+20020819-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20020819-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wi
+20030501-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20030501-1.c:11:7: error: function definition is not allowed here
+20031003-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20031003-1.c:11:10: runtime error: 2.14748e+09 is outside the range of representable values of type 'int'
+20031211-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20031211-2.c:13:3: error: call to undeclared function 'foo'; ISO C99 and later do not support implicit function declar
+20040223-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20040223-1.c:9:5: error: call to undeclared library function 'abort' with type 'void (void) __attribute__((noreturn))'
+20040308-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20040308-1.c:6:9: error: fields must have a constant size: 'variable length array in structure' extension will never b
+20040409-1w.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20040409-1w.c:14:12: runtime error: signed integer overflow: 0 - -2147483648 cannot be represented in type 'int'
+20040409-2w.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20040409-2w.c:19:13: runtime error: signed integer overflow: 0 - -2147483648 cannot be represented in type 'int'
+20040409-3w.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20040409-3w.c:14:14: runtime error: signed integer overflow: 0 - -2147483648 cannot be represented in type 'int'
+20040423-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20040423-1.c:8:9: error: fields must have a constant size: 'variable length array in structure' extension will never b
+20040520-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20040520-1.c:7:9: error: function definition is not allowed here
+20041019-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20041019-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wi
+20041218-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20041218-2.c:5:19: error: fields must have a constant size: 'variable length array in structure' extension will never 
+20060110-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20060110-1.c:6:13: runtime error: left shift of 1311768466852950544 by 32 places cannot be represented in type 'long l
+20060110-2.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20060110-2.c:6:19: runtime error: left shift of 3853319862790607633 by 32 places cannot be represented in type 'long l
+20061220-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20061220-1.c:11:3: error: function definition is not allowed here
+20070919-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20070919-1.c:28:19: error: fields must have a constant size: 'variable length array in structure' extension will never
+20090219-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20090219-1.c:13:5: error: function definition is not allowed here
+20101011-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20101011-1.c:137:9: runtime error: division by zero
+20120427-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20120427-1.c:9:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wi
+20120427-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20120427-2.c:9:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wi
+20121108-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/20121108-1.c:31:22: runtime error: left shift of 12626110 by 8 places cannot be represented in type 'int'
+20230630-2.c # clang+ubsan exec fail: exit -6
+20230630-4.c # clang+ubsan exec fail: exit -6
+20241029-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/20241029-1.c:7:5: error: use of unknown builtin '__builtin_puts' [-Wimplicit-function-declaration]
+920409-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920409-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920411-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920411-1.c:17:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+920415-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920415-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920428-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920428-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920428-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920428-2.c:5:3: error: parameter 'i' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+920429-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920429-1.c:4:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920501-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920501-1.c:4:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920501-7.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920501-7.c:12:3: error: parameter 'a' was not declared, defaults to 'int'; ISO C99 and later do not support implicit i
+920501-9.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920501-9.c:11:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+920520-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920520-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920603-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920603-1.c:2:3: error: parameter 'got' was not declared, defaults to 'int'; ISO C99 and later do not support implicit 
+920612-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/920612-1.c:6:22: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+920612-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920612-2.c:11:5: error: function definition is not allowed here
+920721-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920721-2.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920721-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920721-3.c:2:15: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+920721-4.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920721-4.c:9:29: error: function definition is not allowed here
+920728-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920728-1.c:4:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920730-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920730-1.c:4:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920731-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920731-1.c:2:3: error: parameter 'x' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+920812-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920812-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+920908-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920908-2.c:20:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+920909-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/920909-1.c:2:3: error: parameter 'a' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+921013-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921013-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+921017-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921017-1.c:4:3: error: parameter 'n' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+921110-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921110-1.c:8:3: error: call to undeclared library function 'exit' with type 'void (int) __attribute__((noreturn))'; IS
+921123-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921123-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+921124-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921124-1.c:3:3: error: parameter 'x' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+921202-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921202-1.c:10:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+921207-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921207-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+921208-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921208-2.c:5:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+921215-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921215-1.c:4:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+921218-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921218-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+921218-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/921218-2.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930106-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930106-1.c:15:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+930111-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930111-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930208-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930208-1.c:8:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930429-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930429-2.c:4:4: error: parameter 'b' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+930513-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930513-1.c:7:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930513-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930513-2.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930518-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930518-1.c:5:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930526-1.c # gcc compile fail: /usr/bin/ld: /tmp/ccs6wMrS.o: in function `main':
+930527-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930527-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930529-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/930529-1.c:31:70: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+930603-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930603-1.c:9:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930603-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930603-3.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930621-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930621-1.c:11:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+930622-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930622-1.c:5:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930630-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930630-1.c:11:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+930702-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930702-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930713-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930713-1.c:16:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+930718-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930718-1.c:22:3: error: call to undeclared library function 'abort' with type 'void (void) __attribute__((noreturn))';
+930719-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930719-1.c:4:14: error: parameter 'com' was not declared, defaults to 'int'; ISO C99 and later do not support implicit
+930818-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930818-1.c:5:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930916-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930916-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930921-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930921-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930929-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930929-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+930930-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/930930-1.c:10:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+931002-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931002-1.c:15:5: error: function definition is not allowed here
+931009-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931009-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+931012-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931012-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+931017-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931017-1.c:5:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+931018-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931018-1.c:6:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+931031-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931031-1.c:28:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+931102-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931102-1.c:10:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+931102-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931102-2.c:12:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+931208-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931208-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+931228-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/931228-1.c:2:4: error: parameter 'x' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+940115-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/940115-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+940122-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/940122-1.c:6:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+941014-2.c # stdout mismatch between gcc and clang
+941101-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/941101-1.c:2:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+941110-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/941110-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+941202-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/941202-1.c:2:7: error: parameter 'y' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+950322-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/950322-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+950426-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/950426-1.c:10:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+950512-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/950512-1.c:4:5: error: parameter 'x' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+950605-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/950605-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+950621-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/950621-1.c:10:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+950704-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/950704-1.c:13:9: runtime error: signed integer overflow: -9223372036854775808 + -9223372036854775808 cannot be represe
+960218-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/960218-1.c:5:4: error: parameter 'x' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+960317-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/960317-1.c:7:17: runtime error: left shift of negative value -1
+960402-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/960402-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+960830-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/960830-1.c:20:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wim
+961112-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/961112-1.c:3:4: error: parameter 'x' was not declared, defaults to 'int'; ISO C99 and later do not support implicit in
+961223-1.c # gcc compile fail: /usr/bin/ld: /tmp/ccPfZRC4.o: in function `main':
+980526-2.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/980526-2.c:15:21: runtime error: left shift of 1193046 by 22 places cannot be represented in type 'int'
+980608-1.c # gcc compile fail: /usr/bin/ld: /tmp/cc4NEiXB.o: in function `main':
+990106-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/990106-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+991014-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/991014-1.c:12:13: error: array is too large (4611686018427387648 elements)
+align-nest.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/align-nest.c:10:9: error: fields must have a constant size: 'variable length array in structure' extension will never 
+arith-rand-ll.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/arith-rand-ll.c:86:33: runtime error: negation of -2147483648 cannot be represented in type 'int'; cast to an unsigned
+arith-rand.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/arith-rand.c:86:33: runtime error: negation of -2147483648 cannot be represented in type 'int'; cast to an unsigned ty
+bcp-1.c # gcc compile fail: /usr/bin/ld: /tmp/ccr2P8Hj.o: in function `bad5':
+bitfld-3.c # clang+ubsan exec fail: exit -6
+bitfld-5.c # clang+ubsan exec fail: exit -6
+bswap-2.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/bswap-2.c:55:39: runtime error: left shift of 137 by 24 places cannot be represented in type 'int'
+call-trap-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/call-trap-1.c:25:3: runtime error: call to function bar through pointer to incorrect function type 'long (*)(int)'
+cmpdi-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/cmpdi-1.c:6:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpl
+cmpsf-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/cmpsf-1.c:8:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpl
+cmpsi-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/cmpsi-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpl
+cmpsi-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/cmpsi-2.c:7:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpl
+comp-goto-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/comp-goto-2.c:14:3: error: parameter 'a' was not declared, defaults to 'int'; ISO C99 and later do not support implici
+dbra-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/dbra-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpli
+divmod-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/divmod-1.c:3:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimp
+eeprof-1.c # gcc exec nonzero exit (-6)
+inst-check.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/inst-check.c:5:3: error: parameter 'm' was not declared, defaults to 'int'; ISO C99 and later do not support implicit 
+int-compare.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/int-compare.c:5:8: error: parameter 'b' was not declared, defaults to 'int'; ISO C99 and later do not support implicit
+loop-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/loop-2.c:5:4: error: parameter 'b' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int 
+loop-2c.c # gcc compile fail: /usr/bin/ld: /tmp/ccZv0qd8.o: in function `g':
+loop-2d.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/loop-2d.c:5:4: error: parameter 'b' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int
+loop-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/loop-3.c:7:4: error: parameter 'i' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int 
+loop-3b.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/loop-3b.c:7:4: error: parameter 'i' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int
+loop-3c.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/loop-3c.c:7:4: error: parameter 'm' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int
+medce-1.c # clang compile fail: /usr/bin/ld: /tmp/medce-1-3b835b.o: in function `foo':
+memclr.c # gcc compile timeout (>5s)
+memcpy-a1.c # gcc compile timeout (>5s)
+memcpy-a2.c # gcc compile timeout (>5s)
+memcpy-a4.c # gcc compile timeout (>5s)
+memcpy-a8.c # gcc compile timeout (>5s)
+mod-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/mod-1.c:3:7: error: parameter 'y' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int [
+nest-align-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nest-align-1.c:26:5: error: function definition is not allowed here
+nest-stdar-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nest-stdar-1.c:10:5: error: function definition is not allowed here
+nestfunc-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nestfunc-1.c:20:5: error: function definition is not allowed here
+nestfunc-2.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nestfunc-2.c:17:5: error: function definition is not allowed here
+nestfunc-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nestfunc-3.c:16:5: error: function definition is not allowed here
+nestfunc-5.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nestfunc-5.c:11:3: error: function definition is not allowed here
+nestfunc-6.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nestfunc-6.c:15:3: error: function definition is not allowed here
+nestfunc-7.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/nestfunc-7.c:16:5: error: function definition is not allowed here
+p18298.c # gcc compile fail: /usr/bin/ld: /tmp/cchRLY6b.o: in function `main':
+pr103052.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr103052.c:5:2: error: use of unknown builtin '__builtin_exit' [-Wimplicit-function-declaration]
+pr103405.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr103405.c:25:3: error: function definition is not allowed here
+pr105777.c # gcc compile fail: /root/gpucc/tests/conformance/gcc-torture/pr105777.c:3:10: fatal error: ../../gcc.dg/tree-ssa/pr105777.c: No such file or directory
+pr105984.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr105984.c:8:8: error: use of unknown builtin '__builtin_mul_overflow_p' [-Wimplicit-function-declaration]
+pr108292.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr108292.c:12:33: error: address of vector element requested
+pr109938.c # gcc compile fail: /root/gpucc/tests/conformance/gcc-torture/pr109938.c:4:10: fatal error: ../../gcc.dg/tree-ssa/pr109938.c: No such file or directory
+pr109986.c # gcc compile fail: /root/gpucc/tests/conformance/gcc-torture/pr109986.c:4:10: fatal error: ../../gcc.dg/tree-ssa/pr109986.c: No such file or directory
+pr115033.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr115033.c:34:3: error: use of unknown builtin '__builtin_exit' [-Wimplicit-function-declaration]
+pr117432.c # gcc compile fail: /root/gpucc/tests/conformance/gcc-torture/pr117432.c: In function ‘qux’:
+pr123753.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr123753.c:12:6: error: cannot decrement value of type 'W' (vector of 4 'short' values)
+pr123864.c # gcc exec nonzero exit (-6)
+pr15296.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr15296.c:33:19: runtime error: applying zero offset to null pointer
+pr17133.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr17133.c:13:45: runtime error: applying zero offset to null pointer
+pr17377.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr17377.c:44:25: runtime error: applying zero offset to null pointer
+pr21173.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr21173.c:10:10: runtime error: applying zero offset to null pointer
+pr22061-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr22061-1.c:11:7: error: call to undeclared library function 'alloca' with type 'void *(unsigned long)'; ISO C99 and l
+pr22061-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr22061-3.c:7:28: error: function definition is not allowed here
+pr22061-4.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr22061-4.c:7:28: error: function definition is not allowed here
+pr22493-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr22493-1.c:10:7: runtime error: negation of -2147483648 cannot be represented in type 'int'; cast to an unsigned type
+pr23047.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr23047.c:7:19: runtime error: negation of -2147483648 cannot be represented in type 'int'; cast to an unsigned type t
+pr24135.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr24135.c:11:5: error: function definition is not allowed here
+pr28865.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr28865.c:3:20: error: initialization of flexible array member is not allowed
+pr30314.c # gcc compile fail: /root/gpucc/tests/conformance/gcc-torture/pr30314.c:3:10: fatal error: ../../gcc.dg/tree-ssa/pr30314.c: No such file or directory
+pr32244-1.c # clang+ubsan exec fail: exit -6
+pr34176.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr34176.c:61:24: runtime error: applying non-zero offset 8 to null pointer
+pr34971.c # clang+ubsan exec fail: exit -6
+pr39228.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr39228.c:9:10: error: use of unknown builtin '__builtin_isinff' [-Wimplicit-function-declaration]
+pr40386.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr40386.c:37:7: runtime error: left shift of negative value -3532
+pr41935.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr41935.c:9:23: error: fields must have a constant size: 'variable length array in structure' extension will never be 
+pr44555.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr44555.c:6:11: runtime error: member access within null pointer of type 'struct a'
+pr47237.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr47237.c:16:3: error: use of unknown builtin '__builtin_apply' [-Wimplicit-function-declaration]
+pr51447.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr51447.c:8:25: error: register 'rbx' unsuitable for global register variables on this target
+pr55875.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr55875.c:4:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpl
+pr56051.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr56051.c:18:45: runtime error: left shift of 1 by 31 places cannot be represented in type 'int'
+pr57124.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr57124.c:16:11: runtime error: signed integer overflow: 65531 * 65536 cannot be represented in type 'int'
+pr63302.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr63302.c:16:36: runtime error: left shift of negative value -1
+pr71494.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr71494.c:10:3: error: function definition is not allowed here
+pr7284-1.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr7284-1.c:14:13: runtime error: left shift of 128 by 24 places cannot be represented in type 'int'
+pr79121.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr79121.c:28:26: runtime error: left shift of negative value -268435456
+pr80692.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr80692.c:5:2: error: GNU decimal type extension not supported
+pr82210.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr82210.c:8:57: error: fields must have a constant size: 'variable length array in structure' extension will never be 
+pr85331.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr85331.c:12:8: error: use of unknown builtin '__builtin_shuffle' [-Wimplicit-function-declaration]
+pr94591.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/pr94591.c:9:8: error: use of unknown builtin '__builtin_shuffle' [-Wimplicit-function-declaration]
+pr98304-2.c # gcc compile fail: /root/gpucc/tests/conformance/gcc-torture/pr98304-2.c:3:10: fatal error: ../../gcc.dg/pr98304-1.c: No such file or directory
+pr99079.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/pr99079.c:6:28: runtime error: left shift of 1 by 31 places cannot be represented in type 'int'
+restrict-1.c # gcc compile fail: /usr/bin/ld: /tmp/ccwCKsGP.o: in function `bar':
+return-addr.c # stdout mismatch between gcc and clang
+shiftdi-2.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/shiftdi-2.c:18:12: runtime error: left shift of 568513516876543756 by 5 places cannot be represented in type 'long lon
+strct-pack-3.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/strct-pack-3.c:9:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-
+strlen-4.c # clang+ubsan exec fail: /root/gpucc/tests/conformance/gcc-torture/strlen-4.c:218:3: runtime error: index -1 out of bounds for type 'const A3_28' (aka 'const char[3][28]')
+tstdi-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/tstdi-1.c:6:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int [-Wimpl
+unroll-1.c # gcc compile fail: /usr/bin/ld: /tmp/ccYwEBmE.o: in function `main':
+va-arg-7.c # gcc compile fail: /usr/bin/ld: /tmp/ccMQs720.o: in function `main':
+va-arg-8.c # gcc compile fail: /usr/bin/ld: /tmp/cck3SUZw.o: in function `main':
+va-arg-pack-1.c # clang compile fail: /root/gpucc/tests/conformance/gcc-torture/va-arg-pack-1.c:125:33: error: use of unknown builtin '__builtin_va_arg_pack' [-Wimplicit-function-declaration]

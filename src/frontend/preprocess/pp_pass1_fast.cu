@@ -666,7 +666,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         if (warp_checked_hit || pp_verify_dep_list_serial(lst, sh, p1h.deps, meta.dep_off, dc)) {
                             if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
                             if (meta.act_cnt > 0) {
-                                inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt};
+                                inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
                             }
                             return;
                         }
@@ -684,7 +684,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                     }
                 }
-                inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u};
+                inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u, 0, -1, (uint32_t)if_sp};
             }
         };
 
@@ -726,7 +726,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     bool is_def = false;
                     if (in_r) {
                         d = d_dirs[didx + lane];
-                        is_def = (d.kind == DIR_DEFINE && d.macro_def_id != UINT32_MAX &&
+                        is_def = (d.kind == DIR_DEFINE && d.macro_def_id != UINT32_MAX && d._pad[1] == 0 &&
                                   ((first_batch && lane == 0u) || (d.gap_flags & GAP_WS_ONLY)));
                     }
                     uint32_t non_def_m = __ballot_sync(0xFFFFFFFFu, !is_def);
@@ -761,6 +761,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     uint32_t par_cnt = bad_m ? (uint32_t)(__ffs(bad_m) - 1) : 32u;
 
                     if (par_cnt == 0u || cur_nm + par_cnt > max_m) break;
+                    __syncwarp();
 
                     if (lane < par_cnt) {
                         uint32_t ep  = cur_ep + 1u + lane;
@@ -781,6 +782,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     __syncwarp();
                     if (par_cnt < 32u) break;
                 }
+                __syncwarp();
                 if (lane == 0) {
                     if (last_did != UINT32_MAX) {
                         const VfsDirEntry& ld = d_dirs[last_did];
@@ -870,6 +872,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             uint32_t tot_d = (uint32_t)__popc(def_m);
                             uint32_t tot_c = (uint32_t)__popc(chk_m);
                             if (cur_nm + tot_d <= max_m) {
+                                __syncwarp();
                                 uint32_t d_bef = (uint32_t)__popc(def_m & lt_m);
                                 uint32_t c_bef = (uint32_t)__popc(chk_m & lt_m);
                                 if (lane < par_cnt && ak == P1ACT_DEF) {
@@ -996,6 +999,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     }
                 }
                 if (!pushed_child) {
+                    __syncwarp();
                     if (lane == 0) {
                         inc_sp--;
                         lst.epoch = cur_ep; lst.num_macros = cur_nm; nchunks = cur_nc;
@@ -1010,12 +1014,17 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             }
 
             // ===== SCALAR VFS DIRECTIVE LOOP (lane 0 runs until inc_sp==0, top becomes p1hdr, or fallback abort) =====
+            __syncwarp();
             if (lane == 0) {
                 bool abort_fb = false;
                 uint32_t fb_reason = 0u, fb_dir = 0u, fb_st = 0u;
                 while (inc_sp > 0 && inc_stk[inc_sp - 1].act_end == 0u) {
                     PpIncFrame& fr = inc_stk[inc_sp - 1];
                     if (fr.dir_idx >= fr.dir_end) {
+                        if (if_sp > (int)fr.entry_if_sp) {
+                            abort_fb = true; fb_reason = 4u; fb_dir = fr.dir_idx; fb_st = 1u;
+                            break;
+                        }
                         if (fr.pos < fr.len) {
                             uint32_t tail_did = (fr.file_id >= 0) ? (total_dirs + (uint32_t)fr.file_id) : UINT32_MAX;
                             emit_gap_with_cont(fr, fr.pos, fr.len, fr.line, 0, tail_did, false);
@@ -1042,7 +1051,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     uint32_t line_start_no = (dir.global_nl - fr.base_nl) + 1;
                     uint32_t end_line_no   = (dir.end_global_nl - fr.base_nl) + 1;
                     uint8_t dk = dir.kind;
-                    bool is_cond_dir = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
+                    bool is_cond_dir = pp_is_cond_dir(dk);
 
                     if (rel_ls > fr.pos) {
                         uint64_t tg0 = d_p1_prof ? clock64() : 0ULL;
@@ -1055,12 +1064,16 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     if (d_p1_prof) n_dirs_vis++;
 
                     if (dk == DIR_DEFINE) {
+                        if (dir._pad[1] & DIR_ERR_DEFINE_BAD) {
+                            abort_fb = true; fb_reason = 4u; fb_dir = cur_did; fb_st = dir._pad[1];
+                            break;
+                        }
                         if (rec_fid < 0 && cont_pbal == 0 && dir.macro_def_id != UINT32_MAX &&
                             cur_did + 3u < fr.dir_end) {
                             const VfsDirEntry& d1 = d_dirs[cur_did + 1u];
                             const VfsDirEntry& d2 = d_dirs[cur_did + 2u];
-                            if (d1.kind == DIR_DEFINE && (d1.gap_flags & GAP_WS_ONLY) && d1.macro_def_id != UINT32_MAX &&
-                                d2.kind == DIR_DEFINE && (d2.gap_flags & GAP_WS_ONLY) && d2.macro_def_id != UINT32_MAX) {
+                            if (d1.kind == DIR_DEFINE && (d1.gap_flags & GAP_WS_ONLY) && d1.macro_def_id != UINT32_MAX && d1._pad[1] == 0 &&
+                                d2.kind == DIR_DEFINE && (d2.gap_flags & GAP_WS_ONLY) && d2.macro_def_id != UINT32_MAX && d2._pad[1] == 0) {
                                 fr.dir_idx = cur_did;
                                 if (d_p1_prof) n_dirs_vis--; // will be counted in warp batch
                                 s_ctrl[6] = 1u;
@@ -1102,6 +1115,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 abort_fb = true; fb_reason = 1u; fb_dir = cur_did; fb_st = 0u;
                                 break;
                             }
+                        }
+                        if (target < 0) {
+                            abort_fb = true; fb_reason = 4u; fb_dir = cur_did; fb_st = 2u;
+                            break;
                         }
                         if (target >= 0) {
                             bool rec_here = (rec_ok && inc_sp - 1 == rec_sp);
@@ -1196,21 +1213,34 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                         continue;
                     }
+                    if (dk == DIR_LINE || dk == DIR_PRAGMA_PUSH_MACRO || dk == DIR_PRAGMA_POP_MACRO || dk == DIR_ERROR || dk == DIR_WARNING) {
+                        abort_fb = true; fb_reason = (dk == DIR_ERROR || dk == DIR_WARNING) ? 4u : 3u; fb_dir = cur_did; fb_st = dk;
+                        break;
+                    }
                     if (dk == DIR_ENDIF) {
-                        if (if_sp > 0) if_sp--;
+                        if (if_sp <= (int)fr.entry_if_sp) {
+                            abort_fb = true; fb_reason = 4u; fb_dir = cur_did; fb_st = dk;
+                            break;
+                        }
+                        if_sp--;
                         continue;
                     }
-                    if (dk == DIR_ELIF || dk == DIR_ELIF_0 || dk == DIR_ELIF_1 || dk == DIR_ELSE) {
-                        if (if_sp > 0) {
-                            uint32_t end_i = if_endif_stk[--if_sp];
-                            if (end_i < fr.dir_end) {
-                                const VfsDirEntry& ed = d_dirs[end_i];
-                                uint32_t er = ed.global_end - fr.data_off;
-                                if (er > fr.len) er = fr.len;
-                                fr.pos = er;
-                                fr.line = (ed.end_global_nl - fr.base_nl) + 1;
-                                fr.dir_idx = end_i + 1;
-                            }
+                    if (dk == DIR_ELIF || dk == DIR_ELIF_0 || dk == DIR_ELIF_1 || dk == DIR_ELIFDEF || dk == DIR_ELIFNDEF || dk == DIR_ELSE) {
+                        if (if_sp <= (int)fr.entry_if_sp ||
+                            (dir._pad[1] & (DIR_ERR_ELSE_AFTER_ELSE | DIR_ERR_ELIF_AFTER_ELSE)) ||
+                            ((dk == DIR_ELIFDEF || dk == DIR_ELIFNDEF) &&
+                             !cf_is_c23(sh.compile_flags) && (sh.compile_flags & CF_PEDANTIC_ERRORS))) {
+                            abort_fb = true; fb_reason = 4u; fb_dir = cur_did; fb_st = dk;
+                            break;
+                        }
+                        uint32_t end_i = if_endif_stk[--if_sp];
+                        if (end_i < fr.dir_end) {
+                            const VfsDirEntry& ed = d_dirs[end_i];
+                            uint32_t er = ed.global_end - fr.data_off;
+                            if (er > fr.len) er = fr.len;
+                            fr.pos = er;
+                            fr.line = (ed.end_global_nl - fr.base_nl) + 1;
+                            fr.dir_idx = end_i + 1;
                         }
                         continue;
                     }
@@ -1218,6 +1248,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         uint64_t tif0 = d_p1_prof ? clock64() : 0ULL;
                         uint32_t b_idx = cur_did;
                         uint32_t end_i = dir.endif_dir_idx;
+                        if (end_i >= fr.dir_end || (dir._pad[1] & DIR_ERR_HAS_BAD_ELSE)) {
+                            abort_fb = true; fb_reason = 4u; fb_dir = cur_did; fb_st = dir._pad[1];
+                            break;
+                        }
                         bool taken = false;
                         while (b_idx < end_i && b_idx < fr.dir_end) {
                             const VfsDirEntry& bd = d_dirs[b_idx];
@@ -1227,10 +1261,17 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 cond = true;
                             } else if (bk == DIR_IF_0 || bk == DIR_ELIF_0) {
                                 cond = false;
-                            } else if (bk == DIR_IFDEF || bk == DIR_IFNDEF) {
+                            } else if (bk == DIR_IFDEF || bk == DIR_IFNDEF || bk == DIR_ELIFDEF || bk == DIR_ELIFNDEF) {
+                                if ((bk == DIR_ELIFDEF || bk == DIR_ELIFNDEF) &&
+                                    (bd.arg_len == 0 || (!cf_is_c23(sh.compile_flags) && (sh.compile_flags & CF_PEDANTIC_ERRORS)))) {
+                                    abort_fb = true; fb_reason = 4u; fb_dir = b_idx; fb_st = bk;
+                                    break;
+                                }
                                 int32_t mid = (bd.arg_len > 0)
                                               ? pp_bc_lookup_global(lst, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
-                                cond = (bk == DIR_IFDEF) ? (mid >= 0) : (mid < 0);
+                                bool is_def = (mid >= 0) ||
+                                              (bd.arg_len == 17u && dev_streq_cstr(vfs.d_data + bd.arg_off, 17u, "__has_c_attribute"));
+                                cond = (bk == DIR_IFDEF || bk == DIR_ELIFDEF) ? is_def : !is_def;
                                 if (rec_ok && inc_sp - 1 == rec_sp) {
                                     bool is_own_guard = (bk == DIR_IFNDEF && b_idx == d_fdir_start[rec_fid]);
                                     if (!is_own_guard) {
@@ -1294,7 +1335,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     }
                 }
                 if (abort_fb) {
-                    if (rec_fid >= 0 && p1h.state) st_release_u32(p1h.state + rec_fid, 0u);
+                    if (rec_fid >= 0 && p1h.state) st_release_u32(p1h.state + rec_fid, (fb_reason == 4u) ? 3u : 0u);
                     uint32_t fpos = atomicAdd(d_num_fb, 1u);
                     d_fb_tus[fpos] = tu;
                     if (d_fb_diag && fpos == 0u) {
@@ -1317,6 +1358,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         }
 
         if (s_ctrl[5] != 0u) {
+            __syncwarp();
             continue; // Aborted to fallback list; host will re-clone and run k_pp_skeleton on this TU!
         }
 

@@ -44,6 +44,9 @@ struct GpuPpCache {
     uint32_t hcache_deps_cap = 0;
     uint32_t hcache_buf_cap  = 0;
 
+    // Virtual filenames from #line N "filename" directives (reset per wave)
+    DevBuf vfiles, vfile_text, vfile_bumps;
+
     // Reusable per-wave buffers
     DevBuf all_hash, all_macros, all_bloom, all_once, states;
     DevBuf skel_scr, raw_chunks, tu_ccnt, tu_coff, raw_flat_chunks;
@@ -52,6 +55,10 @@ struct GpuPpCache {
     DevBuf cout_len, cout_off, stage_off, stage_buf, exp_scr, worker_out, exp_ccache, exp_cc_text;
     DevBuf tu_mcnt, tu_hcnt, tu_moff, tu_hoff, tu_hpos, tu_upos, sorted_cids;
     DevBuf cub_tmp, counters;
+
+    // Last non-PCH wave metadata for cold-path diagnostic source-map resolution
+    uint32_t last_num_tus = 0;
+    uint32_t last_total_chunks = 0;
 
     cudaEvent_t e0 = nullptr, e1 = nullptr;
 
@@ -83,6 +90,7 @@ struct GpuPpCache {
         pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
         hcache_buf.release(); hcache_bumps.release();
+        vfiles.release(); vfile_text.release(); vfile_bumps.release();
         all_hash.release(); all_macros.release(); all_bloom.release();
         all_once.release(); states.release();
         skel_scr.release(); raw_chunks.release(); tu_ccnt.release(); tu_coff.release();

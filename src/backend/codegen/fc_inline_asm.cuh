@@ -418,9 +418,11 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 }
                 if (!cur.match(TK_COMMA)) break;
             }
-            if (n_out > 0 && cur.match(TK_COLON)) {
-                uint32_t in_s[8] = {}, in_e[8] = {};
-                bool has_tied[8] = {};
+            uint32_t in_s[8] = {}, in_e[8] = {};
+            bool has_tied[8] = {};
+            uint32_t untied_in_s[8] = {}, untied_in_e[8] = {};
+            int n_untied_in = 0;
+            if (cur.match(TK_COLON)) {
                 while (cur.pos < cur.end && cur.kind() != TK_COLON) {
                     if (cur.match(TK_LBRACK)) {
                         if (cur.kind() == TK_IDENT) cur.pos++;
@@ -448,25 +450,33 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                         uint32_t ie = (cur.pos > is) ? (cur.pos - 1) : is;
                         if (tied >= 0 && tied < n_out && out_s[tied] < out_e[tied] && is < ie) {
                             in_s[tied] = is; in_e[tied] = ie; has_tied[tied] = true;
+                        } else if (is < ie && n_untied_in < 8) {
+                            untied_in_s[n_untied_in] = is; untied_in_e[n_untied_in] = ie; n_untied_in++;
                         }
                     }
                     if (!cur.match(TK_COMMA)) break;
                 }
-                // Evaluate all tied inputs first into temp slots, then store to outputs (safe for swaps!)
-                int32_t val_slot[8] = {};
-                uint32_t in_tid[8] = {};
-                for (int oi = 0; oi < n_out; oi++) {
-                    if (!has_tied[oi]) continue;
-                    cur.pos = in_s[oi]; cur.end = in_e[oi];
-                    ExprVal iv = gen_assign(depth + 1);
-                    in_tid[oi] = ty_decay(*env, iv.type_id);
-                    val_slot[oi] = alloc_stack(8, 8);
-                    a.mov_mr64(RBP, val_slot[oi], RAX);
-                }
-                for (int oi = 0; oi < n_out; oi++) {
-                    if (!has_tied[oi]) continue;
-                    cur.pos = out_s[oi]; cur.end = out_e[oi];
-                    ExprVal lv = gen_addr(depth + 1);
+            }
+            // Evaluate tied inputs into temp slots, untied inputs for side effects, and outputs (lvalue addr ONCE!)
+            int32_t val_slot[8] = {};
+            uint32_t in_tid[8] = {};
+            for (int oi = 0; oi < n_out; oi++) {
+                if (!has_tied[oi]) continue;
+                cur.pos = in_s[oi]; cur.end = in_e[oi];
+                ExprVal iv = gen_assign(depth + 1);
+                in_tid[oi] = ty_decay(*env, iv.type_id);
+                val_slot[oi] = alloc_stack(8, 8);
+                a.mov_mr64(RBP, val_slot[oi], RAX);
+            }
+            for (int ui = 0; ui < n_untied_in; ui++) {
+                cur.pos = untied_in_s[ui]; cur.end = untied_in_e[ui];
+                gen_assign(depth + 1);
+            }
+            for (int oi = 0; oi < n_out; oi++) {
+                if (out_s[oi] >= out_e[oi]) continue;
+                cur.pos = out_s[oi]; cur.end = out_e[oi];
+                ExprVal lv = gen_addr(depth + 1);
+                if (has_tied[oi]) {
                     a.push(RAX);
                     a.mov_rm64(RAX, RBP, val_slot[oi]);
                     emit_cast(in_tid[oi], lv.type_id);

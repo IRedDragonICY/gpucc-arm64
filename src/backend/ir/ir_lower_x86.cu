@@ -28,9 +28,23 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
                     }
                 }
             }
-            a.leave();
+            if (o.aux > 16u) {
+                a.mov_rm64(RSP, RBP, 0);
+                a.pop(RBP);
+            } else {
+                a.leave();
+            }
             break;
         case IR_PROLOGUE_SUB_RSP:
+            if (o.aux > 16u) {
+                a.mov_rr64(R11, RBP);
+                a.sub_ri64(RSP, 8);
+                a.and_ri64(RSP, -(int32_t)o.aux);
+                a.mov_mr64(RSP, 0, R11);
+                a.mov_rr64(RBP, RSP);
+            } else if (o.r2 != 0u) {
+                a.mov_rr64(R11, RBP);
+            }
             if (o.imm != 0) {
                 a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32((uint32_t)o.imm);
             }
@@ -66,7 +80,14 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
         case IR_MOVSX_RR16: a.movsx_rr16(o.r1, o.r2); break;
         case IR_MOVZX_RR16: a.movzx_rr16(o.r1, o.r2); break;
         case IR_MOVSXD_RR:  a.movsxd_rr(o.r1, o.r2); break;
-        case IR_LEA:        a.lea(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+        case IR_LEA:
+            if (o.r2 == 255u) {
+                // RIP-relative label address (`&&label` computed goto): 7-byte `lea dst, [rip + disp32]`
+                a.rex(true, o.r1, 0, 0); a.emit8(0x8D); a.modrm(0, o.r1, 5); a.emit32(0);
+            } else {
+                a.lea(o.r1, o.r2, (int32_t)(int64_t)o.imm);
+            }
+            break;
         case IR_LEA_RIP_RELOC: a.lea_rip_reloc(o.r1, (uint32_t)o.imm, (int32_t)o.aux, o.r2); break;
         case IR_MOV_RIP_GOT:   a.mov_rip_got(o.r1, (uint32_t)o.imm); break;
         case IR_MOV_SYM_32S:   a.mov_sym_32s(o.r1, (uint32_t)o.imm); break;
@@ -123,7 +144,16 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
         case IR_JMP:      a.jmp_rel32(0); break;
         case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
         case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
-        case IR_CALL_R64: a.call_r64(o.r1); break;
+        case IR_CALL_R64:
+            if (o.r2 == 1u) {
+                // Indirect jump (`goto *expr;` computed goto): `jmp *%r64`
+                if (o.r1 >= 8) a.emit8(0x41);
+                a.emit8(0xFF);
+                a.modrm(3, 4, o.r1);
+            } else {
+                a.call_r64(o.r1);
+            }
+            break;
         case IR_REP_MOVSB: a.rep_movsb(); break;
         case IR_REP_STOSB: a.rep_stosb(); break;
         case IR_BSWAP32:  a.bswap32(o.r1); break;
@@ -161,6 +191,48 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
         case IR_CVTSI2SS64: a.cvtsi2ss64(o.r1, o.r2); break;
         case IR_CVTTSD2SI64: a.cvttsd2si64(o.r1, o.r2); break;
         case IR_CVTTSS2SI64: a.cvttss2si64(o.r1, o.r2); break;
+        // C11 Hardware Atomics & x86-64 Thread-Local Storage
+        case IR_MFENCE:
+            a.mfence();
+            break;
+        case IR_XCHG_MR:
+            a.xchg_mr((uint8_t)o.aux, o.r2, (int32_t)(int64_t)o.imm, o.r1);
+            break;
+        case IR_LOCK_XADD_MR:
+            a.lock_xadd_mr((uint8_t)o.aux, o.r2, (int32_t)(int64_t)o.imm, o.r1);
+            break;
+        case IR_LOCK_CMPXCHG_MR:
+            a.lock_cmpxchg_mr((uint8_t)o.aux, o.r2, (int32_t)(int64_t)o.imm, o.r1);
+            break;
+        case IR_LEA_TLS: {
+            if (o.r2 == 0u) {
+                // Local-Exec TLS: mov %fs:0x0, %rax; add $tpoff32, %rax
+                static const uint8_t mov_fs0_rax[9] = {
+                    0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00
+                };
+                a.raw_bytes(mov_fs0_rax, 9);
+                a.emit8(0x48);
+                a.emit8(0x05);
+                a.add_reloc(a.pos, (uint32_t)o.imm, (int32_t)o.aux, R_X86_64_TPOFF32, REL_SYM);
+                a.emit32(0);
+                if (o.r1 != RAX) a.mov_rr64(o.r1, RAX);
+            } else {
+                // Initial-Exec TLS: mov sym@GOTTPOFF(%rip), %rax; add %fs:0x0, %rax
+                // Exact 48 8B 05 opcode + R_X86_64_GOTTPOFF (addend -4) required for GNU ld TLS relaxation!
+                a.emit8(0x48);
+                a.emit8(0x8B);
+                a.emit8(0x05);
+                a.add_reloc(a.pos, (uint32_t)o.imm, -4, R_X86_64_GOTTPOFF, REL_SYM);
+                a.emit32(0);
+                static const uint8_t add_fs0_rax[9] = {
+                    0x64, 0x48, 0x03, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00
+                };
+                a.raw_bytes(add_fs0_rax, 9);
+                if ((int32_t)o.aux != 0) a.add_ri64(RAX, (int32_t)o.aux);
+                if (o.r1 != RAX) a.mov_rr64(o.r1, RAX);
+            }
+            break;
+        }
     }
 }
 
@@ -235,7 +307,7 @@ __device__ inline void lower_x86_warp(
     }
     __syncwarp();
 
-    // Pass 2: Parallel JMP / JCC patching
+    // Pass 2: Parallel JMP / JCC / RIP-relative label-LEA patching
     X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
@@ -243,6 +315,11 @@ __device__ inline void lower_x86_warp(
             uint32_t tgt_ir = (uint32_t)ops[i].imm;
             uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
             uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
+            pa.patch_branch(disp_at, tgt_byte);
+        } else if (op == IR_LEA && ops[i].r2 == 255u) {
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            uint32_t disp_at = ir_pos[i] + 3u;
             pa.patch_branch(disp_at, tgt_byte);
         }
     }

@@ -98,9 +98,23 @@ bool assemble_mini_funcs_inproc(
                             }
                         }
                     }
-                    enc.leave();
+                    if (o.aux > 16u) {
+                        enc.mov_rm64(RSP, RBP, 0);
+                        enc.pop(RBP);
+                    } else {
+                        enc.leave();
+                    }
                     break;
                 case IR_PROLOGUE_SUB_RSP:
+                    if (o.aux > 16u) {
+                        enc.mov_rr64(R11, RBP);
+                        enc.sub_ri64(RSP, 8);
+                        enc.and_ri64(RSP, -(int32_t)o.aux);
+                        enc.mov_mr64(RSP, 0, R11);
+                        enc.mov_rr64(RBP, RSP);
+                    } else if (o.r2 != 0u) {
+                        enc.mov_rr64(R11, RBP);
+                    }
                     if (o.imm != 0) {
                         enc.rex(true, 0, 0, RSP); enc.emit8(0x81); enc.modrm(3, 5, RSP); enc.emit32((uint32_t)o.imm);
                     }
