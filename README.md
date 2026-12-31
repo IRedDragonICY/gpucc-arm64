@@ -43,14 +43,14 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ## Quickstart
 
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
+**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), CMake 3.20+, and a host C/C++ compiler (`gcc`/`g++`) for host modules and linking.
 
 ```bash
-# Build gpucc (auto-detects your GPU architecture via nvidia-smi)
-make -j$(nproc)
+# Configure and build gpucc + gpucc-client (auto-detects your GPU architecture via nvidia-smi)
+cmake -B build && cmake --build build -j$(nproc)
 
-# Run the C99, kernel-features, and inline-asm torture suites
-make test
+# Run host unit tests and the C99, kernel-features, and inline-asm torture suites
+ctest --test-dir build --output-on-failure
 
 # Compile and link a C program directly
 ./build/gpucc hello.c -o hello && ./hello
@@ -80,7 +80,7 @@ flowchart LR
 - **Automatic Multi-PCH in VRAM**: Common header closures (like Linux kernel headers) are preprocessed and declaration-parsed once and cloned across translation units on GPU.
 - **Function- & Intra-Function Parallelism**: Live functions are work-stolen across SMs, and giant functions (such as SQLite's `sqlite3VdbeExec`) split `switch` arms across parallel GPU workers.
 
-For the full pipeline breakdown and the four explored GPU architectures (`--arch=A|B|C|D`), see [docs/architecture.md](docs/architecture.md).
+For the full pipeline breakdown and modular repository layout, see [docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -107,8 +107,8 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **Experimental research compiler**: Built to test how far full-GPU compilation can go, not a drop-in production replacement for GCC or Clang.
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
-- **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `Makefile`).
+- **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`src/host/asm/`), and merged in memory with zero `/usr/bin/as` forks.
+- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `CMakeLists.txt`).
 
 ---
 
