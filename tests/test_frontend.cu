@@ -1,8 +1,8 @@
-#include "../src/common.cuh"
-#include "../src/host_vfs.hpp"
-#include "../src/gpu_preprocess.cuh"
-#include "../src/gpu_lexer.cuh"
-#include "../src/gpu_struct_index.cuh"
+#include "../src/core/dev_utils.cuh"
+#include "../src/host/vfs/vfs_builder.hpp"
+#include "../src/frontend/preprocess/preprocess.hpp"
+#include "../src/frontend/lexer.hpp"
+#include "../src/frontend/struct_index.hpp"
 #include <chrono>
 
 int main(int argc, char** argv) {

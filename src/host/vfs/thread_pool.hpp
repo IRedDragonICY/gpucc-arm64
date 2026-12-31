@@ -1,0 +1,131 @@
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct MultiPchPlan {
+    std::vector<int32_t> anchor_fids;
+    std::vector<std::vector<int32_t>> anchor_groups;
+    std::vector<int32_t> synth_fids;
+    std::vector<int8_t>  tu_pch_id;
+};
+
+// Lightweight Reusable Host Thread Pool (zero per-level spawn overhead)
+struct VfsThreadPool {
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::function<void(size_t)> cur_fn;
+    std::atomic<size_t> next_idx{0};
+    size_t total_items = 0;
+    size_t gen = 0;
+    size_t active_workers = 0;
+    bool stop = false;
+
+    static unsigned default_threads() {
+        unsigned n = std::thread::hardware_concurrency();
+        if (n > 16) n = 16;
+        if (n < 2) n = 2;
+        return n;
+    }
+
+    explicit VfsThreadPool(unsigned nthr = default_threads()) {
+        workers.reserve(nthr);
+        for (unsigned t = 0; t < nthr; t++) {
+            workers.emplace_back([this]() {
+                size_t my_gen = 0;
+                while (true) {
+                    std::function<void(size_t)> fn;
+                    size_t n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        fn = cur_fn;
+                        n = total_items;
+                    }
+                    while (true) {
+                        size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= n) break;
+                        fn(i);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (--active_workers == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~VfsThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& w : workers) if (w.joinable()) w.join();
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t n, Fn&& fn, size_t min_par = 8) {
+        if (n == 0) return;
+        if (n < min_par || workers.size() <= 1) {
+            for (size_t i = 0; i < n; i++) fn(i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            cur_fn = fn;
+            total_items = n;
+            next_idx.store(0, std::memory_order_relaxed);
+            active_workers = workers.size();
+            gen++;
+        }
+        cv_work.notify_all();
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_done.wait(lk, [&]() { return active_workers == 0; });
+        cur_fn = nullptr;
+    }
+};
+
+inline VfsThreadPool& global_vfs_pool() {
+    static VfsThreadPool* pool = new VfsThreadPool();
+    return *pool;
+}
+
+// Uninitialized-Alloc Raw Byte Buffer (avoids zero-fill before read/memcpy)
+struct RawByteVec {
+    std::unique_ptr<char[]> ptr;
+    size_t sz = 0;
+    size_t cap = 0;
+
+    void alloc_uninit(size_t n) {
+        if (n > cap) {
+            size_t nc = (n + 63u) & ~size_t(63u);
+            ptr.reset(new char[nc]);
+            cap = nc;
+        }
+        sz = n;
+    }
+    char* data() { return ptr.get(); }
+    const char* data() const { return ptr.get(); }
+    size_t size() const { return sz; }
+    bool empty() const { return sz == 0; }
+};
+
+struct VfsIncReq {
+    bool is_quoted;
+    bool is_next;
+    bool pre_def;
+    std::string rel;
+};

@@ -1,0 +1,316 @@
+#include "backend/ir/ir_passes.hpp"
+#include "core/dev_utils.cuh"
+#include "backend/shared/x86_enc_dev.cuh"
+#include <mutex>
+
+namespace {
+
+// Kernel D3: 32-Lane Warp-Cooperative x86-64 Machine Code Lowering
+__device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, X64Asm& a) {
+    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+    switch (o.op) {
+        case IR_NOP:
+        case IR_ASM_BARRIER:
+        case IR_INLINE_ASM:
+        case IR_CLABEL: break;
+        case IR_RAW_BYTES:
+            for (uint8_t k = 0; k < o.r1; k++) a.emit8((uint8_t)(o.imm >> (k * 8)));
+            break;
+        case IR_UD2: a.ud2(); break;
+        case IR_RET: a.ret(); break;
+        case IR_LEAVE:
+            if (fm.used_callee_mask) {
+                int slot = 0;
+                for (int r = 0; r < 5; r++) {
+                    if (fm.used_callee_mask & (1u << r)) {
+                        a.mov_rm64(CALLEE_REGS[r], RBP, fm.callee_save_base - slot * 8);
+                        slot++;
+                    }
+                }
+            }
+            a.leave();
+            break;
+        case IR_PROLOGUE_SUB_RSP:
+            if (o.imm != 0) {
+                a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32((uint32_t)o.imm);
+            }
+            if (fm.used_callee_mask) {
+                int slot = 0;
+                for (int r = 0; r < 5; r++) {
+                    if (fm.used_callee_mask & (1u << r)) {
+                        a.mov_mr64(RBP, fm.callee_save_base - slot * 8, CALLEE_REGS[r]);
+                        slot++;
+                    }
+                }
+            }
+            break;
+        case IR_PUSH: a.push(o.r1); break;
+        case IR_POP:  a.pop(o.r1); break;
+        case IR_MOV_RR64: a.mov_rr64(o.r1, o.r2); break;
+        case IR_MOV_RR32: a.mov_rr32(o.r1, o.r2); break;
+        case IR_MOV_RI64: a.mov_ri64(o.r1, o.imm); break;
+        case IR_MOV_RI32: a.mov_ri32(o.r1, (uint32_t)o.imm); break;
+        case IR_MOV_RM64:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_rm64(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOV_RM32:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_rm32(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOVSXD_RM:  { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.movsxd_rm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOVSX_RM8:  { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.movsx_rm8(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOVZX_RM8:  { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.movzx_rm8(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOVSX_RM16: { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.movsx_rm16(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOVZX_RM16: { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.movzx_rm16(o.r1, o.r2, (int32_t)(int64_t)o.imm); break; }
+        case IR_MOV_MR64:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_mr64(o.r1, (int32_t)(int64_t)o.imm, o.r2); break; }
+        case IR_MOV_MR32:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_mr32(o.r1, (int32_t)(int64_t)o.imm, o.r2); break; }
+        case IR_MOV_MR16:   { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_mr16(o.r1, (int32_t)(int64_t)o.imm, o.r2); break; }
+        case IR_MOV_MR8:    { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_mr8(o.r1,  (int32_t)(int64_t)o.imm, o.r2); break; }
+        case IR_MOVSX_RR8:  a.movsx_rr8(o.r1, o.r2); break;
+        case IR_MOVZX_RR8:  a.movzx_rr8(o.r1, o.r2); break;
+        case IR_MOVSX_RR16: a.movsx_rr16(o.r1, o.r2); break;
+        case IR_MOVZX_RR16: a.movzx_rr16(o.r1, o.r2); break;
+        case IR_MOVSXD_RR:  a.movsxd_rr(o.r1, o.r2); break;
+        case IR_LEA:        a.lea(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+        case IR_LEA_RIP_RELOC: a.lea_rip_reloc(o.r1, (uint32_t)o.imm, (int32_t)o.aux, o.r2); break;
+        case IR_MOV_RIP_GOT:   a.mov_rip_got(o.r1, (uint32_t)o.imm); break;
+        case IR_MOV_SYM_32S:   a.mov_sym_32s(o.r1, (uint32_t)o.imm); break;
+        case IR_ADD_RR64: a.add_rr64(o.r1, o.r2); break;
+        case IR_SUB_RR64: a.sub_rr64(o.r1, o.r2); break;
+        case IR_AND_RR64: a.and_rr64(o.r1, o.r2); break;
+        case IR_OR_RR64:  a.or_rr64(o.r1, o.r2); break;
+        case IR_XOR_RR64: a.xor_rr64(o.r1, o.r2); break;
+        case IR_CMP_RR64: a.cmp_rr64(o.r1, o.r2); break;
+        case IR_TEST_RR64: a.test_rr64(o.r1, o.r2); break;
+        case IR_ADD_RR32: a.add_rr32(o.r1, o.r2); break;
+        case IR_SUB_RR32: a.sub_rr32(o.r1, o.r2); break;
+        case IR_AND_RR32: a.and_rr32(o.r1, o.r2); break;
+        case IR_OR_RR32:  a.or_rr32(o.r1, o.r2); break;
+        case IR_XOR_RR32: a.xor_rr32(o.r1, o.r2); break;
+        case IR_CMP_RR32: a.cmp_rr32(o.r1, o.r2); break;
+        case IR_TEST_RR32: a.test_rr32(o.r1, o.r2); break;
+        case IR_ADD_RI64: a.add_ri64(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_OR_RI64:  a.or_ri64(o.r1,  (int32_t)(int64_t)o.imm); break;
+        case IR_AND_RI64: a.and_ri64(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_SUB_RI64: a.sub_ri64(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_XOR_RI64: a.xor_ri64(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_CMP_RI64: a.cmp_ri64(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_ADD_RI32: a.add_ri32(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_OR_RI32:  a.or_ri32(o.r1,  (int32_t)(int64_t)o.imm); break;
+        case IR_AND_RI32: a.and_ri32(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_SUB_RI32: a.sub_ri32(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_XOR_RI32: a.xor_ri32(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_CMP_RI32: a.cmp_ri32(o.r1, (int32_t)(int64_t)o.imm); break;
+        case IR_IMUL_RR64: a.imul_rr64(o.r1, o.r2); break;
+        case IR_IMUL_RR32: a.imul_rr32(o.r1, o.r2); break;
+        case IR_IMUL_RRI64: a.imul_rri64(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+        case IR_CQO: a.cqo(); break;
+        case IR_CDQ: a.cdq(); break;
+        case IR_IDIV64: a.idiv64(o.r1); break;
+        case IR_DIV64:  a.div64(o.r1); break;
+        case IR_MUL64:  a.mul64(o.r1); break;
+        case IR_IDIV32: a.idiv32(o.r1); break;
+        case IR_DIV32:  a.div32(o.r1); break;
+        case IR_NEG64:  a.neg64(o.r1); break;
+        case IR_NOT64:  a.not64(o.r1); break;
+        case IR_NEG32:  a.neg32(o.r1); break;
+        case IR_NOT32:  a.not32(o.r1); break;
+        case IR_SHL_CL64: a.shl_cl64(o.r1); break;
+        case IR_SHR_CL64: a.shr_cl64(o.r1); break;
+        case IR_SAR_CL64: a.sar_cl64(o.r1); break;
+        case IR_SHL_CL32: a.shl_cl32(o.r1); break;
+        case IR_SHR_CL32: a.shr_cl32(o.r1); break;
+        case IR_SAR_CL32: a.sar_cl32(o.r1); break;
+        case IR_SHL_I64:  a.shl_i64(o.r1, o.r2); break;
+        case IR_SHR_I64:  a.shr_i64(o.r1, o.r2); break;
+        case IR_SAR_I64:  a.sar_i64(o.r1, o.r2); break;
+        case IR_SETCC:    a.setcc(o.r1, o.r2); break;
+        case IR_JMP:      a.jmp_rel32(0); break;
+        case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
+        case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
+        case IR_CALL_R64: a.call_r64(o.r1); break;
+        case IR_REP_MOVSB: a.rep_movsb(); break;
+        case IR_REP_STOSB: a.rep_stosb(); break;
+        case IR_BSWAP32:  a.bswap32(o.r1); break;
+        case IR_BSWAP64:  a.bswap64(o.r1); break;
+        case IR_BSR32:    a.bsr32(o.r1, o.r2); break;
+        case IR_BSR64:    a.bsr64(o.r1, o.r2); break;
+        case IR_BSF32:    a.bsf32(o.r1, o.r2); break;
+        case IR_BSF64:    a.bsf64(o.r1, o.r2); break;
+        case IR_POPCNT32: a.popcnt32(o.r1, o.r2); break;
+        case IR_POPCNT64: a.popcnt64(o.r1, o.r2); break;
+        case IR_MOVSD_RR: a.movsd_rr(o.r1, o.r2); break;
+        case IR_MOVSS_RR: a.movss_rr(o.r1, o.r2); break;
+        case IR_MOVSD_XM: a.movsd_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+        case IR_MOVSD_MX: a.movsd_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2); break;
+        case IR_MOVSS_XM: a.movss_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+        case IR_MOVSS_MX: a.movss_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2); break;
+        case IR_MOVQ_XR:  a.movq_xr(o.r1, o.r2); break;
+        case IR_MOVQ_RX:  a.movq_rx(o.r1, o.r2); break;
+        case IR_MOVD_XR:  a.movd_xr(o.r1, o.r2); break;
+        case IR_MOVD_RX:  a.movd_rx(o.r1, o.r2); break;
+        case IR_ADDSD:    a.addsd(o.r1, o.r2); break;
+        case IR_SUBSD:    a.subsd(o.r1, o.r2); break;
+        case IR_MULSD:    a.mulsd(o.r1, o.r2); break;
+        case IR_DIVSD:    a.divsd(o.r1, o.r2); break;
+        case IR_ADDSS:    a.addss(o.r1, o.r2); break;
+        case IR_SUBSS:    a.subss(o.r1, o.r2); break;
+        case IR_MULSS:    a.mulss(o.r1, o.r2); break;
+        case IR_DIVSS:    a.divss(o.r1, o.r2); break;
+        case IR_UCOMISD:  a.ucomisd(o.r1, o.r2); break;
+        case IR_UCOMISS:  a.ucomiss(o.r1, o.r2); break;
+        case IR_PXOR_XX:  a.pxor_xx(o.r1, o.r2); break;
+        case IR_CVTSS2SD: a.cvtss2sd(o.r1, o.r2); break;
+        case IR_CVTSD2SS: a.cvtsd2ss(o.r1, o.r2); break;
+        case IR_CVTSI2SD64: a.cvtsi2sd64(o.r1, o.r2); break;
+        case IR_CVTSI2SS64: a.cvtsi2ss64(o.r1, o.r2); break;
+        case IR_CVTTSD2SI64: a.cvttsd2si64(o.r1, o.r2); break;
+        case IR_CVTTSS2SI64: a.cvttss2si64(o.r1, o.r2); break;
+    }
+}
+
+__device__ inline void lower_x86_warp(
+    uint32_t jid,
+    uint32_t lane,
+    FuncJob* __restrict__ d_jobs,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_to_byte,
+    uint8_t* __restrict__ d_code_arena,
+    uint32_t* __restrict__ d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* __restrict__ d_reloc_arena,
+    uint32_t* __restrict__ d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    FuncJob& fj = d_jobs[jid];
+    if (fj.func_flags & 512u) return; // FJ_ICF_DUP: receives code/reloc from canonical in k_icf_scatter_code
+    if (((fj.func_flags & 16u) && !(fj.func_flags & 1024u)) || (fj.func_flags & 64u)) {
+        if (lane == 0u) { fj.code_len = 0; fj.reloc_count = 0; }
+        return;
+    }
+    const IrFuncMeta fm = d_meta[jid];
+    uint32_t n = fm.ir_len;
+    const IrOp* ops = d_ir_arena + fm.ir_off;
+    uint32_t* ir_pos = d_ir_to_byte + fm.ir_off;
+
+    uint32_t c_s = 0u, c_e = 0u;
+    if (n < 128u) {
+        if (lane == 0u) { c_s = 0u; c_e = n; }
+    } else {
+        uint32_t chunk = (n + 31u) >> 5;
+        c_s = lane * chunk;
+        c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
+    }
+
+    // Pass 1A: Zero-write exact sizing per chunk
+    X64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
+    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op(ops[i], fm, sizer);
+    uint32_t my_cb = sizer.pos;
+    uint32_t my_rc = sizer.num_relocs;
+
+    uint32_t inc_cb = my_cb, inc_rc = my_rc;
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t ncb = __shfl_up_sync(0xFFFFFFFFu, inc_cb, off);
+        uint32_t nrc = __shfl_up_sync(0xFFFFFFFFu, inc_rc, off);
+        if (lane >= (uint32_t)off) { inc_cb += ncb; inc_rc += nrc; }
+    }
+    uint32_t my_code_off = inc_cb - my_cb;
+    uint32_t my_rel_off  = inc_rc - my_rc;
+    uint32_t tot_code    = __shfl_sync(0xFFFFFFFFu, inc_cb, 31);
+    uint32_t tot_rel     = __shfl_sync(0xFFFFFFFFu, inc_rc, 31);
+
+    uint32_t code_off = 0u, rel_off = 0u;
+    if (lane == 0u) {
+        code_off = atomicAdd(d_code_bump, (tot_code + 15u) & ~15u);
+        rel_off  = atomicAdd(d_reloc_bump, tot_rel);
+    }
+    code_off = __shfl_sync(0xFFFFFFFFu, code_off, 0);
+    rel_off  = __shfl_sync(0xFFFFFFFFu, rel_off, 0);
+    if (code_off + tot_code > code_arena_cap || rel_off + tot_rel > reloc_arena_cap) {
+        if (lane == 0u) fj.error_code = -99;
+        return;
+    }
+
+    // Pass 1B: Parallel emit into exact disjoint slices
+    X64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
+    for (uint32_t i = c_s; i < c_e; i++) {
+        ir_pos[i] = a.pos;
+        emit_one_ir_op(ops[i], fm, a);
+    }
+    __syncwarp();
+
+    // Pass 2: Parallel JMP / JCC patching
+    X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
+    for (uint32_t i = lane; i < n; i += 32u) {
+        uint8_t op = ops[i].op;
+        if (op == IR_JMP || op == IR_JCC) {
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
+            pa.patch_branch(disp_at, tgt_byte);
+        }
+    }
+    __syncwarp();
+
+    if (lane == 0u) {
+        fj.code_off    = code_off;
+        fj.code_len    = tot_code;
+        fj.reloc_off   = rel_off;
+        fj.reloc_count = tot_rel;
+        fj.error_code  = 0;
+    }
+}
+
+__global__ void k_arch_d_lower_x86(
+    FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_sorted_job_idx,
+    uint32_t num_jobs,
+    uint32_t* __restrict__ d_next_job,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_to_byte,
+    uint8_t* __restrict__ d_code_arena,
+    uint32_t* __restrict__ d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* __restrict__ d_reloc_arena,
+    uint32_t* __restrict__ d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    uint32_t lane = threadIdx.x & 31u;
+    while (true) {
+        uint32_t slot = 0u;
+        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
+        if (slot >= num_jobs) break;
+        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+        lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
+                       d_code_arena, d_code_bump, code_arena_cap,
+                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+    }
+}
+
+} // namespace
+
+namespace arch_d {
+
+void launch_lower_x86(
+    uint32_t warp_blocks,
+    FuncJob* d_jobs,
+    const uint32_t* d_sorted_job_idx,
+    uint32_t num_jobs,
+    uint32_t* d_next_job,
+    const IrOp* d_ir_arena,
+    const IrFuncMeta* d_meta,
+    uint32_t* d_ir_to_byte,
+    uint8_t* d_code_arena,
+    uint32_t* d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* d_reloc_arena,
+    uint32_t* d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    static std::once_flag s_attr_once;
+    std::call_once(s_attr_once, []() { gpu_prefer_max_l1(k_arch_d_lower_x86); });
+    k_arch_d_lower_x86<<<warp_blocks, 128>>>(
+        d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_ir_arena, d_meta, d_ir_to_byte,
+        d_code_arena, d_code_bump, code_arena_cap,
+        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+}
+
+} // namespace arch_d
