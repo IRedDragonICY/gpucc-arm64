@@ -216,6 +216,7 @@ __device__ inline void ir_op_reg_effects(
             writes_flags = true;
             break;
         case IR_IMUL_RRI64:
+        case IR_IMUL_RRI32:
             gp_use = gbit(o.r2);
             gp_def = gbit(o.r1);
             writes_flags = true;
@@ -234,6 +235,7 @@ __device__ inline void ir_op_reg_effects(
             writes_flags = true;
             break;
         case IR_MUL64:
+        case IR_IMUL64:
             gp_use = gbit(RAX) | gbit(o.r1);
             gp_def = gbit(RAX) | gbit(RDX);
             writes_flags = true;
@@ -253,15 +255,30 @@ __device__ inline void ir_op_reg_effects(
             break;
         case IR_SHL_CL64: case IR_SHR_CL64: case IR_SAR_CL64:
         case IR_SHL_CL32: case IR_SHR_CL32: case IR_SAR_CL32:
+        case IR_ROL_CL64: case IR_ROR_CL64: case IR_ROL_CL32: case IR_ROR_CL32:
             gp_use = gbit(o.r1) | gbit(RCX);
             gp_def = gbit(o.r1);
             writes_flags = true;
             is_pure_reg_def = pure_gp(o.r1);
             break;
         case IR_SHL_I64: case IR_SHR_I64: case IR_SAR_I64:
+        case IR_SHL_I32: case IR_SHR_I32: case IR_SAR_I32:
+        case IR_ROL_I64: case IR_ROR_I64: case IR_ROL_I32: case IR_ROR_I32:
             gp_use = gbit(o.r1);
             gp_def = gbit(o.r1);
             writes_flags = true;
+            is_pure_reg_def = pure_gp(o.r1);
+            break;
+        case IR_CMOVCC64:
+        case IR_CMOVCC32:
+            gp_use = gbit(o.r1) | gbit(o.r2);
+            gp_def = gbit(o.r1);
+            reads_flags = true;
+            is_pure_reg_def = pure_gp(o.r1);
+            break;
+        case IR_LEA_SIB:
+            gp_use = ((o.r2 < 16u) ? gbit(o.r2) : 0u) | gbit((uint8_t)(o.aux & 0xFFu));
+            gp_def = gbit(o.r1);
             is_pure_reg_def = pure_gp(o.r1);
             break;
         case IR_SETCC:
@@ -771,8 +788,8 @@ __device__ inline void run_step_s2_ptr_forward(
             for (uint32_t i = 0u; i < n; i++) {
                 const IrOp o = ops[i];
                 uint8_t op = o.op;
-                if (op == IR_NOP) continue;
                 if (o.flags & 1u) clear_regs();
+                if (op == IR_NOP) continue;
                 if (op == IR_LEA && o.r1 < 16u && o.r1 != RSP && o.r1 != RBP && o.r2 != 255u) {
                     if (o.r2 == RBP) {
                         reg_p[o.r1] = {(int32_t)(int64_t)o.imm, o.aux, 1u};
@@ -824,8 +841,8 @@ __device__ inline void run_step_s2_ptr_forward(
         for (uint32_t i = 0u; i < n; i++) {
             IrOp& o = ops[i];
             uint8_t op = o.op;
-            if (op == IR_NOP) continue;
             if (o.flags & 1u) reset_bb();
+            if (op == IR_NOP) continue;
 
             if (op == IR_PUSH && o.r1 < 16u) {
                 if (o.r1 == RSP) {
@@ -1262,8 +1279,8 @@ __device__ inline void run_step_s2b_fp_rsp_elim(
         for (uint32_t i = 0u; i < n; i++) {
             const IrOp o = ops[i];
             uint8_t op = o.op;
-            if (op == IR_NOP) continue;
             if (o.flags & 1u) reset_fp();
+            if (op == IR_NOP) continue;
 
             // Match `SUB_RI64 RSP, 8` immediately followed by `MOVSD_MX / MOVSS_MX [RSP + 0], xs`
             if (op == IR_SUB_RI64 && o.r1 == RSP && (int64_t)o.imm == 8LL &&
@@ -1554,8 +1571,8 @@ __device__ inline void run_step_s3_sroa_forward_dse(
             for (uint32_t i = 0u; i < n; i++) {
                 IrOp& o = ops[i];
                 uint8_t op = o.op;
-                if (op == IR_NOP) continue;
                 if (o.flags & 1u) reset_bb();
+                if (op == IR_NOP) continue;
 
                 uint8_t mw = 0u;
                 bool is_xmm = false;

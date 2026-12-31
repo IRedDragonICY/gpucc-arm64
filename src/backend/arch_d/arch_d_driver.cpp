@@ -9,6 +9,7 @@
 #include "backend/codegen/parse_lean.hpp"
 #include "backend/codegen/parse_ir.hpp"
 #include "backend/codegen/mini_gas_pack.hpp"
+#include "backend/ir/ir_opt_inline_sroa.hpp"
 #include "backend/ir/ir_passes.hpp"
 #include "backend/elf/elf_emit.hpp"
 #include "host/verify/ir_elf_verify.hpp"
@@ -744,6 +745,9 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         uint32_t sum_toks = 0;
         CUDA_CHECK(cudaMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)S.total_funcs * 680ULL + 12ULL * 1024 * 1024;
+        if (cf_opt_level(S.compile_flags) >= 2u) {
+            exact_ir_need += (uint64_t)sum_toks * 4ULL + (uint64_t)S.total_funcs * 1024ULL;
+        }
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)S.total_funcs * 64ULL  + 4096ULL;
     }
     uint64_t max_ir_cap = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (224ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
@@ -1167,6 +1171,11 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
 
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.total_funcs > 0) {
+        if (cf_opt_level(S.compile_flags) >= 2u) {
+            arch_d::launch_ir_opt_inline_sroa(
+                S.warp_blocks, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+        }
         arch_d::launch_opt_regalloc(
             S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs, S.ts.d_src, S.total_funcs,
             S.d_bumps + 4, S.d_ir_arena, S.d_meta, d_otr);
@@ -1757,8 +1766,6 @@ void gpu_run_backend_arch_d(
     }
 
     if (S.num_tus >= 650u) {
-        ad_release_pooled(S.P.fields);
-        ad_release_pooled(S.P.params);
         ad_release_pooled(S.P.scratches);
         ad_release_pooled(S.P.raw_flat_jobs);
         ad_release_pooled(S.P.par_funcs);
@@ -1766,6 +1773,11 @@ void gpu_run_backend_arch_d(
         ad_release_pooled(S.P.icf_ht);
     }
     run_d2_opt_regalloc(S, prof);
+    if (S.num_tus >= 650u) {
+        ad_release_pooled(S.P.fields);
+        ad_release_pooled(S.P.params);
+        S.P.opt_scratch.release();
+    }
 
     if (bopt && (bopt->dump_ir || bopt->verify_ir)) {
         run_d3_lower_x86(S, prof);

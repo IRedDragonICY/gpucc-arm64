@@ -94,7 +94,14 @@ IR_MEM_OPCODES: Set[str] = {
 }
 IR_CALL_OPCODES: Set[str] = {"IR_CALL_SYM", "IR_CALL_R64"}
 IR_IDIV_OPCODES: Set[str] = {"IR_IDIV64", "IR_DIV64", "IR_IDIV32", "IR_DIV32"}
-IR_IMUL_OPCODES: Set[str] = {"IR_IMUL_RR64", "IR_IMUL_RR32", "IR_IMUL_RRI64", "IR_MUL64"}
+IR_IMUL_OPCODES: Set[str] = {
+    "IR_IMUL_RR64",
+    "IR_IMUL_RR32",
+    "IR_IMUL_RRI64",
+    "IR_IMUL_RRI32",
+    "IR_MUL64",
+    "IR_IMUL64",
+}
 IR_BRANCH_OPCODES: Set[str] = {"IR_JMP", "IR_JCC"}
 
 X86_IDIV_MNEMS: Set[str] = {
@@ -1821,18 +1828,20 @@ def _parse_objdump_raw(disasm_out: str, func_bounds: Dict[str, Tuple[int, int]])
 
 
 def _format_clean_disasm(fn_name: str, start_addr: int, entries: Sequence[_RawDisasmEntry]) -> str:
-    lines = [f"{start_addr:016x} <{fn_name}>:"]
+    _ = (fn_name, start_addr)
+    lines: List[str] = []
     for idx, e in enumerate(entries):
         if e.kind == "insn":
-            # If the immediately following entry is a relocation for this instruction,
-            # also append symbol hint comment on the instruction line so single-line
-            # regexes like `call.*helper` match cleanly on unlinked .o files!
+            # Strip objdump `<cur_fn+0x...>` branch annotations so function names like
+            # `opt_inline_caller` don't false-match `ASM-NOT: call`, while preserving
+            # relocation target hints from the following reloc entry!
+            clean_txt = re.sub(r"\s*<[^>]+>", "", e.text)
             reloc_sym = ""
             if idx + 1 < len(entries) and entries[idx + 1].kind == "reloc":
                 rel_parts = entries[idx + 1].text.split("\t", 1)
                 if len(rel_parts) == 2:
                     reloc_sym = f"  # {rel_parts[1]}"
-            lines.append(f"  {e.addr:x}:\t{e.text}{reloc_sym}")
+            lines.append(f"  {e.addr:x}:\t{clean_txt}{reloc_sym}")
         elif e.kind == "reloc":
             lines.append(f"\t\t\t{e.text}")
     return "\n".join(lines)
@@ -2124,6 +2133,8 @@ def _compile_directive_regex(pattern: str) -> re.Pattern:
     p = pattern.strip()
     if p.startswith("{{") and p.endswith("}}") and len(p) >= 4:
         p = p[2:-2]
+    elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p):
+        p = rf"\b{re.escape(p)}\b"
     return re.compile(p, re.MULTILINE)
 
 

@@ -523,6 +523,17 @@ __global__ void k_vfs_predecode_dirs(
     uint32_t rlen = (rest_e > rest_s) ? (rest_e - rest_s) : 0;
 
     if (kw_l == 6 && dev_streq_cstr(kw_ptr, 6, "define")) {
+        // Ignore glibc <sys/cdefs.h>'s `!defined(__GNUC__)` fallback `#define __attribute__(xyz) /* Ignore */`
+        // so native TK_ATTRIBUTE (__attribute__((noinline|always_inline|aligned|packed|...))) survives
+        // after `#include <stdio.h>` / `<stdint.h>` in user TUs!
+        if (fid >= 0 && vfs.d_files[fid].path_len >= 12u &&
+            dev_streq_cstr(vfs.d_paths + vfs.d_files[fid].path_off + vfs.d_files[fid].path_len - 12u, 12, "/sys/cdefs.h")) {
+            uint32_t k = rest_s;
+            while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
+            if (rest_e - k >= 14u && dev_streq_cstr(data + k, 14, "__attribute__(")) {
+                return;
+            }
+        }
         d.kind = DIR_DEFINE;
         uint32_t did_m = vfs_parse_define_shared(
             data + rest_s, rlen,

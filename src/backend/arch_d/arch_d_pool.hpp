@@ -28,9 +28,9 @@ struct ArchDPool {
     DevBuf icf_ht, icf_keys, icf_canon, icf_has_dup, icf_ok, icf_fb, icf_stats;
     DevBuf lean_buf, lean_stats;
 
-    // Lowering / ELF / Mini-GAS / CUB scratch
+    // Lowering / ELF / Mini-GAS / CUB / Optimizer scratch
     DevBuf ir_to_byte, code_arena, reloc_arena;
-    DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, cub_tmp;
+    DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, cub_tmp, opt_scratch;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
 
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -55,7 +55,7 @@ struct ArchDPool {
         ir_arena.release(); meta.release(); bumps.release(); scratches.release();
         ir_to_byte.release(); code_arena.release(); reloc_arena.release();
         elf_out.release(); elf_szs.release(); elf_offs.release();
-        sym_map.release(); elf_buf.release(); cub_tmp.release();
+        sym_map.release(); elf_buf.release(); cub_tmp.release(); opt_scratch.release();
         mini_cnts.release(); mini_offs.release(); mini_funcs.release();
         mini_aliases.release(); mini_ops.release(); mini_strs.release(); mini_asms.release();
         parse_trace.release(); opt_trace.release(); sm_heavy.release(); pch_memo.release();

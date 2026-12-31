@@ -418,6 +418,8 @@ __global__ void k_icf_scatter_code(
         fj.code_off    = cj.code_off;
         fj.code_len    = cj.code_len;
         fj.error_code  = cj.error_code;
+        d_meta[jid].ir_off           = d_meta[cid].ir_off;
+        d_meta[jid].ir_len           = d_meta[cid].ir_len;
         d_meta[jid].used_callee_mask = d_meta[cid].used_callee_mask;
         d_meta[jid].callee_save_base = d_meta[cid].callee_save_base;
         if (d_icf_ok[cid] == 2u && cj.reloc_count > 0u) {
