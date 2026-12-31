@@ -76,7 +76,17 @@ enum IrOpcode : uint8_t {
     IR_XCHG_MR,         // r1 = reg, r2 = base, aux = width (1/2/4/8), imm = disp32
     IR_LOCK_XADD_MR,    // r1 = reg, r2 = base, aux = width (1/2/4/8), imm = disp32
     IR_LOCK_CMPXCHG_MR, // r1 = src_reg, r2 = base, aux = width (1/2/4/8), imm = disp32 (RAX = expected)
-    IR_LEA_TLS          // r1 = dst_reg (RAX), r2 = is_ie (0=LE TPOFF32, 1=IE GOTTPOFF), aux = addend, imm = sym_id
+    IR_LEA_TLS,         // r1 = dst_reg (RAX), r2 = is_ie (0=LE TPOFF32, 1=IE GOTTPOFF), aux = addend, imm = sym_id
+    // Extended -O2/-O3 x86-64 ISA (128-bit signed mul, 32-bit imm mul/shifts, rotates, cmovcc, SIB LEA)
+    IR_IMUL64,          // r1 = src_reg (<16); RDX:RAX = signed RAX * reg[r1]
+    IR_IMUL_RRI32,      // r1 = dst (<16), r2 = src (<16), imm = (int64_t)(int32_t)imm32
+    IR_SHL_I32, IR_SHR_I32, IR_SAR_I32, // r1 = dst (<16), r2 = imm (<32)
+    IR_ROL_I64, IR_ROR_I64,             // r1 = dst (<16), r2 = imm (<64)
+    IR_ROL_I32, IR_ROR_I32,             // r1 = dst (<16), r2 = imm (<32)
+    IR_ROL_CL64, IR_ROR_CL64,           // r1 = dst (<16)
+    IR_ROL_CL32, IR_ROR_CL32,           // r1 = dst (<16)
+    IR_CMOVCC64, IR_CMOVCC32,           // r1 = dst (<16), r2 = src (<16), aux = cc (<16)
+    IR_LEA_SIB          // r1 = dst (<16), r2 = base (<16 or 255=none), aux = (scale_shift << 8) | idx, imm = (int64_t)(int32_t)disp32
 };
 
 struct alignas(16) IrOp {
@@ -87,6 +97,7 @@ struct alignas(16) IrOp {
     uint32_t aux;     // addend or secondary field
     uint64_t imm;     // imm64, disp32, target IR idx, or sym_id
 };
+static_assert(sizeof(IrOp) == 16, "IrOp must remain exactly 16 bytes");
 
 struct IrFuncMeta {
     uint32_t ir_off;

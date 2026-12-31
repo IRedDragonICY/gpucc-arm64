@@ -6,6 +6,8 @@
 #include "host/elf/ar_writer.hpp"
 #include "host/elf/elf_merge.hpp"
 #include "host/verify/ir_elf_verify.hpp"
+#include "host/asm/gas_serialize.cpp"
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -443,6 +445,7 @@ static int test_cli_parser() {
 }
 
 static int test_ir_verifier() {
+    static_assert(sizeof(IrOp) == 16, "IrOp must remain 16 bytes");
     CHECK(strcmp(ir_opcode_name(IR_NOP), "IR_NOP") == 0);
     CHECK(strcmp(ir_opcode_name(IR_JMP), "IR_JMP") == 0);
     CHECK(strcmp(ir_opcode_name(IR_RAW_BYTES), "IR_RAW_BYTES") == 0);
@@ -451,7 +454,23 @@ static int test_ir_verifier() {
     CHECK(strcmp(ir_opcode_name(IR_LOCK_XADD_MR), "IR_LOCK_XADD_MR") == 0);
     CHECK(strcmp(ir_opcode_name(IR_LOCK_CMPXCHG_MR), "IR_LOCK_CMPXCHG_MR") == 0);
     CHECK(strcmp(ir_opcode_name(IR_LEA_TLS), "IR_LEA_TLS") == 0);
-    CHECK(strcmp(ir_opcode_name((uint8_t)(IR_LEA_TLS + 1)), "IR_UNKNOWN") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_IMUL64), "IR_IMUL64") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_IMUL_RRI32), "IR_IMUL_RRI32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_SHL_I32), "IR_SHL_I32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_SHR_I32), "IR_SHR_I32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_SAR_I32), "IR_SAR_I32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROL_I64), "IR_ROL_I64") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROR_I64), "IR_ROR_I64") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROL_I32), "IR_ROL_I32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROR_I32), "IR_ROR_I32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROL_CL64), "IR_ROL_CL64") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROR_CL64), "IR_ROR_CL64") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROL_CL32), "IR_ROL_CL32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_ROR_CL32), "IR_ROR_CL32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_CMOVCC64), "IR_CMOVCC64") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_CMOVCC32), "IR_CMOVCC32") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_LEA_SIB), "IR_LEA_SIB") == 0);
+    CHECK(strcmp(ir_opcode_name((uint8_t)(IR_LEA_SIB + 1)), "IR_UNKNOWN") == 0);
     CHECK(strcmp(ir_opcode_name(255), "IR_UNKNOWN") == 0);
 
     std::vector<IrOp> ops(4);
@@ -470,9 +489,9 @@ static int test_ir_verifier() {
     CHECK(!verify_ir_function("oob_fn", bad_meta, 100, ops.data(), err));
     CHECK(!err.empty());
 
-    // Invalid opcode (IR_LEA_TLS is the max valid opcode)
+    // Invalid opcode (IR_LEA_SIB is the max valid opcode)
     auto bad_ops = ops;
-    bad_ops[1].op = (uint8_t)(IR_LEA_TLS + 1);
+    bad_ops[1].op = (uint8_t)(IR_LEA_SIB + 1);
     CHECK(!verify_ir_function("bad_op_fn", meta, 100, bad_ops.data(), err));
 
     // Valid & invalid C11 atomic and TLS opcodes
@@ -654,6 +673,94 @@ static int test_ir_verifier() {
             IrFuncMeta ro_meta{0, (uint32_t)ro_ops.size(), 0u, 0};
             CHECK(verify_ir_function("good_readonly_callee", ro_meta, 64, ro_ops.data(), err));
         }
+    }
+
+    // Extended -O2/-O3 ISA opcodes positive & negative verifier tests
+    {
+        auto check_single = [&](const IrOp& test_op, uint8_t callee_mask = 0u) -> bool {
+            std::vector<IrOp> fn = {test_op, {IR_RET, 0, 0, 0, 0, 0}};
+            IrFuncMeta m{0, 2, callee_mask, callee_mask ? -16 : 0};
+            return verify_ir_function("o2_isa_verify", m, 16, fn.data(), err);
+        };
+
+        // 1. IR_IMUL64: r1 < 16 (reads r1, writes RAX:RDX -> callee-saved r1 needs NO mask bit)
+        CHECK(check_single({IR_IMUL64, RCX, 0, 0, 0, 0}));
+        CHECK(check_single({IR_IMUL64, RBX, 0, 0, 0, 0}, 0u));
+        CHECK(check_single({IR_IMUL64, R15, 0, 0, 0, 0}, 0u));
+        CHECK(!check_single({IR_IMUL64, 16u, 0, 0, 0, 0}));
+        CHECK(!check_single({IR_IMUL64, 255u, 0, 0, 0, 0}));
+
+        // 2. IR_IMUL_RRI32: r1 < 16 (written), r2 < 16, imm in [INT32_MIN, INT32_MAX]
+        CHECK(check_single({IR_IMUL_RRI32, RAX, R12, 0, 0, (uint64_t)(int64_t)(-128)}));
+        CHECK(check_single({IR_IMUL_RRI32, R8, R9, 0, 0, (uint64_t)(int64_t)INT32_MIN}));
+        CHECK(check_single({IR_IMUL_RRI32, R8, R9, 0, 0, (uint64_t)(int64_t)INT32_MAX}));
+        CHECK(check_single({IR_IMUL_RRI32, R12, RAX, 0, 0, 7}, 1u << 1));
+        CHECK(!check_single({IR_IMUL_RRI32, R12, RAX, 0, 0, 7}, 0u));
+        CHECK(!check_single({IR_IMUL_RRI32, 16u, RAX, 0, 0, 7}));
+        CHECK(!check_single({IR_IMUL_RRI32, RAX, 16u, 0, 0, 7}));
+        CHECK(!check_single({IR_IMUL_RRI32, RAX, RCX, 0, 0, (uint64_t)((int64_t)INT32_MAX + 1LL)}));
+        CHECK(!check_single({IR_IMUL_RRI32, RAX, RCX, 0, 0, (uint64_t)((int64_t)INT32_MIN - 1LL)}));
+
+        // 3. 32-bit immediate shifts & rotates (< 32)
+        for (uint8_t op32 : {IR_SHL_I32, IR_SHR_I32, IR_SAR_I32, IR_ROL_I32, IR_ROR_I32}) {
+            CHECK(check_single({op32, RAX, 0u, 0, 0, 0}));
+            CHECK(check_single({op32, R11, 31u, 0, 0, 0}));
+            CHECK(check_single({op32, R13, 15u, 0, 0, 0}, 1u << 2));
+            CHECK(!check_single({op32, R13, 15u, 0, 0, 0}, 0u));
+            CHECK(!check_single({op32, 16u, 1u, 0, 0, 0}));
+            CHECK(!check_single({op32, RAX, 32u, 0, 0, 0}));
+            CHECK(!check_single({op32, RAX, 63u, 0, 0, 0}));
+        }
+
+        // 4. 64-bit immediate rotates (< 64)
+        for (uint8_t op64 : {IR_ROL_I64, IR_ROR_I64}) {
+            CHECK(check_single({op64, RAX, 0u, 0, 0, 0}));
+            CHECK(check_single({op64, R10, 32u, 0, 0, 0}));
+            CHECK(check_single({op64, R10, 63u, 0, 0, 0}));
+            CHECK(check_single({op64, R14, 7u, 0, 0, 0}, 1u << 3));
+            CHECK(!check_single({op64, R14, 7u, 0, 0, 0}, 0u));
+            CHECK(!check_single({op64, 16u, 7u, 0, 0, 0}));
+            CHECK(!check_single({op64, RAX, 64u, 0, 0, 0}));
+        }
+
+        // 5. %cl variable rotates
+        for (uint8_t opcl : {IR_ROL_CL64, IR_ROR_CL64, IR_ROL_CL32, IR_ROR_CL32}) {
+            CHECK(check_single({opcl, RAX, 0, 0, 0, 0}));
+            CHECK(check_single({opcl, R15, 0, 0, 0, 0}, 1u << 4));
+            CHECK(!check_single({opcl, R15, 0, 0, 0, 0}, 0u));
+            CHECK(!check_single({opcl, 16u, 0, 0, 0, 0}));
+        }
+
+        // 6. IR_CMOVCC64 & IR_CMOVCC32
+        for (uint8_t cmop : {IR_CMOVCC64, IR_CMOVCC32}) {
+            for (uint32_t cc = 0; cc < 16u; cc++) {
+                CHECK(check_single({cmop, RAX, R12, 0, cc, 0}, 0u)); // reading R12 needs no mask
+            }
+            CHECK(check_single({cmop, RBX, RCX, 0, CC_NE, 0}, 1u << 0));
+            CHECK(!check_single({cmop, RBX, RCX, 0, CC_NE, 0}, 0u));
+            CHECK(!check_single({cmop, 16u, RCX, 0, CC_E, 0}));
+            CHECK(!check_single({cmop, RAX, 16u, 0, CC_E, 0}));
+            CHECK(!check_single({cmop, RAX, RCX, 0, 16u, 0}));
+            CHECK(!check_single({cmop, RAX, RCX, 0, 0x100u, 0}));
+        }
+
+        // 7. IR_LEA_SIB
+        for (uint32_t sc = 0; sc <= 3u; sc++) {
+            CHECK(check_single({IR_LEA_SIB, RAX, RBP, 0, (sc << 8) | RCX, 0}));
+            CHECK(check_single({IR_LEA_SIB, RAX, RSP, 0, (sc << 8) | R12, 16})); // RSP base & R12 idx valid!
+            CHECK(check_single({IR_LEA_SIB, RAX, R13, 0, (sc << 8) | R15, 0}));
+            CHECK(check_single({IR_LEA_SIB, RAX, 255u, 0, (sc << 8) | R12, (uint64_t)(int64_t)(-16)}));
+        }
+        CHECK(check_single({IR_LEA_SIB, R12, RAX, 0, (2u << 8) | RCX, 0}, 1u << 1));
+        CHECK(!check_single({IR_LEA_SIB, R12, RAX, 0, (2u << 8) | RCX, 0}, 0u)); // R12 write without mask bit 1!
+        CHECK(!check_single({IR_LEA_SIB, 16u, RAX, 0, (2u << 8) | RCX, 0}));
+        CHECK(!check_single({IR_LEA_SIB, RAX, 16u, 0, (2u << 8) | RCX, 0}));
+        CHECK(!check_single({IR_LEA_SIB, RAX, 254u, 0, (2u << 8) | RCX, 0}));
+        CHECK(!check_single({IR_LEA_SIB, RAX, RBP, 0, (2u << 8) | RSP, 0}));  // idx == RSP illegal in x86-64 SIB!
+        CHECK(!check_single({IR_LEA_SIB, RAX, 255u, 0, (2u << 8) | RSP, 0})); // idx == RSP illegal with no-base too!
+        CHECK(!check_single({IR_LEA_SIB, RAX, RBP, 0, (2u << 8) | 16u, 0}));  // idx >= 16
+        CHECK(!check_single({IR_LEA_SIB, RAX, RBP, 0, (4u << 8) | RCX, 0}));  // scale_shift == 4 (> 3)
+        CHECK(!check_single({IR_LEA_SIB, RAX, RBP, 0, (1u << 16) | (2u << 8) | RCX, 0})); // upper aux bits set
     }
     return 0;
 }
@@ -927,6 +1034,177 @@ static int test_ar_reader_normal_and_thin() {
     return 0;
 }
 
+static int test_o2_x64_encoding_and_gas_serialize() {
+    using namespace host_mini_asm;
+
+    auto check_bytes = [](auto emit_fn, std::initializer_list<uint8_t> expected) -> bool {
+        std::vector<uint8_t> buf;
+        std::vector<MiniElfSec::PendingReloc> rels;
+        HostX64Enc enc(buf, rels);
+        emit_fn(enc);
+        if (buf.size() != expected.size()) {
+            fprintf(stderr, "Byte length mismatch: got %zu expected %zu\n", buf.size(), expected.size());
+            return false;
+        }
+        size_t idx = 0;
+        for (uint8_t eb : expected) {
+            if (buf[idx] != eb) {
+                fprintf(stderr, "Byte[%zu] mismatch: got 0x%02x expected 0x%02x\n", idx, buf[idx], eb);
+                return false;
+            }
+            idx++;
+        }
+        return true;
+    };
+
+    // 1. imul64 & imul_rri32
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul64(RCX); }, {0x48, 0xF7, 0xE9}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul64(R15); }, {0x49, 0xF7, 0xEF}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(RAX, RCX, 7); }, {0x6B, 0xC1, 0x07}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(RAX, RCX, -128); }, {0x6B, 0xC1, 0x80}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(RAX, RCX, 127); }, {0x6B, 0xC1, 0x7F}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(RAX, RCX, 128); }, {0x69, 0xC1, 0x80, 0x00, 0x00, 0x00}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(RAX, RCX, -129); }, {0x69, 0xC1, 0x7F, 0xFF, 0xFF, 0xFF}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(R8, R9, -128); }, {0x45, 0x6B, 0xC1, 0x80}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.imul_rri32(R15, R12, 1000); }, {0x45, 0x69, 0xFC, 0xE8, 0x03, 0x00, 0x00}));
+
+    // 2. 32-bit immediate shifts
+    CHECK(check_bytes([](HostX64Enc& e) { e.shl_i32(RAX, 1); }, {0xC1, 0xE0, 0x01}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.shl_i32(RAX, 5); }, {0xC1, 0xE0, 0x05}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.shr_i32(R8, 31); }, {0x41, 0xC1, 0xE8, 0x1F}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.sar_i32(R15, 15); }, {0x41, 0xC1, 0xFF, 0x0F}));
+
+    // 3. 32-bit & 64-bit rotates (immediate & %cl)
+    CHECK(check_bytes([](HostX64Enc& e) { e.rol_i64(RAX, 1); }, {0x48, 0xC1, 0xC0, 0x01}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.rol_i64(RAX, 7); }, {0x48, 0xC1, 0xC0, 0x07}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.ror_i64(R13, 63); }, {0x49, 0xC1, 0xCD, 0x3F}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.rol_i32(RCX, 3); }, {0xC1, 0xC1, 0x03}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.ror_i32(R14, 31); }, {0x41, 0xC1, 0xCE, 0x1F}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.rol_cl64(RAX); }, {0x48, 0xD3, 0xC0}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.ror_cl64(R12); }, {0x49, 0xD3, 0xCC}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.rol_cl32(RDX); }, {0xD3, 0xC2}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.ror_cl32(R11); }, {0x41, 0xD3, 0xCB}));
+
+    // 4. cmovcc64 & cmovcc32 (REX.W / REX.R / REX.B combinations)
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc64(CC_E, RAX, RCX); }, {0x48, 0x0F, 0x44, 0xC1}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc64(CC_E, R12, R9); }, {0x4D, 0x0F, 0x44, 0xE1}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc64(CC_NE, R8, RAX); }, {0x4C, 0x0F, 0x45, 0xC0}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc64(CC_G, RAX, R15); }, {0x49, 0x0F, 0x4F, 0xC7}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc32(CC_L, RAX, RCX); }, {0x0F, 0x4C, 0xC1}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc32(CC_E, R8, R15); }, {0x45, 0x0F, 0x44, 0xC7}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc32(CC_AE, R9, RDX); }, {0x44, 0x0F, 0x43, 0xCA}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.cmovcc32(CC_BE, RDX, R10); }, {0x41, 0x0F, 0x46, 0xD2}));
+
+    // 5. lea_sib (no-base, RBP/R13 disp==0 mod=1 disp8=0, R12/RSP base mod=0, REX.R/REX.X/REX.B, disp8/disp32)
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RAX, 255u, RCX, 2, 0); },
+                      {0x48, 0x8D, 0x04, 0x8D, 0x00, 0x00, 0x00, 0x00}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(R15, 255u, R12, 3, -16); },
+                      {0x4E, 0x8D, 0x3C, 0xE5, 0xF0, 0xFF, 0xFF, 0xFF}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RDX, RAX, RCX, 2, 0); },
+                      {0x48, 0x8D, 0x14, 0x88}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RAX, RBP, RCX, 3, 0); },
+                      {0x48, 0x8D, 0x44, 0xCD, 0x00}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(R15, R13, R12, 1, 0); },
+                      {0x4F, 0x8D, 0x7C, 0x65, 0x00}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RAX, R12, R8, 0, 0); },
+                      {0x4B, 0x8D, 0x04, 0x04}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RAX, RSP, RCX, 0, 0); },
+                      {0x48, 0x8D, 0x04, 0x0C}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RDI, RSP, RDX, 2, 16); },
+                      {0x48, 0x8D, 0x7C, 0x94, 0x10}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RAX, RBP, RCX, 2, -128); },
+                      {0x48, 0x8D, 0x44, 0x8D, 0x80}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RAX, RBP, RCX, 2, -129); },
+                      {0x48, 0x8D, 0x84, 0x8D, 0x7F, 0xFF, 0xFF, 0xFF}));
+    CHECK(check_bytes([](HostX64Enc& e) { e.lea_sib(RBX, RSI, RDI, 3, 0x12345); },
+                      {0x48, 0x8D, 0x9C, 0xFE, 0x45, 0x23, 0x01, 0x00}));
+
+    // 6. End-to-end byte-exact equivalence between X64EncoderBase and gas_serialize.cpp + GNU /usr/bin/as
+    {
+        std::vector<uint8_t> enc_bytes;
+        std::vector<MiniElfSec::PendingReloc> enc_rels;
+        HostX64Enc enc(enc_bytes, enc_rels);
+        std::vector<IrOp> ir_ops;
+
+        auto push_both = [&](const IrOp& op, auto fn) {
+            ir_ops.push_back(op);
+            fn(enc);
+        };
+
+        push_both({IR_IMUL64, RCX, 0, 0, 0, 0}, [](HostX64Enc& e) { e.imul64(RCX); });
+        push_both({IR_IMUL64, R15, 0, 0, 0, 0}, [](HostX64Enc& e) { e.imul64(R15); });
+        push_both({IR_IMUL_RRI32, RAX, RCX, 0, 0, 7}, [](HostX64Enc& e) { e.imul_rri32(RAX, RCX, 7); });
+        push_both({IR_IMUL_RRI32, R8, R9, 0, 0, (uint64_t)(int64_t)(-128)}, [](HostX64Enc& e) { e.imul_rri32(R8, R9, -128); });
+        push_both({IR_IMUL_RRI32, R15, R12, 0, 0, 1000}, [](HostX64Enc& e) { e.imul_rri32(R15, R12, 1000); });
+        push_both({IR_SHL_I32, RAX, 5, 0, 0, 0}, [](HostX64Enc& e) { e.shl_i32(RAX, 5); });
+        push_both({IR_SHR_I32, R8, 31, 0, 0, 0}, [](HostX64Enc& e) { e.shr_i32(R8, 31); });
+        push_both({IR_SAR_I32, R15, 15, 0, 0, 0}, [](HostX64Enc& e) { e.sar_i32(R15, 15); });
+        push_both({IR_ROL_I64, RAX, 7, 0, 0, 0}, [](HostX64Enc& e) { e.rol_i64(RAX, 7); });
+        push_both({IR_ROR_I64, R13, 63, 0, 0, 0}, [](HostX64Enc& e) { e.ror_i64(R13, 63); });
+        push_both({IR_ROL_I32, RCX, 3, 0, 0, 0}, [](HostX64Enc& e) { e.rol_i32(RCX, 3); });
+        push_both({IR_ROR_I32, R14, 31, 0, 0, 0}, [](HostX64Enc& e) { e.ror_i32(R14, 31); });
+        push_both({IR_ROL_CL64, RAX, 0, 0, 0, 0}, [](HostX64Enc& e) { e.rol_cl64(RAX); });
+        push_both({IR_ROR_CL64, R12, 0, 0, 0, 0}, [](HostX64Enc& e) { e.ror_cl64(R12); });
+        push_both({IR_ROL_CL32, RDX, 0, 0, 0, 0}, [](HostX64Enc& e) { e.rol_cl32(RDX); });
+        push_both({IR_ROR_CL32, R11, 0, 0, 0, 0}, [](HostX64Enc& e) { e.ror_cl32(R11); });
+        for (uint8_t cc = 0; cc < 16u; cc++) {
+            push_both({IR_CMOVCC64, R12, R9, 0, cc, 0}, [cc](HostX64Enc& e) { e.cmovcc64(cc, R12, R9); });
+            push_both({IR_CMOVCC32, R8, R15, 0, cc, 0}, [cc](HostX64Enc& e) { e.cmovcc32(cc, R8, R15); });
+        }
+        push_both({IR_LEA_SIB, RAX, 255u, 0, (2u << 8) | RCX, 0},
+                  [](HostX64Enc& e) { e.lea_sib(RAX, 255u, RCX, 2, 0); });
+        push_both({IR_LEA_SIB, R15, 255u, 0, (3u << 8) | R12, (uint64_t)(int64_t)(-16)},
+                  [](HostX64Enc& e) { e.lea_sib(R15, 255u, R12, 3, -16); });
+        push_both({IR_LEA_SIB, RDX, RAX, 0, (2u << 8) | RCX, 0},
+                  [](HostX64Enc& e) { e.lea_sib(RDX, RAX, RCX, 2, 0); });
+        push_both({IR_LEA_SIB, RAX, RBP, 0, (3u << 8) | RCX, 0},
+                  [](HostX64Enc& e) { e.lea_sib(RAX, RBP, RCX, 3, 0); });
+        push_both({IR_LEA_SIB, R15, R13, 0, (1u << 8) | R12, 0},
+                  [](HostX64Enc& e) { e.lea_sib(R15, R13, R12, 1, 0); });
+        push_both({IR_LEA_SIB, RAX, R12, 0, (0u << 8) | R8, 0},
+                  [](HostX64Enc& e) { e.lea_sib(RAX, R12, R8, 0, 0); });
+        push_both({IR_LEA_SIB, RDI, RSP, 0, (2u << 8) | RDX, 16},
+                  [](HostX64Enc& e) { e.lea_sib(RDI, RSP, RDX, 2, 16); });
+        push_both({IR_LEA_SIB, RBX, RSI, 0, (3u << 8) | RDI, 0x12345},
+                  [](HostX64Enc& e) { e.lea_sib(RBX, RSI, RDI, 3, 0x12345); });
+        push_both({IR_RET, 0, 0, 0, 0, 0}, [](HostX64Enc& e) { e.ret(); });
+
+        IrFuncMeta vmeta{0, (uint32_t)ir_ops.size(), 0x1Fu, -16};
+        std::string verr;
+        CHECK(verify_ir_function("all_o2_ops_fn", vmeta, (uint32_t)ir_ops.size(), ir_ops.data(), verr));
+
+        host_asm::MiniGasWavePack pack;
+        const char* fn_name = "all_o2_ops_fn";
+        pack.strs.assign(fn_name, fn_name + strlen(fn_name));
+        pack.ops = ir_ops;
+        pack.funcs.push_back({1u, 0u, (uint32_t)strlen(fn_name), 0u, 0u, 0u, (uint32_t)ir_ops.size(),
+                              LINK_GLOBAL, 0u, 0u, 0u, 0});
+        host_asm::MiniTuSlice sl{0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u};
+
+        std::string gas_src = host_asm::serialize_mini_tu_to_gas(pack, sl);
+        std::vector<uint8_t> gas_obj;
+        CHECK(host_asm::assemble_gas_to_obj(gas_src, 9999u, gas_obj));
+        CHECK(verify_elf64_obj(gas_obj.data(), gas_obj.size(), verr));
+
+        // Extract .text section from GNU as ELF64 object and verify byte-for-byte identity!
+        const auto* eh = reinterpret_cast<const elf64::Ehdr*>(gas_obj.data());
+        const auto* sh = reinterpret_cast<const elf64::Shdr*>(gas_obj.data() + eh->e_shoff);
+        const char* shstr = reinterpret_cast<const char*>(gas_obj.data() + sh[eh->e_shstrndx].sh_offset);
+        bool found_text = false;
+        for (uint16_t i = 0; i < eh->e_shnum; i++) {
+            if (strcmp(shstr + sh[i].sh_name, ".text") == 0) {
+                found_text = true;
+                CHECK(sh[i].sh_size == enc_bytes.size());
+                CHECK(memcmp(gas_obj.data() + sh[i].sh_offset, enc_bytes.data(), enc_bytes.size()) == 0);
+                break;
+            }
+        }
+        CHECK(found_text);
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_mini_elf_and_att_encoder() != 0) return 1;
     if (test_elf_merge() != 0) return 1;
@@ -936,6 +1214,7 @@ int main() {
     if (test_ar_reader_normal_and_thin() != 0) return 1;
     if (test_ir_verifier() != 0) return 1;
     if (test_elf_verifier() != 0) return 1;
+    if (test_o2_x64_encoding_and_gas_serialize() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");
     return 0;
 }

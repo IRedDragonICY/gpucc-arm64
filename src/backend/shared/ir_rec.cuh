@@ -103,6 +103,9 @@ struct X64IrRec {
     __device__ __forceinline__ void movsxd_rr(uint8_t d, uint8_t s)  { emit_ir(IR_MOVSXD_RR, d, s); }
 
     __device__ __forceinline__ void lea(uint8_t d, uint8_t b, int32_t disp, uint32_t obj_sz = 0) { emit_ir(IR_LEA, d, b, (uint64_t)(int64_t)disp, obj_sz); }
+    __device__ __forceinline__ void lea_sib(uint8_t d, uint8_t base, uint8_t idx, uint8_t scale_shift, int32_t disp) {
+        emit_ir(IR_LEA_SIB, d, base, (uint64_t)(int64_t)disp, ((uint32_t)scale_shift << 8) | (uint32_t)idx);
+    }
     __device__ __forceinline__ void lea_rip_reloc(uint8_t d, uint32_t tid, int32_t addend, uint8_t tkind) {
         emit_ir(IR_LEA_RIP_RELOC, d, tkind, tid, (uint32_t)addend);
     }
@@ -141,11 +144,13 @@ struct X64IrRec {
     __device__ __forceinline__ void imul_rr64(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR64, d, s); }
     __device__ __forceinline__ void imul_rr32(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR32, d, s); }
     __device__ __forceinline__ void imul_rri64(uint8_t d, uint8_t s, int32_t imm) { emit_ir(IR_IMUL_RRI64, d, s, (uint64_t)(int64_t)imm); }
+    __device__ __forceinline__ void imul_rri32(uint8_t d, uint8_t s, int32_t imm) { emit_ir(IR_IMUL_RRI32, d, s, (uint64_t)(int64_t)imm); }
 
     __device__ __forceinline__ void cqo() { emit_ir(IR_CQO); }
     __device__ __forceinline__ void cdq() { emit_ir(IR_CDQ); }
     __device__ __forceinline__ void idiv64(uint8_t r) { emit_ir(IR_IDIV64, r); }
     __device__ __forceinline__ void div64(uint8_t r)  { emit_ir(IR_DIV64, r); }
+    __device__ __forceinline__ void imul64(uint8_t r) { emit_ir(IR_IMUL64, r); }
     __device__ __forceinline__ void mul64(uint8_t r)  { emit_ir(IR_MUL64, r); }
     __device__ __forceinline__ void idiv32(uint8_t r) { emit_ir(IR_IDIV32, r); }
     __device__ __forceinline__ void div32(uint8_t r)  { emit_ir(IR_DIV32, r); }
@@ -163,8 +168,21 @@ struct X64IrRec {
     __device__ __forceinline__ void shl_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHL_I64, d, i); }
     __device__ __forceinline__ void shr_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHR_I64, d, i); }
     __device__ __forceinline__ void sar_i64(uint8_t d, uint8_t i) { emit_ir(IR_SAR_I64, d, i); }
+    __device__ __forceinline__ void shl_i32(uint8_t d, uint8_t i) { emit_ir(IR_SHL_I32, d, i); }
+    __device__ __forceinline__ void shr_i32(uint8_t d, uint8_t i) { emit_ir(IR_SHR_I32, d, i); }
+    __device__ __forceinline__ void sar_i32(uint8_t d, uint8_t i) { emit_ir(IR_SAR_I32, d, i); }
+    __device__ __forceinline__ void rol_i64(uint8_t d, uint8_t i) { emit_ir(IR_ROL_I64, d, i); }
+    __device__ __forceinline__ void ror_i64(uint8_t d, uint8_t i) { emit_ir(IR_ROR_I64, d, i); }
+    __device__ __forceinline__ void rol_i32(uint8_t d, uint8_t i) { emit_ir(IR_ROL_I32, d, i); }
+    __device__ __forceinline__ void ror_i32(uint8_t d, uint8_t i) { emit_ir(IR_ROR_I32, d, i); }
+    __device__ __forceinline__ void rol_cl64(uint8_t d) { emit_ir(IR_ROL_CL64, d); }
+    __device__ __forceinline__ void ror_cl64(uint8_t d) { emit_ir(IR_ROR_CL64, d); }
+    __device__ __forceinline__ void rol_cl32(uint8_t d) { emit_ir(IR_ROL_CL32, d); }
+    __device__ __forceinline__ void ror_cl32(uint8_t d) { emit_ir(IR_ROR_CL32, d); }
 
     __device__ __forceinline__ void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc, d); }
+    __device__ __forceinline__ void cmovcc64(uint8_t cc, uint8_t d, uint8_t s) { emit_ir(IR_CMOVCC64, d, s, 0, cc); }
+    __device__ __forceinline__ void cmovcc32(uint8_t cc, uint8_t d, uint8_t s) { emit_ir(IR_CMOVCC32, d, s, 0, cc); }
     __device__ __forceinline__ uint32_t jmp_rel32(int32_t = 0) { return emit_ir(IR_JMP, 0, 0, UINT32_MAX); }
     __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc, 0, UINT32_MAX); }
     __device__ __forceinline__ void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {

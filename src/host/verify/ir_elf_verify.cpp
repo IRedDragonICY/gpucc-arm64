@@ -136,6 +136,22 @@ const char* ir_opcode_name(uint8_t op) {
         case IR_LOCK_XADD_MR:      return "IR_LOCK_XADD_MR";
         case IR_LOCK_CMPXCHG_MR:   return "IR_LOCK_CMPXCHG_MR";
         case IR_LEA_TLS:           return "IR_LEA_TLS";
+        case IR_IMUL64:            return "IR_IMUL64";
+        case IR_IMUL_RRI32:        return "IR_IMUL_RRI32";
+        case IR_SHL_I32:           return "IR_SHL_I32";
+        case IR_SHR_I32:           return "IR_SHR_I32";
+        case IR_SAR_I32:           return "IR_SAR_I32";
+        case IR_ROL_I64:           return "IR_ROL_I64";
+        case IR_ROR_I64:           return "IR_ROR_I64";
+        case IR_ROL_I32:           return "IR_ROL_I32";
+        case IR_ROR_I32:           return "IR_ROR_I32";
+        case IR_ROL_CL64:          return "IR_ROL_CL64";
+        case IR_ROR_CL64:          return "IR_ROR_CL64";
+        case IR_ROL_CL32:          return "IR_ROL_CL32";
+        case IR_ROR_CL32:          return "IR_ROR_CL32";
+        case IR_CMOVCC64:          return "IR_CMOVCC64";
+        case IR_CMOVCC32:          return "IR_CMOVCC32";
+        case IR_LEA_SIB:           return "IR_LEA_SIB";
         default:                   return "IR_UNKNOWN";
     }
 }
@@ -207,10 +223,10 @@ bool verify_ir_function(
 
     for (uint32_t k = 0; k < meta.ir_len; k++) {
         const IrOp& op = ops[k];
-        if (op.op > IR_LEA_TLS) {
+        if (op.op > IR_LEA_SIB) {
             snprintf(buf, sizeof(buf),
                      "IR func '%s' op[%u]: invalid opcode %u (max=%u)",
-                     fn, k, (unsigned)op.op, (unsigned)IR_LEA_TLS);
+                     fn, k, (unsigned)op.op, (unsigned)IR_LEA_SIB);
             err_out = buf;
             return false;
         }
@@ -363,6 +379,27 @@ bool verify_ir_function(
                 }
                 break;
 
+            case IR_LEA_SIB: {
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 16u && op.r2 != 255u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_LEA_SIB invalid base reg r2=%u (expected < 16 or 255)",
+                             fn, k, (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                uint32_t idx = op.aux & 0xFFu;
+                uint32_t scale_shift = (op.aux >> 8) & 0xFFu;
+                if ((op.aux >> 16) != 0u || idx >= 16u || idx == RSP || scale_shift > 3u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_LEA_SIB invalid SIB aux=0x%x (idx=%u scale_shift=%u)",
+                             fn, k, (unsigned)op.aux, (unsigned)idx, (unsigned)scale_shift);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+            }
+
             // Single GP read-only
             case IR_PUSH:
             case IR_CMP_RI64:
@@ -370,6 +407,7 @@ bool verify_ir_function(
             case IR_IDIV64:
             case IR_DIV64:
             case IR_MUL64:
+            case IR_IMUL64:
             case IR_IDIV32:
             case IR_DIV32:
                 if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
@@ -401,20 +439,67 @@ bool verify_ir_function(
             case IR_SHL_CL32:
             case IR_SHR_CL32:
             case IR_SAR_CL32:
+            case IR_ROL_CL64:
+            case IR_ROR_CL64:
+            case IR_ROL_CL32:
+            case IR_ROR_CL32:
             case IR_BSWAP32:
             case IR_BSWAP64:
                 if (!check_gp_write(op.r1, "r1")) return false;
                 break;
 
-            // Immediate shifts: r1 = GP dst (written), r2 = shift immediate (< 64)
+            // 64-bit immediate shifts & rotates: r1 = GP dst (written), r2 = immediate (< 64)
             case IR_SHL_I64:
             case IR_SHR_I64:
             case IR_SAR_I64:
+            case IR_ROL_I64:
+            case IR_ROR_I64:
                 if (!check_gp_write(op.r1, "r1")) return false;
                 if (op.r2 >= 64u) {
                     snprintf(buf, sizeof(buf),
-                             "IR func '%s' op[%u]: %s invalid shift amount r2=%u (expected < 64)",
+                             "IR func '%s' op[%u]: %s invalid shift/rotate amount r2=%u (expected < 64)",
                              fn, k, ir_opcode_name(op.op), (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            // 32-bit immediate shifts & rotates: r1 = GP dst (written), r2 = immediate (< 32)
+            case IR_SHL_I32:
+            case IR_SHR_I32:
+            case IR_SAR_I32:
+            case IR_ROL_I32:
+            case IR_ROR_I32:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 32u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid shift/rotate amount r2=%u (expected < 32)",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_IMUL_RRI32:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                if ((int64_t)op.imm < (int64_t)INT32_MIN || (int64_t)op.imm > (int64_t)INT32_MAX) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_IMUL_RRI32 immediate %lld out of int32_t range",
+                             fn, k, (long long)(int64_t)op.imm);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_CMOVCC64:
+            case IR_CMOVCC32:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                if (op.aux >= 16u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid condition code aux=%u (expected < 16)",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
                     err_out = buf;
                     return false;
                 }

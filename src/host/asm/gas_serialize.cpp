@@ -309,6 +309,45 @@ void emit_ir_func_body(
                 append_asm_text(out, o.imm);
                 out.append("#NO_APP\n", 8);
                 break;
+            case IR_IMUL64: app_u1("imulq", reg64(o.r1)); break;
+            case IR_IMUL_RRI32:
+                out.append("\timull $", 8); app_i64(out, d32); out.append(", ", 2); out.append(reg32(o.r2));
+                out.append(", ", 2); out.append(reg32(o.r1)); out.push_back('\n');
+                break;
+            case IR_SHL_I32:  app_ri("shll", (int32_t)o.r2, reg32(o.r1)); break;
+            case IR_SHR_I32:  app_ri("shrl", (int32_t)o.r2, reg32(o.r1)); break;
+            case IR_SAR_I32:  app_ri("sarl", (int32_t)o.r2, reg32(o.r1)); break;
+            case IR_ROL_I64:  app_ri("rolq", (int32_t)o.r2, reg64(o.r1)); break;
+            case IR_ROR_I64:  app_ri("rorq", (int32_t)o.r2, reg64(o.r1)); break;
+            case IR_ROL_I32:  app_ri("roll", (int32_t)o.r2, reg32(o.r1)); break;
+            case IR_ROR_I32:  app_ri("rorl", (int32_t)o.r2, reg32(o.r1)); break;
+            case IR_ROL_CL64: app_rr("rolq", "%cl", reg64(o.r1)); break;
+            case IR_ROR_CL64: app_rr("rorq", "%cl", reg64(o.r1)); break;
+            case IR_ROL_CL32: app_rr("roll", "%cl", reg32(o.r1)); break;
+            case IR_ROR_CL32: app_rr("rorl", "%cl", reg32(o.r1)); break;
+            case IR_CMOVCC64:
+                out.append("\tcmov", 5); out.append(cc_name((uint8_t)o.aux)); out.append("q ", 2);
+                out.append(reg64(o.r2)); out.append(", ", 2); out.append(reg64(o.r1)); out.push_back('\n');
+                break;
+            case IR_CMOVCC32:
+                out.append("\tcmov", 5); out.append(cc_name((uint8_t)o.aux)); out.append("l ", 2);
+                out.append(reg32(o.r2)); out.append(", ", 2); out.append(reg32(o.r1)); out.push_back('\n');
+                break;
+            case IR_LEA_SIB: {
+                uint8_t idx = (uint8_t)(o.aux & 0xFFu);
+                uint8_t sc  = (uint8_t)(1u << ((o.aux >> 8) & 3u));
+                out.append("\tleaq ", 6);
+                if (o.r2 == 255u) {
+                    app_i64(out, d32);
+                    out.append("(, ", 3); out.append(reg64(idx)); out.append(", ", 2);
+                    out.push_back((char)('0' + sc)); out.append("), ", 3); out.append(reg64(o.r1)); out.push_back('\n');
+                } else {
+                    if (d32 != 0) app_i64(out, d32);
+                    out.push_back('('); out.append(reg64(o.r2)); out.append(", ", 2); out.append(reg64(idx)); out.append(", ", 2);
+                    out.push_back((char)('0' + sc)); out.append("), ", 3); out.append(reg64(o.r1)); out.push_back('\n');
+                }
+                break;
+            }
             default: break;
         }
     }

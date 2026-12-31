@@ -177,6 +177,30 @@ struct X64EncoderBase {
     GPUCC_HD void lea(uint8_t dst, uint8_t base, int32_t disp, uint32_t = 0) {
         rex(true, dst, 0, base); self().emit8(0x8D); emit_mem_disp(dst, base, disp);
     }
+    GPUCC_HD void lea_sib(uint8_t dst, uint8_t base, uint8_t idx, uint8_t scale_shift, int32_t disp) {
+        if (base == 255u) {
+            rex(true, dst, idx, 0);
+            self().emit8(0x8D);
+            modrm(0, dst, 4);
+            sib(scale_shift, idx, 5);
+            emit32((uint32_t)disp);
+        } else {
+            rex(true, dst, idx, base);
+            self().emit8(0x8D);
+            if (disp == 0 && (base & 7) != 5) {
+                modrm(0, dst, 4);
+                sib(scale_shift, idx, base);
+            } else if (disp >= -128 && disp <= 127) {
+                modrm(1, dst, 4);
+                sib(scale_shift, idx, base);
+                self().emit8((uint8_t)(int8_t)disp);
+            } else {
+                modrm(2, dst, 4);
+                sib(scale_shift, idx, base);
+                emit32((uint32_t)disp);
+            }
+        }
+    }
 
     // ---- Integer ALU (64-bit & 32-bit) ----
     GPUCC_HD void alu_rr64(uint8_t op, uint8_t dst, uint8_t src) { rex(true, src, 0, dst); self().emit8(op); modrm(3, src, dst); }
@@ -228,6 +252,11 @@ struct X64EncoderBase {
         if (imm >= -128 && imm <= 127) { self().emit8(0x6B); modrm(3, dst, src); self().emit8((uint8_t)(int8_t)imm); }
         else { self().emit8(0x69); modrm(3, dst, src); emit32((uint32_t)imm); }
     }
+    GPUCC_HD void imul_rri32(uint8_t dst, uint8_t src, int32_t imm) {
+        rex(false, dst, 0, src);
+        if (imm >= -128 && imm <= 127) { self().emit8(0x6B); modrm(3, dst, src); self().emit8((uint8_t)(int8_t)imm); }
+        else { self().emit8(0x69); modrm(3, dst, src); emit32((uint32_t)imm); }
+    }
 
     GPUCC_HD void cqo() { self().emit8(0x48); self().emit8(0x99); }
     GPUCC_HD void cdq() { self().emit8(0x99); }
@@ -235,6 +264,7 @@ struct X64EncoderBase {
     GPUCC_HD void u1_32(uint8_t ext, uint8_t r) { rex(false, 0, 0, r); self().emit8(0xF7); modrm(3, ext, r); }
     GPUCC_HD void idiv64(uint8_t r) { u1_64(7, r); }
     GPUCC_HD void div64(uint8_t r)  { u1_64(6, r); }
+    GPUCC_HD void imul64(uint8_t r) { u1_64(5, r); }
     GPUCC_HD void mul64(uint8_t r)  { u1_64(4, r); }
     GPUCC_HD void idiv32(uint8_t r) { u1_32(7, r); }
     GPUCC_HD void div32(uint8_t r)  { u1_32(6, r); }
@@ -243,7 +273,7 @@ struct X64EncoderBase {
     GPUCC_HD void neg32(uint8_t r)  { u1_32(3, r); }
     GPUCC_HD void not32(uint8_t r)  { u1_32(2, r); }
 
-    // Shifts
+    // Shifts & rotates
     GPUCC_HD void shift_cl64(uint8_t ext, uint8_t d) { rex(true, 0, 0, d); self().emit8(0xD3); modrm(3, ext, d); }
     GPUCC_HD void shift_cl32(uint8_t ext, uint8_t d) { rex(false, 0, 0, d); self().emit8(0xD3); modrm(3, ext, d); }
     GPUCC_HD void shift_i64(uint8_t ext, uint8_t d, uint8_t imm) { rex(true, 0, 0, d); self().emit8(0xC1); modrm(3, ext, d); self().emit8(imm); }
@@ -257,11 +287,30 @@ struct X64EncoderBase {
     GPUCC_HD void shl_i64(uint8_t d, uint8_t i) { shift_i64(4, d, i); }
     GPUCC_HD void shr_i64(uint8_t d, uint8_t i) { shift_i64(5, d, i); }
     GPUCC_HD void sar_i64(uint8_t d, uint8_t i) { shift_i64(7, d, i); }
+    GPUCC_HD void shl_i32(uint8_t d, uint8_t i) { shift_i32(4, d, i); }
+    GPUCC_HD void shr_i32(uint8_t d, uint8_t i) { shift_i32(5, d, i); }
+    GPUCC_HD void sar_i32(uint8_t d, uint8_t i) { shift_i32(7, d, i); }
+    GPUCC_HD void rol_i64(uint8_t d, uint8_t i) { shift_i64(0, d, i); }
+    GPUCC_HD void ror_i64(uint8_t d, uint8_t i) { shift_i64(1, d, i); }
+    GPUCC_HD void rol_i32(uint8_t d, uint8_t i) { shift_i32(0, d, i); }
+    GPUCC_HD void ror_i32(uint8_t d, uint8_t i) { shift_i32(1, d, i); }
+    GPUCC_HD void rol_cl64(uint8_t d) { shift_cl64(0, d); }
+    GPUCC_HD void ror_cl64(uint8_t d) { shift_cl64(1, d); }
+    GPUCC_HD void rol_cl32(uint8_t d) { shift_cl32(0, d); }
+    GPUCC_HD void ror_cl32(uint8_t d) { shift_cl32(1, d); }
 
     GPUCC_HD void setcc(uint8_t cc, uint8_t dst) {
         if (dst >= 4) rex_force(false, 0, 0, dst);
         self().emit8(0x0F); self().emit8((uint8_t)(0x90 + cc)); modrm(3, 0, dst);
         movzx_rr8(dst, dst);
+    }
+    GPUCC_HD void cmovcc64(uint8_t cc, uint8_t dst, uint8_t src) {
+        rex(true, dst, 0, src);
+        self().emit8(0x0F); self().emit8((uint8_t)(0x40 + (cc & 0x0Fu))); modrm(3, dst, src);
+    }
+    GPUCC_HD void cmovcc32(uint8_t cc, uint8_t dst, uint8_t src) {
+        rex(false, dst, 0, src);
+        self().emit8(0x0F); self().emit8((uint8_t)(0x40 + (cc & 0x0Fu))); modrm(3, dst, src);
     }
 
     GPUCC_HD void patch_branch(uint32_t disp_at, uint32_t target_pos) {

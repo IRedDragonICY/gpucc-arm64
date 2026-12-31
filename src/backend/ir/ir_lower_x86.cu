@@ -233,6 +233,25 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             }
             break;
         }
+        // Extended -O2/-O3 x86-64 ISA
+        case IR_IMUL64:     a.imul64(o.r1); break;
+        case IR_IMUL_RRI32: a.imul_rri32(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+        case IR_SHL_I32:    a.shl_i32(o.r1, o.r2); break;
+        case IR_SHR_I32:    a.shr_i32(o.r1, o.r2); break;
+        case IR_SAR_I32:    a.sar_i32(o.r1, o.r2); break;
+        case IR_ROL_I64:    a.rol_i64(o.r1, o.r2); break;
+        case IR_ROR_I64:    a.ror_i64(o.r1, o.r2); break;
+        case IR_ROL_I32:    a.rol_i32(o.r1, o.r2); break;
+        case IR_ROR_I32:    a.ror_i32(o.r1, o.r2); break;
+        case IR_ROL_CL64:   a.rol_cl64(o.r1); break;
+        case IR_ROR_CL64:   a.ror_cl64(o.r1); break;
+        case IR_ROL_CL32:   a.rol_cl32(o.r1); break;
+        case IR_ROR_CL32:   a.ror_cl32(o.r1); break;
+        case IR_CMOVCC64:   a.cmovcc64((uint8_t)o.aux, o.r1, o.r2); break;
+        case IR_CMOVCC32:   a.cmovcc32((uint8_t)o.aux, o.r1, o.r2); break;
+        case IR_LEA_SIB:
+            a.lea_sib(o.r1, o.r2, (uint8_t)(o.aux & 0xFFu), (uint8_t)((o.aux >> 8) & 0xFFu), (int32_t)(int64_t)o.imm);
+            break;
     }
 }
 
