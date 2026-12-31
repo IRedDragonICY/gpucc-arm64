@@ -1,6 +1,15 @@
 #pragma once
 #include "backend/shared/const_eval.cuh"
 
+namespace decl_attr_hash {
+static constexpr uint64_t H_NOINLINE    = fnv1a_cstr("noinline");
+static constexpr uint64_t H_PNOINLINE   = fnv1a_cstr("__noinline__");
+static constexpr uint64_t H_NOIPA       = fnv1a_cstr("noipa");
+static constexpr uint64_t H_PNOIPA      = fnv1a_cstr("__noipa__");
+static constexpr uint64_t H_ALWAYS_INL  = fnv1a_cstr("always_inline");
+static constexpr uint64_t H_PALWAYS_INL = fnv1a_cstr("__always_inline__");
+} // namespace decl_attr_hash
+
 // ============================================================
 // C23 / GNU `[[ ... ]]` Attribute Helpers (complements skip_gnu_attrs)
 // ============================================================
@@ -29,6 +38,8 @@ __device__ inline void skip_c23_attrs_only(
                     flags |= SF_USED;
                 } else if (h == H_WEAK || h == H_PWEAK) {
                     flags |= SF_WEAK;
+                } else if (h == H_ALWAYS_INL || h == H_PALWAYS_INL) {
+                    flags |= SF_INLINE;
                 } else if (attr && (h == H_TRANSP_UNION || h == H_PTRANSP_UNION)) {
                     attr->is_transparent_union = 1;
                 } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
@@ -279,6 +290,121 @@ __device__ __forceinline__ void apply_func_proto_flags(uint8_t& sym_flags, uint8
     } else if (!(sym_flags & SYMF_HAS_PROTO)) {
         sym_flags |= SYMF_KR_EMPTY;
     }
+}
+
+// Scan leading/mid-specifier, declarator, and trailing GNU `__attribute__((...))` / C23 `[[...]]` / `inline`
+// tokens on a function declaration/definition `[start_p, decl_s)` (shared specifiers) + `[decl_s, end_p)`,
+// skipping inline `{...}` aggregate definitions and the function's own `(params)` list.
+__device__ inline uint8_t scan_func_inline_attrs_dev(
+    const TokenStreamSoA& ts, uint32_t start_p, uint32_t decl_s, uint32_t end_p, uint32_t name_tok)
+{
+    using namespace decl_attr_hash;
+    const uint8_t*  kinds = ts.d_kind;
+    const uint64_t* tvals = ts.d_val;
+
+    // Locate the function's own parameter list `[param_lp, param_rp]` so parameter attributes are skipped
+    uint32_t param_lp = UINT32_MAX;
+    uint32_t param_rp = UINT32_MAX;
+    if (name_tok != UINT32_MAX && name_tok + 1u < end_p) {
+        uint32_t p = name_tok + 1u;
+        while (p < end_p && __ldg(kinds + p) == TK_RPAREN) p++;
+        if (p < end_p && __ldg(kinds + p) == TK_LPAREN) {
+            param_lp = p;
+            int pd = 1;
+            uint32_t q = p + 1u;
+            while (q < end_p && pd > 0) {
+                uint8_t qk = __ldg(kinds + q);
+                if (qk == TK_LPAREN) pd++;
+                else if (qk == TK_RPAREN) pd--;
+                if (pd == 0) { param_rp = q; break; }
+                q++;
+            }
+            if (param_rp == UINT32_MAX) param_rp = end_p;
+        }
+    }
+
+    uint8_t out_sf = 0u;
+    auto scan_attr_ident = [&](uint64_t h) {
+        if (h == H_NOINLINE || h == H_PNOINLINE || h == H_NOIPA || h == H_PNOIPA) {
+            out_sf |= SYMF_NOINLINE;
+        } else if (h == H_ALWAYS_INL || h == H_PALWAYS_INL) {
+            out_sf |= SYMF_INLINE;
+        }
+    };
+
+    uint32_t p = start_p;
+    while (p < end_p) {
+        if (p == param_lp) {
+            p = (param_rp < end_p) ? (param_rp + 1u) : end_p;
+            continue;
+        }
+        uint8_t k = __ldg(kinds + p);
+        // In multi-declarator statements (`int f(void) __attribute__((noinline)), g(void);`),
+        // stop scanning `[start_p, decl_s)` as soon as the first declarator's `IDENT (` / `,` / `=` begins!
+        if (p < decl_s) {
+            if (k == TK_COMMA || k == TK_ASSIGN ||
+                (k == TK_IDENT && p + 1u < decl_s && __ldg(kinds + p + 1u) == TK_LPAREN)) {
+                p = decl_s;
+                continue;
+            }
+        }
+        if (k == TK_LBRACE) {
+            uint32_t rb = (ts.d_match && ts.d_match[p] != UINT32_MAX && ts.d_match[p] < end_p)
+                          ? ts.d_match[p] : UINT32_MAX;
+            if (rb != UINT32_MAX) { p = rb + 1u; continue; }
+            int bd = 1;
+            p++;
+            while (p < end_p && bd > 0) {
+                uint8_t bk = __ldg(kinds + p);
+                if (bk == TK_LBRACE) bd++;
+                else if (bk == TK_RBRACE) bd--;
+                p++;
+            }
+            continue;
+        }
+        if (k == TK_INLINE) {
+            out_sf |= SYMF_INLINE;
+            p++;
+            continue;
+        }
+        if (k == TK_ATTRIBUTE) {
+            p++;
+            if (p < end_p && __ldg(kinds + p) == TK_LPAREN) {
+                uint32_t as = p, ae = p + 1u;
+                int pd = 1;
+                while (ae < end_p && pd > 0) {
+                    uint8_t ck = __ldg(kinds + ae);
+                    if (ck == TK_LPAREN) pd++;
+                    else if (ck == TK_RPAREN) pd--;
+                    ae++;
+                }
+                for (uint32_t i = as; i < ae; i++) {
+                    if (__ldg(kinds + i) == TK_IDENT) scan_attr_ident(__ldg(tvals + i));
+                }
+                p = ae;
+                continue;
+            }
+            continue;
+        }
+        if (k == TK_LBRACK && p + 1u < end_p && __ldg(kinds + p + 1u) == TK_LBRACK) {
+            uint32_t as = p + 2u, ae = p + 1u;
+            int brd = 1;
+            while (ae < end_p && brd > 0) {
+                uint8_t ck = __ldg(kinds + ae);
+                if (ck == TK_LBRACK) brd++;
+                else if (ck == TK_RBRACK) brd--;
+                ae++;
+            }
+            if (ae < end_p && __ldg(kinds + ae) == TK_RBRACK) ae++;
+            for (uint32_t i = as; i < ae; i++) {
+                if (__ldg(kinds + i) == TK_IDENT) scan_attr_ident(__ldg(tvals + i));
+            }
+            p = ae;
+            continue;
+        }
+        p++;
+    }
+    return out_sf;
 }
 
 // C99/C11/C17 §6.9.1p5 vs C23/GNU17 unnamed parameter check on function definitions

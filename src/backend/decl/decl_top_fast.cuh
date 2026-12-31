@@ -424,6 +424,10 @@ __device__ __forceinline__ WarpFuncScanResult warp_scan_func_decl(
                 qflags |= SF_USED;
             if (__ballot_sync(0xFFFFFFFFu, ah == H_WEAK || ah == H_PWEAK) != 0u)
                 qflags |= SF_WEAK;
+            if (__ballot_sync(0xFFFFFFFFu, ah == H_NOINLINE || ah == H_PNOINLINE || ah == H_NOIPA || ah == H_PNOIPA) != 0u)
+                qflags |= (1u << 14); // QF_ATTR_NOINLINE
+            if (__ballot_sync(0xFFFFFFFFu, ah == H_ALWAYS_INL || ah == H_PALWAYS_INL) != 0u)
+                qflags |= (1u << 15); // QF_ATTR_ALWAYS_INL
         }
 
         if (end_mask != 0u) {
@@ -438,9 +442,22 @@ __device__ __forceinline__ WarpFuncScanResult warp_scan_func_decl(
                    !(end_kind == 2 && saw_section);
     return { matched, end_kind, qflags, fn_name_tok, end_tok };
 }
-static constexpr uint8_t SYMF_GNU_EXT_INLINE = 1u << 2; // internal: GNU `extern inline` def
-static constexpr uint8_t SYMF_CTOR_PEND      = 1u << 6; // internal: prototype had __attribute__((constructor))
-static constexpr uint8_t SYMF_DTOR_PEND      = 1u << 7; // internal: prototype had __attribute__((destructor))
+static constexpr uint8_t  SYMF_GNU_EXT_INLINE = 1u << 2; // internal: GNU `extern inline` def
+static constexpr uint16_t QF_ATTR_NOINLINE    = 1u << 14;
+static constexpr uint16_t QF_ATTR_ALWAYS_INL  = 1u << 15;
+// Stored in SymRec::pad_sym[0] so SymRec::sym_flags bits 6..7 stay dedicated to SYMF_NOINLINE / SYMF_INLINE!
+static constexpr uint8_t  PENDF_CTOR          = 1u << 0; // internal: prototype had __attribute__((constructor))
+static constexpr uint8_t  PENDF_DTOR          = 1u << 1; // internal: prototype had __attribute__((destructor))
+
+__device__ __forceinline__ uint8_t compute_fast_func_inl_flags(
+    const TokenStreamSoA& ts, uint16_t qf, uint32_t start_p, uint32_t end_p, uint32_t ntok)
+{
+    uint8_t sf = (qf & SF_INLINE) ? SYMF_INLINE : 0u;
+    if ((qf & (QF_ATTR_NOINLINE | QF_ATTR_ALWAYS_INL)) != 0u) {
+        sf |= scan_func_inline_attrs_dev(ts, start_p, start_p, end_p, ntok);
+    }
+    return sf;
+}
 
 __device__ __noinline__ void scan_ctor_dtor_attrs_dev(
     const TokenStreamSoA& ts, uint32_t start_p, uint32_t end_p,
@@ -556,10 +573,10 @@ __device__ __forceinline__ void handle_func_ctor_dtor_dev(
     uint32_t start_p, uint32_t end_p, uint16_t flags, bool is_def, FuncJob* fj_ptr = nullptr)
 {
     if (fn_sid >= env.max_syms) return;
-    uint8_t pend = env.syms[fn_sid].sym_flags & (SYMF_CTOR_PEND | SYMF_DTOR_PEND);
+    uint8_t pend = env.syms[fn_sid].pad_sym[0] & (PENDF_CTOR | PENDF_DTOR);
     if (!(flags & SF_USED) && !(is_def && pend)) return;
-    bool has_ctor = (is_def && (pend & SYMF_CTOR_PEND) != 0u);
-    bool has_dtor = (is_def && (pend & SYMF_DTOR_PEND) != 0u);
+    bool has_ctor = (is_def && (pend & PENDF_CTOR) != 0u);
+    bool has_dtor = (is_def && (pend & PENDF_DTOR) != 0u);
     int32_t ctor_prio = -1, dtor_prio = -1;
     if (flags & SF_USED) {
         bool sc = false, sd = false;
@@ -570,10 +587,10 @@ __device__ __forceinline__ void handle_func_ctor_dtor_dev(
     }
     if (!has_ctor && !has_dtor) return;
     if (!is_def) {
-        if (has_ctor) env.syms[fn_sid].sym_flags |= SYMF_CTOR_PEND;
-        if (has_dtor) env.syms[fn_sid].sym_flags |= SYMF_DTOR_PEND;
+        if (has_ctor) env.syms[fn_sid].pad_sym[0] |= PENDF_CTOR;
+        if (has_dtor) env.syms[fn_sid].pad_sym[0] |= PENDF_DTOR;
     } else {
-        env.syms[fn_sid].sym_flags &= (uint8_t)~(SYMF_CTOR_PEND | SYMF_DTOR_PEND);
+        env.syms[fn_sid].pad_sym[0] &= (uint8_t)~(PENDF_CTOR | PENDF_DTOR);
         if (fj_ptr) fj_ptr->func_flags = (fj_ptr->func_flags | 32u) & ~(1u | 128u);
         if (has_ctor) emit_ctor_dtor_array_entry_dev(ts, env, fn_sid, false, ctor_prio);
         if (has_dtor) emit_ctor_dtor_array_entry_dev(ts, env, fn_sid, true,  dtor_prio);
@@ -751,6 +768,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 uint16_t qf = (uint16_t)(m & 0xFFFFu);
                 int32_t  s  = tu_find_sym(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l);
                 if (ek == 1) {
+                    uint8_t inl_sf = compute_fast_func_inl_flags(ts, qf, ws.fb_start[i], ws.fb_end[i] + 1u, nt);
                     if (s >= 0) {
                         if (env.diags) {
                             uint8_t new_pf = 0u;
@@ -765,6 +783,7 @@ __device__ inline void warp_flush_func_batch_inline(
                         }
                         if (env.syms[s].kind == SYM_FUNC && (qf & SF_WEAK)) env.syms[s].is_weak = 1;
                         if (env.syms[s].kind == SYM_FUNC) {
+                            env.syms[s].sym_flags |= inl_sf;
                             handle_func_ctor_dtor_dev(ts, env, (uint32_t)s, ws.fb_start[i], ws.fb_end[i] + 1u, qf, false);
                         }
                     } else {
@@ -780,7 +799,7 @@ __device__ inline void warp_flush_func_batch_inline(
                             sr.linkage = (qf & SF_STATIC) ? LINK_STATIC : LINK_EXTERN;
                             sr.section = SEC_UNDEF; sr.is_defined = 0;
                             sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
-                            sr.sym_flags = fast_classify_func_proto_flags(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, nt);
+                            sr.sym_flags = (uint8_t)(fast_classify_func_proto_flags(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, nt) | inl_sf);
                             sr.val = (int64_t)didx;
                             int32_t ns = tu_add_sym(env, env.sym_hash, sr);
                             if (ns >= 0) {
@@ -803,7 +822,9 @@ __device__ inline void warp_flush_func_batch_inline(
                         continue;
                     }
                     if (be > bs && (s < 0 || env.syms[s].kind == SYM_FUNC)) {
-                        bool is_gnu_ext_inl = ((qf & SF_EXTERN) != 0) && ((qf & SF_INLINE) != 0);
+                        uint8_t inl_sf = compute_fast_func_inl_flags(ts, qf, ws.fb_start[i], bs, nt);
+                        bool has_inl_kw = ((qf & SF_INLINE) != 0) || ((inl_sf & SYMF_INLINE) != 0 && (qf & QF_ATTR_ALWAYS_INL) == 0);
+                        bool is_gnu_ext_inl = ((qf & SF_EXTERN) != 0) && has_inl_kw;
                         uint8_t link = ((qf & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                         if (s >= 0 && env.syms[s].is_defined && env.diags &&
                             !(env.syms[s].sym_flags & SYMF_GNU_EXT_INLINE) &&
@@ -827,7 +848,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC; sr.linkage = link;
                                 sr.section = SEC_TEXT; sr.is_defined = 1;
                                 sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
-                                sr.sym_flags = fast_classify_func_proto_flags(ts, env, ws.fb_start[i], bs, nt);
+                                sr.sym_flags = (uint8_t)(fast_classify_func_proto_flags(ts, env, ws.fb_start[i], bs, nt) | inl_sf);
                                 if (is_gnu_ext_inl) sr.sym_flags |= SYMF_GNU_EXT_INLINE;
                                 sr.val = (int64_t)didx;
                                 s = tu_add_sym(env, env.sym_hash, sr);
@@ -853,6 +874,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 }
                                 env.syms[s].linkage = link;
                                 env.syms[s].section = SEC_TEXT; env.syms[s].is_defined = 1;
+                                env.syms[s].sym_flags |= inl_sf;
                                 if (is_gnu_ext_inl) env.syms[s].sym_flags |= SYMF_GNU_EXT_INLINE;
                                 else env.syms[s].sym_flags &= (uint8_t)~SYMF_GNU_EXT_INLINE;
                                 if (qf & SF_WEAK) env.syms[s].is_weak = 1;
@@ -869,10 +891,11 @@ __device__ inline void warp_flush_func_batch_inline(
                                     resolved_now = true;
                                 }
                                 uint32_t tlen = be - bs + 1u;
-                                bool is_si = (((qf & SF_STATIC) || is_gnu_ext_inl) && (qf & SF_INLINE) && !(qf & SF_USED));
-                                bool is_sc = (((qf & SF_STATIC) || is_gnu_ext_inl) && !(qf & SF_USED));
+                                bool has_noinl = (env.syms[s].sym_flags & SYMF_NOINLINE) != 0u;
+                                bool is_si = !has_noinl && (((qf & SF_STATIC) || is_gnu_ext_inl) && ((qf & SF_INLINE) || (env.syms[s].sym_flags & SYMF_INLINE)) && !(qf & SF_USED));
+                                bool is_sc = !has_noinl && (((qf & SF_STATIC) || is_gnu_ext_inl) && !(qf & SF_USED));
                                 uint32_t jlim = (is_si && max_jobs_per_tu > 512u) ? (max_jobs_per_tu - 512u) : max_jobs_per_tu;
-                                if (!(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
+                                if (!has_noinl && !(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
                                     env.syms[s].is_inline_asm = 3;
                                 }
                                 uint32_t jslot = UINT32_MAX;
@@ -904,18 +927,25 @@ __device__ inline void warp_flush_func_batch_inline(
 
     // FAST PATH (99%+ of batches!): All n lanes have distinct symbol names!
     // 1. Existing prototypes: skip in O(1) when diags disabled, or enqueue check-only stub (skip=2) for 82-SM parallel redecl check!
+    uint8_t my_inl_sf = active
+        ? compute_fast_func_inl_flags(ts, qflags, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok)
+        : 0u;
     if (active && end_kind == 1 && sid >= 0) {
         if (qflags & SF_WEAK) env.syms[sid].is_weak = 1;
+        env.syms[sid].sym_flags |= my_inl_sf;
     }
     uint32_t ctor_cand_mask = __ballot_sync(
         0xFFFFFFFFu,
         active && (((qflags & SF_USED) != 0) ||
-                   (sid >= 0 && (env.syms[sid].sym_flags & (SYMF_CTOR_PEND | SYMF_DTOR_PEND)) != 0u)));
+                   (sid >= 0 && (env.syms[sid].pad_sym[0] & (PENDF_CTOR | PENDF_DTOR)) != 0u)));
     bool need_def  = active && ((end_kind == 1 && (sid < 0 || env.diags != nullptr)) || (end_kind == 2 && body_e > end_tok));
     bool need_nsym = need_def && (sid < 0);
     bool is_gnu_ext_inl = ((qflags & SF_EXTERN) != 0) && ((qflags & SF_INLINE) != 0);
-    bool is_si = (((qflags & SF_STATIC) || is_gnu_ext_inl) && (qflags & SF_INLINE) && !(qflags & SF_USED));
-    bool is_sc = (((qflags & SF_STATIC) || is_gnu_ext_inl) && !(qflags & SF_USED));
+    uint8_t prev_sf = (active && sid >= 0) ? env.syms[sid].sym_flags : 0u;
+    uint8_t eff_sf  = (uint8_t)(prev_sf | my_inl_sf);
+    bool has_noinl  = (eff_sf & SYMF_NOINLINE) != 0u;
+    bool is_si = !has_noinl && (((qflags & SF_STATIC) || is_gnu_ext_inl) && ((qflags & SF_INLINE) || (eff_sf & SYMF_INLINE)) && !(qflags & SF_USED));
+    bool is_sc = !has_noinl && (((qflags & SF_STATIC) || is_gnu_ext_inl) && !(qflags & SF_USED));
 
     uint32_t def_mask  = __ballot_sync(0xFFFFFFFFu, need_def);
     uint32_t below     = (1u << lane) - 1u;
@@ -993,7 +1023,8 @@ __device__ inline void warp_flush_func_batch_inline(
                 dst.section    = (end_kind == 1) ? SEC_UNDEF : SEC_TEXT;
                 dst.is_defined = (end_kind == 2) ? 1 : 0;
                 dst.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
-                dst.sym_flags  = fast_classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok);
+                dst.pad_sym[0] = 0u;
+                dst.sym_flags  = (uint8_t)(fast_classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok) | my_inl_sf);
                 if (end_kind == 2 && is_gnu_ext_inl) dst.sym_flags |= SYMF_GNU_EXT_INLINE;
                 dst.val        = (int64_t)didx;
             } else {
@@ -1007,6 +1038,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 dst.section    = SEC_TEXT;
                 dst.is_defined = 1;
                 apply_func_proto_flags(dst.sym_flags, classify_func_proto_flags(ts, env, start_p, end_tok, ntok));
+                dst.sym_flags |= my_inl_sf;
                 if (is_gnu_ext_inl) dst.sym_flags |= SYMF_GNU_EXT_INLINE;
                 else dst.sym_flags &= (uint8_t)~SYMF_GNU_EXT_INLINE;
                 if (qflags & SF_WEAK) dst.is_weak = 1;
@@ -1014,7 +1046,7 @@ __device__ inline void warp_flush_func_batch_inline(
             }
             if (end_kind == 2) {
                 uint32_t tlen = body_e - end_tok + 1u;
-                if (!(qflags & SF_WEAK) && tlen == 2u &&
+                if (!has_noinl && !(qflags & SF_WEAK) && tlen == 2u &&
                     __ldg(ts.d_kind + end_tok) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE) {
                     dst.is_inline_asm = 3;
                 }

@@ -162,6 +162,8 @@ enum SymExtraFlags : uint8_t {
     SYMF_TLS       = 1u << 3, // _Thread_local / thread_local / __thread
     SYMF_CONSTEXPR = 1u << 4, // C23 constexpr object
     SYMF_ATOMIC    = 1u << 5, // C11 _Atomic object or typedef
+    SYMF_NOINLINE  = 1u << 6, // __attribute__((noinline)) / [[gnu::noinline]]
+    SYMF_INLINE    = 1u << 7, // inline / __inline__ / __attribute__((always_inline))
 };
 
 struct SymRec {

@@ -1209,6 +1209,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     uint32_t decl_tid = parse_declarator(cur, env, ws.st_base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
                     uint32_t decl_end_p = cur.pos;
                     skip_all_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+                    uint32_t attr_end_p = cur.pos;
                     uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 
                     // K&R old-style function parameter declarations before '{'
@@ -1321,6 +1322,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.types[decl_tid].align = dalign;
                             }
                             uint8_t new_pf = classify_func_proto_flags(ts, env, ws.st_start_pos, decl_end_p, name_tok);
+                            uint8_t inl_sf = (uint8_t)(((dflags & SF_INLINE) ? SYMF_INLINE : 0u) |
+                                                       scan_func_inline_attrs_dev(ts, ws.st_start_pos, decl_s, attr_end_p, name_tok));
                             bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                             uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                             uint8_t fsec = (dattr.sec_len > 0)
@@ -1334,7 +1337,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
                                 sr.section = fsec; sr.is_defined = 1;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
-                                sr.sym_flags = new_pf;
+                                sr.sym_flags = (uint8_t)(new_pf | inl_sf);
                                 if (is_gnu_ext_inl) sr.sym_flags |= SYMF_GNU_EXT_INLINE;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 sid = tu_add_sym(env, env.sym_hash, sr);
@@ -1367,6 +1370,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     env.syms[sid].section = fsec;
                                     env.syms[sid].is_defined = 1;
                                     apply_func_proto_flags(env.syms[sid].sym_flags, new_pf);
+                                    env.syms[sid].sym_flags |= inl_sf;
                                     if (is_gnu_ext_inl) env.syms[sid].sym_flags |= SYMF_GNU_EXT_INLINE;
                                     else env.syms[sid].sym_flags &= (uint8_t)~SYMF_GNU_EXT_INLINE;
                                     if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
@@ -1383,10 +1387,11 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             } else cur.pos = body_e + 1;
                             if (sid >= 0 && !is_redef_err) {
                                 uint32_t tlen = body_e - body_s + 1;
-                                bool is_si = (((dflags & SF_STATIC) || is_gnu_ext_inl) && (dflags & SF_INLINE) && !(dflags & SF_USED));
-                                bool is_static_cand = (((dflags & SF_STATIC) || is_gnu_ext_inl) && !(dflags & SF_USED));
+                                bool has_noinl = (env.syms[sid].sym_flags & SYMF_NOINLINE) != 0u;
+                                bool is_si = !has_noinl && (((dflags & SF_STATIC) || is_gnu_ext_inl) && ((dflags & SF_INLINE) || (env.syms[sid].sym_flags & SYMF_INLINE)) && !(dflags & SF_USED));
+                                bool is_static_cand = !has_noinl && (((dflags & SF_STATIC) || is_gnu_ext_inl) && !(dflags & SF_USED));
                                 uint32_t job_cap_lim = (is_si && max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : max_jobs_per_tu;
-                                bool is_empty_stub = (!(dflags & SF_WEAK) && tlen == 2 &&
+                                bool is_empty_stub = (!has_noinl && !(dflags & SF_WEAK) && tlen == 2 &&
                                                       __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
                                 if (is_empty_stub) env.syms[sid].is_inline_asm = 3;
                                 if (n_jobs < job_cap_lim) {
@@ -1422,6 +1427,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.types[decl_tid].align = dalign;
                             }
                             uint8_t new_pf = classify_func_proto_flags(ts, env, ws.st_start_pos, decl_end_p, name_tok);
+                            uint8_t inl_sf = (uint8_t)(((dflags & SF_INLINE) ? SYMF_INLINE : 0u) |
+                                                       scan_func_inline_attrs_dev(ts, ws.st_start_pos, decl_s, attr_end_p, name_tok));
                             int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
                             if (sid < 0) {
                                 SymRec sr{};
@@ -1430,7 +1437,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
                                 sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
-                                sr.sym_flags = new_pf;
+                                sr.sym_flags = (uint8_t)(new_pf | inl_sf);
                                 sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -1439,6 +1446,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     handle_func_ctor_dtor_dev(ts, env, (uint32_t)nsid, ws.st_start_pos, decl_end_p, dflags, false);
                                 }
                             } else {
+                                env.syms[sid].sym_flags |= inl_sf;
                                 handle_func_ctor_dtor_dev(ts, env, (uint32_t)sid, ws.st_start_pos, decl_end_p, dflags, false);
                                 if (env.diags) {
                                     if (check_func_redecl_compat_dev(ts, env, (uint32_t)sid, decl_tid, new_pf, false, no, nl, deferred_arr)) {
