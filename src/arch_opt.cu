@@ -2049,6 +2049,153 @@ __global__ void k_arch_d_cleanup_ir(
         }
     }
 
+    // Pass A0b: Non-leaf whole-function `rsp` alignment parity proof + call-wrapper elimination
+    if (!leaf_rsp_clean) {
+        bool func_rsp_clean = true;
+        for (uint32_t i = 3u; i < n; i++) {
+            const IrOp& o = ops[i];
+            uint8_t op = o.op;
+            if (op == IR_NOP || op == IR_LEAVE || op == IR_RET ||
+                op == IR_CALL_SYM || op == IR_CALL_R64 || op == IR_PUSH || op == IR_POP)
+                continue;
+            if (op == IR_INLINE_ASM || op == IR_RAW_BYTES || op == IR_PROLOGUE_SUB_RSP) {
+                func_rsp_clean = false; break;
+            }
+            if ((op_touched_gprs(o) & (1u << RSP)) != 0u) {
+                bool is_ok =
+                    (op == IR_MOV_RR64 && (o.r1 & 15u) == R11 && (o.r2 & 15u) == RSP) ||
+                    (op == IR_SUB_RI64 && (o.r1 & 15u) == RSP && (o.imm & 7ULL) == 0ULL && o.imm != 0ULL) ||
+                    (op == IR_ADD_RI64 && (o.r1 & 15u) == RSP && (o.imm & 7ULL) == 0ULL && o.imm != 0ULL) ||
+                    (op == IR_AND_RI64 && (o.r1 & 15u) == RSP && o.imm == 0xFFFFFFFFFFFFFFF0ULL) ||
+                    (is_rbp_mem_store(op) && (o.r1 & 15u) == RSP && (int32_t)(int64_t)o.imm >= 0) ||
+                    (is_rbp_mem_load_or_lea(op) && op != IR_LEA && (o.r2 & 15u) == RSP &&
+                     ((op == IR_MOVSD_XM || op == IR_MOVSS_XM) || (o.r1 & 15u) != RSP) && (int32_t)(int64_t)o.imm >= 0) ||
+                    (op == IR_MOV_RM64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == RSP && o.imm == 0ULL);
+                if (!is_ok) { func_rsp_clean = false; break; }
+            }
+        }
+        if (func_rsp_clean) {
+            for (uint32_t i = 0u; i < n; i++) ops[i].flags &= 0x31u;
+            bool parity_ok = true;
+            bool converged = false;
+            for (int piter = 0; piter < 16 && parity_ok; piter++) {
+                bool changed = false;
+                int8_t par = 0;
+                for (uint32_t i = 3u; i < n; i++) {
+                    if (is_tgt(i)) {
+                        if (ops[i].flags & 0x40u) {
+                            int8_t tp = (int8_t)((ops[i].flags >> 7) & 1u);
+                            if (par == -1) par = tp;
+                            else if (par != tp) { parity_ok = false; break; }
+                        } else if (par != -1) {
+                            ops[i].flags |= (uint8_t)(0x40u | ((uint8_t)(par & 1) << 7));
+                            changed = true;
+                        }
+                    }
+                    if (par == -1) continue;
+                    const IrOp& o = ops[i];
+                    uint8_t op = o.op;
+                    if (op == IR_NOP) continue;
+                    if (op == IR_PUSH || op == IR_POP) { par ^= 1; continue; }
+                    if ((op == IR_SUB_RI64 || op == IR_ADD_RI64) && (o.r1 & 15u) == RSP) {
+                        if ((o.imm & 15ULL) == 8ULL) par ^= 1;
+                        continue;
+                    }
+                    if (op == IR_RET || op == IR_LEAVE) { par = -1; continue; }
+                    if (op == IR_JMP || op == IR_JCC) {
+                        uint32_t tgt = (uint32_t)o.imm;
+                        if (tgt < n) {
+                            if (ops[tgt].flags & 0x40u) {
+                                int8_t tp = (int8_t)((ops[tgt].flags >> 7) & 1u);
+                                if (tp != par) { parity_ok = false; break; }
+                            } else {
+                                ops[tgt].flags |= (uint8_t)(0x40u | ((uint8_t)(par & 1) << 7));
+                                changed = true;
+                            }
+                        }
+                        if (op == IR_JMP) par = -1;
+                    }
+                }
+                if (!changed) { converged = true; break; }
+            }
+            if (parity_ok && converged) {
+                bool stripped_any = false;
+                int8_t par = 0;
+                for (uint32_t i = 3u; i < n; i++) {
+                    if (is_tgt(i)) {
+                        if (ops[i].flags & 0x40u) par = (int8_t)((ops[i].flags >> 7) & 1u);
+                        else par = -1;
+                    }
+                    if (par == -1) continue;
+                    uint8_t op = ops[i].op;
+                    if (op == IR_NOP) continue;
+                    if (op == IR_PUSH || op == IR_POP) { par ^= 1; continue; }
+                    if ((op == IR_SUB_RI64 || op == IR_ADD_RI64) && (ops[i].r1 & 15u) == RSP) {
+                        if ((ops[i].imm & 15ULL) == 8ULL) par ^= 1;
+                        continue;
+                    }
+                    if (op == IR_RET || op == IR_LEAVE || op == IR_JMP) { par = -1; continue; }
+                    if (par == 0 && i + 5u < n &&
+                        ops[i].op == IR_MOV_RR64 && (ops[i].r1 & 15u) == R11 && (ops[i].r2 & 15u) == RSP &&
+                        ops[i + 1u].op == IR_SUB_RI64 && (ops[i + 1u].r1 & 15u) == RSP && ops[i + 1u].imm == 16ULL &&
+                        ops[i + 2u].op == IR_AND_RI64 && (ops[i + 2u].r1 & 15u) == RSP && ops[i + 2u].imm == 0xFFFFFFFFFFFFFFF0ULL &&
+                        ops[i + 3u].op == IR_MOV_MR64 && (ops[i + 3u].r1 & 15u) == RSP && (ops[i + 3u].r2 & 15u) == R11 && ops[i + 3u].imm == 0ULL &&
+                        !is_tgt(i + 1u) && !is_tgt(i + 2u) && !is_tgt(i + 3u)) {
+                        uint32_t hi = (i + 128u < n) ? (i + 128u) : n;
+                        int64_t stk_adj = 0;
+                        bool r11_redef = false;
+                        for (uint32_t m = i + 4u; m < hi; m++) {
+                            if (is_tgt(m)) break;
+                            const IrOp& mo = ops[m];
+                            uint8_t mop = mo.op;
+                            if (mop == IR_NOP) continue;
+                            if (mop == IR_MOV_RM64 && (mo.r1 & 15u) == RSP && (mo.r2 & 15u) == RSP && mo.imm == 0ULL) {
+                                if (stk_adj == 0) {
+                                    ops[i].op = IR_NOP;
+                                    ops[i + 1u].op = IR_NOP;
+                                    ops[i + 2u].op = IR_NOP;
+                                    ops[i + 3u].op = IR_NOP;
+                                    ops[m].op = IR_NOP;
+                                    stripped_any = true;
+                                    i = m;
+                                }
+                                break;
+                            }
+                            if (mop == IR_JMP || mop == IR_JCC || mop == IR_RET || mop == IR_LEAVE ||
+                                mop == IR_PUSH || mop == IR_POP || mop == IR_INLINE_ASM || mop == IR_RAW_BYTES ||
+                                mop == IR_PROLOGUE_SUB_RSP || (mo.flags & 0x30u) != 0u) break;
+                            if (mop == IR_CALL_SYM || mop == IR_CALL_R64) {
+                                if (mop == IR_CALL_R64 && (mo.r1 & 15u) == R11 && !r11_redef) break;
+                                r11_redef = true;
+                                continue;
+                            }
+                            if (!r11_redef && (op_read_gprs_exact(mo) & (1u << R11)) != 0u) break;
+                            if (op_written_gprs(mo) & (1u << R11)) r11_redef = true;
+                            if (mop == IR_SUB_RI64 && (mo.r1 & 15u) == RSP && (mo.imm & 15ULL) == 0ULL) {
+                                stk_adj += (int64_t)mo.imm;
+                                continue;
+                            }
+                            if (mop == IR_ADD_RI64 && (mo.r1 & 15u) == RSP && (mo.imm & 15ULL) == 0ULL) {
+                                stk_adj -= (int64_t)mo.imm;
+                                if (stk_adj < 0) break;
+                                continue;
+                            }
+                            if (mop == IR_MOV_MR64 && (mo.r1 & 15u) == RSP && (int32_t)(int64_t)mo.imm >= 0) {
+                                if (stk_adj <= 0 || (int64_t)(int32_t)(int64_t)mo.imm + 8 > stk_adj) break;
+                                continue;
+                            }
+                            if ((op_touched_gprs(mo) & (1u << RSP)) != 0u) break;
+                        }
+                    }
+                }
+                if (stripped_any) {
+                    ops[2].imm = (ops[2].imm + 15ULL) & ~15ULL;
+                }
+            }
+            for (uint32_t i = 0u; i < n; i++) ops[i].flags &= 0x31u;
+        }
+    }
+
     // Pass A: Dead `rsp` call-alignment wrapper elimination (inside-out for nested inlined calls)
     for (int iter = 0; iter < 4; iter++) {
         bool removed_any = false;
@@ -2160,16 +2307,32 @@ __global__ void k_arch_d_cleanup_ir(
     };
 
     for (int c_iter = 0; c_iter < 3; c_iter++) {
-        // Pass B: Forward intra-block IR_LEA RBP folding + copy-prop + [RBP,-off] store-to-load forwarding
+        // Check whether any local stack slot address escapes (RBP LEA/copy/SIMD/asm)
+        bool func_has_rbp_lea = false;
+        for (uint32_t i = 3u; i < n; i++) {
+            const IrOp& o = ops[i];
+            if (o.op == IR_NOP) continue;
+            if ((o.op == IR_LEA && (o.r2 & 15u) == RBP) ||
+                (o.op == IR_MOV_RR64 && (o.r2 & 15u) == RBP) ||
+                (o.op == IR_VLD128 && (o.r2 & 15u) == RBP) ||
+                (o.op == IR_VST128 && (o.r1 & 15u) == RBP) ||
+                o.op == IR_INLINE_ASM || o.op == IR_RAW_BYTES) {
+                func_has_rbp_lea = true; break;
+            }
+        }
+
+        // Pass B: Forward intra-block IR_LEA RBP folding + copy-prop + [RBP,-off] store/load-to-load CSE
         uint8_t copy_of[16];
         uint8_t lea_ok[16];
         int32_t lea_disp[16];
         uint8_t k_ok[16];
         uint64_t k_val[16];
-        int32_t stk_disp[8];
-        uint8_t stk_sz[8];
-        uint8_t stk_reg[8];
+        int32_t stk_disp[16];
+        uint8_t stk_sz[16];
+        uint8_t stk_reg[16];
+        uint8_t stk_ext[16]; // 0=raw(store), 1=zext, 2=sext
         int     nstk = 0;
+        int     stk_rr = 0;
         uint16_t zext32_mask = 0u;
         bool     cmp_k_valid = false;
         bool     cmp_is32    = false;
@@ -2183,6 +2346,7 @@ __global__ void k_arch_d_cleanup_ir(
                 k_ok[r] = 0u; k_val[r] = 0ULL;
             }
             nstk = 0;
+            stk_rr = 0;
             zext32_mask = 0u;
             cmp_k_valid = false;
         };
@@ -2194,6 +2358,24 @@ __global__ void k_arch_d_cleanup_ir(
             zext32_mask &= (uint16_t)~(1u << r);
             for (int j = 0; j < 16; j++) if (copy_of[j] == r) copy_of[j] = 0xFFu;
             for (int s = 0; s < nstk; s++) if (stk_reg[s] == r) stk_sz[s] = 0u;
+        };
+        auto record_stk = [&](int32_t d, uint8_t sz, uint8_t reg, uint8_t ext) {
+            if (reg == RSP || reg == RBP) return;
+            int free_s = -1;
+            for (int s = 0; s < nstk; s++) {
+                if (stk_sz[s] == 0u) { if (free_s < 0) free_s = s; continue; }
+                if (stk_disp[s] == d && stk_sz[s] == sz && stk_reg[s] == reg) {
+                    stk_ext[s] = ext; return;
+                }
+            }
+            if (free_s < 0) {
+                if (nstk < 16) free_s = nstk++;
+                else { free_s = stk_rr; stk_rr = (stk_rr + 1) & 15; }
+            }
+            stk_disp[free_s] = d;
+            stk_sz[free_s]   = sz;
+            stk_reg[free_s]  = reg;
+            stk_ext[free_s]  = ext;
         };
         reset_fwd();
 
@@ -2278,6 +2460,7 @@ __global__ void k_arch_d_cleanup_ir(
                 continue;
             }
             if (op == IR_CMP_RI64 || op == IR_CMP_RI32) {
+                if (copy_of[r1] != 0xFFu) { o.r1 = copy_of[r1]; r1 = o.r1; }
                 if (k_ok[r1]) {
                     cmp_k_valid = true;
                     cmp_is_test = false;
@@ -2290,6 +2473,8 @@ __global__ void k_arch_d_cleanup_ir(
                 continue;
             }
             if (op == IR_CMP_RR64 || op == IR_CMP_RR32) {
+                if (copy_of[r1] != 0xFFu) { o.r1 = copy_of[r1]; r1 = o.r1; }
+                if (copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
                 if (k_ok[r1] && k_ok[r2]) {
                     cmp_k_valid = true;
                     cmp_is_test = false;
@@ -2302,6 +2487,8 @@ __global__ void k_arch_d_cleanup_ir(
                 continue;
             }
             if (op == IR_TEST_RR64 || op == IR_TEST_RR32) {
+                if (copy_of[r1] != 0xFFu) { o.r1 = copy_of[r1]; r1 = o.r1; }
+                if (copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
                 if (k_ok[r1] && k_ok[r2]) {
                     cmp_k_valid = true;
                     cmp_is_test = true;
@@ -2371,18 +2558,15 @@ __global__ void k_arch_d_cleanup_ir(
                 if (op != IR_MOVSD_MX && op != IR_MOVSS_MX && copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
                 uint8_t sz = rbp_mem_op_size(op);
                 if (r1 == RBP && disp < 0 && sz > 0u && op != IR_MOVSD_MX && op != IR_MOVSS_MX) {
-                    int free_s = -1;
                     for (int s = 0; s < nstk; s++) {
-                        if (stk_sz[s] == 0u) { if (free_s < 0) free_s = s; continue; }
+                        if (stk_sz[s] == 0u) continue;
                         int32_t a0 = stk_disp[s], a1 = a0 + (int32_t)stk_sz[s];
                         int32_t b0 = disp, b1 = disp + (int32_t)sz;
-                        if (a0 < b1 && b0 < a1) { stk_sz[s] = 0u; if (free_s < 0) free_s = s; }
+                        if (a0 < b1 && b0 < a1) stk_sz[s] = 0u;
                     }
-                    if (free_s < 0) { free_s = (nstk < 8) ? nstk++ : 0; }
-                    stk_disp[free_s] = disp;
-                    stk_sz[free_s]   = sz;
-                    stk_reg[free_s]  = r2;
-                } else {
+                    uint8_t ext = (sz == 8u) ? 1u : ((sz == 4u && (zext32_mask & (1u << r2)) != 0u) ? 1u : 0u);
+                    record_stk(disp, sz, r2, ext);
+                } else if (func_has_rbp_lea || r1 == RBP) {
                     nstk = 0;
                 }
                 continue;
@@ -2391,20 +2575,33 @@ __global__ void k_arch_d_cleanup_ir(
                 if (r2 != RBP && copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
                 uint8_t sz = rbp_mem_op_size(op);
                 bool forwarded = false;
-                if (r2 == RBP && disp < 0 && sz > 0u &&
-                    (op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVZX_RM16 || op == IR_MOVZX_RM8)) {
+                uint8_t want_ext = (op == IR_MOVSXD_RM || op == IR_MOVSX_RM16 || op == IR_MOVSX_RM8) ? 2u : 1u;
+                if (r2 == RBP && disp < 0 && sz > 0u && op != IR_MOVSD_XM && op != IR_MOVSS_XM) {
                     for (int s = 0; s < nstk; s++) {
                         if (stk_sz[s] == sz && stk_disp[s] == disp) {
                             uint8_t srcr = stk_reg[s];
+                            uint8_t sext = stk_ext[s];
                             if (op == IR_MOV_RM64) {
                                 if (r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
                                 o.op = IR_MOV_RR64; o.r2 = srcr; o.imm = 0; forwarded = true; break;
                             } else if (op == IR_MOV_RM32) {
-                                o.op = IR_MOV_RR32; o.r2 = srcr; o.imm = 0; forwarded = true; break;
+                                if (sext == 1u && r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
+                                o.op = (sext == 1u) ? IR_MOV_RR64 : IR_MOV_RR32; o.r2 = srcr; o.imm = 0; forwarded = true; break;
+                            } else if (op == IR_MOVSXD_RM) {
+                                if (sext == 2u && r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
+                                o.op = (sext == 2u) ? IR_MOV_RR64 : IR_MOVSXD_RR; o.r2 = srcr; o.imm = 0; forwarded = true; break;
                             } else if (op == IR_MOVZX_RM16) {
-                                o.op = IR_MOVZX_RR16; o.r2 = srcr; o.imm = 0; forwarded = true; break;
+                                if (sext == 1u && r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
+                                o.op = (sext == 1u) ? IR_MOV_RR64 : IR_MOVZX_RR16; o.r2 = srcr; o.imm = 0; forwarded = true; break;
+                            } else if (op == IR_MOVSX_RM16) {
+                                if (sext == 2u && r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
+                                o.op = (sext == 2u) ? IR_MOV_RR64 : IR_MOVSX_RR16; o.r2 = srcr; o.imm = 0; forwarded = true; break;
                             } else if (op == IR_MOVZX_RM8) {
-                                o.op = IR_MOVZX_RR8; o.r2 = srcr; o.imm = 0; forwarded = true; break;
+                                if (sext == 1u && r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
+                                o.op = (sext == 1u) ? IR_MOV_RR64 : IR_MOVZX_RR8; o.r2 = srcr; o.imm = 0; forwarded = true; break;
+                            } else if (op == IR_MOVSX_RM8) {
+                                if (sext == 2u && r1 == srcr) { o.op = IR_NOP; forwarded = true; break; }
+                                o.op = (sext == 2u) ? IR_MOV_RR64 : IR_MOVSX_RR8; o.r2 = srcr; o.imm = 0; forwarded = true; break;
                             }
                         }
                     }
@@ -2415,6 +2612,8 @@ __global__ void k_arch_d_cleanup_ir(
                         kill_reg(r1);
                         if (o.op == IR_MOV_RR64 && r1 != RSP && r1 != RBP && srcr != RSP && srcr != RBP)
                             copy_of[r1] = srcr;
+                        if (want_ext == 1u && sz <= 4u) zext32_mask |= (uint16_t)(1u << r1);
+                        record_stk(disp, sz, r1, want_ext);
                     }
                     continue;
                 }
@@ -2422,6 +2621,8 @@ __global__ void k_arch_d_cleanup_ir(
                     kill_reg(r1);
                     if (op == IR_MOV_RM32 || op == IR_MOVZX_RM16 || op == IR_MOVZX_RM8)
                         zext32_mask |= (uint16_t)(1u << r1);
+                    if (r2 == RBP && disp < 0 && sz > 0u)
+                        record_stk(disp, sz, r1, want_ext);
                 }
                 continue;
             }
@@ -2431,8 +2632,17 @@ __global__ void k_arch_d_cleanup_ir(
             }
             if (op == IR_VST128) {
                 if (copy_of[r1] != 0xFFu) o.r1 = copy_of[r1];
-                nstk = 0;
+                if (func_has_rbp_lea || r1 == RBP) nstk = 0;
                 continue;
+            }
+
+            // Copy-propagate read-only operands into 2-reg ALU/extend ops
+            if (op == IR_ADD_RR64 || op == IR_SUB_RR64 || op == IR_AND_RR64 || op == IR_OR_RR64 ||
+                op == IR_XOR_RR64 || op == IR_IMUL_RR64 || op == IR_ADD_RR32 || op == IR_SUB_RR32 ||
+                op == IR_AND_RR32 || op == IR_OR_RR32 || op == IR_XOR_RR32 || op == IR_IMUL_RR32 ||
+                op == IR_MOVSXD_RR || op == IR_MOVZX_RR16 || op == IR_MOVSX_RR16 ||
+                op == IR_MOVZX_RR8 || op == IR_MOVSX_RR8) {
+                if (copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
             }
 
             uint16_t wg = op_written_gprs(o);
@@ -2587,6 +2797,14 @@ __global__ void k_arch_d_cleanup_ir(
             }
         }
         fm.ir_len = w;
+        n = w;
+    }
+
+    // Always refresh exact branch-target flags bit 0 (required by AArch64 pair-fusion lowering!)
+    for (uint32_t i = 0u; i < n; i++) ops[i].flags &= ~1u;
+    for (uint32_t i = 0u; i < n; i++) {
+        if ((ops[i].op == IR_JMP || ops[i].op == IR_JCC) && ops[i].imm < n)
+            ops[(uint32_t)ops[i].imm].flags |= 1u;
     }
 }
 
@@ -2956,4 +3174,11 @@ void gpu_launch_opt_o3(
     k_arch_d_opt_o3<<<blocks, 128>>>(
         d_jobs, d_sorted_job_idx, num_jobs, d_ir_arena, d_meta,
         d_ir_bump, ir_arena_cap, opt_level);
+
+    // Stage 6 (-O2+): Post-O3 cleanup pass (DCE dead regalloc/peephole moves, Load-to-Load CSE,
+    // redundant zext32 self-moves, and newly-exposed RSP alignment wrappers after Stage 1A push/pop elim)
+    if (opt_level >= 2u) {
+        uint32_t post_blocks = (num_jobs + 63u) / 64u;
+        k_arch_d_cleanup_ir<<<post_blocks, 64>>>(num_jobs, d_ir_arena, d_meta);
+    }
 }
