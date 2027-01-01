@@ -304,7 +304,7 @@ __device__ void opt_o3_single_func(
     // ========================================================
     // STAGE 1A (-O1+): Expression-Stack PUSH/POP -> Scratch Reg Pool!
     // ========================================================
-    static const uint8_t SCRATCH_POOL[6] = { R8, R9, R10, RDI, RSI, RDX };
+    static const uint8_t SCRATCH_POOL[7] = { R10, R11, R8, R9, RDI, RSI, RDX };
     uint32_t stk_idx[16];
     uint8_t  stk_depth = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -332,7 +332,7 @@ __device__ void opt_o3_single_func(
             }
             if (span_ok) {
                 uint8_t chosen = 255u;
-                for (int s = 0; s < 6; s++) {
+                for (int s = 0; s < 7; s++) {
                     uint8_t cand = SCRATCH_POOL[s];
                     if ((used_mask & (1u << cand)) != 0u) continue;
                     // Verify `cand` is not live after `i` (e.g. forwarded arg reg from cleanup pass)
@@ -344,6 +344,19 @@ __device__ void opt_o3_single_func(
                             if (kop == IR_NOP) continue;
                             if (kop == IR_RET || kop == IR_LEAVE) {
                                 if (cand == RDX) live_after = true;
+                                break;
+                            }
+                            if (kop == IR_JMP || kop == IR_JCC) {
+                                // Non-promoted caller-saved regs (except RDX for 128b struct return) are dead across branches
+                                if (cand == RDX) live_after = true;
+                                break;
+                            }
+                            if (kop == IR_CALL_SYM) {
+                                if (cand != R10 && cand != R11) live_after = true;
+                                break;
+                            }
+                            if (kop == IR_CALL_R64) {
+                                if (cand != R11) live_after = true;
                                 break;
                             }
                             if (is_barrier_or_cf(kop) || kop == IR_INLINE_ASM || kop == IR_RAW_BYTES) {
@@ -2777,6 +2790,79 @@ __global__ void k_arch_d_cleanup_ir(
                 new_cmask |= (uint8_t)(1u << b);
         }
         fm.used_callee_mask = new_cmask;
+    }
+
+    // Pass D2: Non-escaped stack frame compaction (re-packs surviving [RBP, -off] slots tightly
+    // and shrinks ops[2].imm + updates callee_save_base, unlocking inlining for functions like ZSTD_hashPtr!)
+    if (!has_asm_or_raw && n <= 3584u) {
+        bool can_compact = true;
+        int32_t c_disp[64];
+        uint8_t c_sz[64];
+        int nc_slots = 0;
+        for (uint32_t i = 3u; i < n; i++) {
+            const IrOp& o = ops[i];
+            uint8_t op = o.op;
+            if (op == IR_NOP) continue;
+            if ((op == IR_LEA && (o.r2 & 15u) == RBP) ||
+                (op == IR_MOV_RR64 && (o.r2 & 15u) == RBP) ||
+                (op == IR_VLD128 && (o.r2 & 15u) == RBP) ||
+                (op == IR_VST128 && (o.r1 & 15u) == RBP)) {
+                can_compact = false; break;
+            }
+            bool is_ld = is_rbp_mem_load_or_lea(op) && op != IR_LEA && (o.r2 & 15u) == RBP;
+            bool is_st = is_rbp_mem_store(op) && (o.r1 & 15u) == RBP;
+            if (is_ld || is_st) {
+                if ((o.flags & 0x30u) != 0u) { can_compact = false; break; }
+                int32_t d = (int32_t)(int64_t)o.imm;
+                if (d >= 0) continue; // incoming stack args [RBP + >=16] untouched
+                uint8_t sz = rbp_mem_op_size(op);
+                if (sz == 0u) { can_compact = false; break; }
+                int found = -1;
+                for (int k = 0; k < nc_slots; k++) {
+                    if (c_disp[k] == d) {
+                        if (sz > c_sz[k]) c_sz[k] = sz;
+                        found = k; break;
+                    }
+                    if (d < c_disp[k] + (int32_t)c_sz[k] && c_disp[k] < d + (int32_t)sz) {
+                        can_compact = false; break;
+                    }
+                }
+                if (!can_compact) break;
+                if (found < 0) {
+                    if (nc_slots >= 64) { can_compact = false; break; }
+                    c_disp[nc_slots] = d;
+                    c_sz[nc_slots]   = sz;
+                    nc_slots++;
+                }
+            }
+        }
+        if (can_compact) {
+            uint32_t new_local_frame = (((uint32_t)nc_slots * 8u) + 15u) & ~15u;
+            uint32_t nsave = (uint32_t)__popc((unsigned)fm.used_callee_mask);
+            uint32_t save_bytes = ((nsave * 8u) + 15u) & ~15u;
+            uint64_t new_total = (uint64_t)(new_local_frame + save_bytes);
+            if (new_total < ops[2].imm) {
+                for (uint32_t i = 3u; i < n; i++) {
+                    IrOp& o = ops[i];
+                    uint8_t op = o.op;
+                    if (op == IR_NOP) continue;
+                    bool is_ld = is_rbp_mem_load_or_lea(op) && op != IR_LEA && (o.r2 & 15u) == RBP;
+                    bool is_st = is_rbp_mem_store(op) && (o.r1 & 15u) == RBP;
+                    if (is_ld || is_st) {
+                        int32_t d = (int32_t)(int64_t)o.imm;
+                        if (d >= 0) continue;
+                        for (int k = 0; k < nc_slots; k++) {
+                            if (c_disp[k] == d) {
+                                o.imm = (uint64_t)(int64_t)(-(int32_t)((k + 1) * 8));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (nsave > 0u) fm.callee_save_base = -(int32_t)(new_local_frame + 8u);
+                ops[2].imm = new_total;
+            }
+        }
     }
 
     if (nop_cnt > 0u && n <= 3584u) {
