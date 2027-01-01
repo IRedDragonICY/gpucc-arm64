@@ -3,11 +3,12 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU — forked for AArch64 / AOSP, Ninja + ccache, and GPU <code>-O1/-O2/-O3</code>.</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <a href="https://github.com/kklemon/gpucc"><img src="https://img.shields.io/badge/upstream-kklemon%2Fgpucc-grey.svg" alt="Upstream kklemon/gpucc"></a>
 </p>
 
 <p align="center">
@@ -19,11 +20,44 @@
 
 ---
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+**`gpucc-arm64`** is a fork of [kklemon/gpucc](https://github.com/kklemon/gpucc), an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, machine code generation (`x86-64` and `AArch64`), and ELF64 `.o` emission** all execute directly on the GPU.
 
 The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
 
-### What It Compiles
+## Fork Additions (`gpucc-arm64`)
+
+- **AArch64 Backend (`src/gpu_arm64_enc.cuh`, `src/arch_arm64.cu`, `src/gpu_elf.cuh`)**:
+  - Enabled via `--arm64`, `--target=aarch64-*` / `--target=arm64-*`, `-target aarch64-*`, or `-march=armv8*` / `-march=armv9*`.
+  - Emits `EM_AARCH64` (`183`) ELF64 objects with AArch64 relocation mapping across all `elf_write_rela_64` sites.
+  - Verified against `aarch64-linux-gnu-objdump -d` (0 invalid encodings) and linked into Linux AArch64 PIE and Android 35 (`/system/bin/linker64`) PIE binaries with Android NDK r27.
+  - Split into its own CUDA translation unit (`arch_arm64.cu`) for fast incremental `sm_89` rebuilds.
+- **Staged GPU Optimizer (`src/arch_opt.cu`, `-O0` / `-O1` / `-O2` / `-O3`)**:
+  - `-O1` (`-O`): promotes expression-stack `PUSH`/`POP` pairs to scratch registers (`R8, R9, R10, RDI, RSI, RDX`), folds power-of-two `imul` to `shl`, eliminates redundant `mov`/`movsxd`/`jmp`, folds binary ALU copies, fuses loop-header compares, and folds dead post-increments.
+  - `-O2` (`-Os`, `-Oz`): allocates up to 3 additional hot locals into `R8..R10` in leaf functions, runs a 24-step dead-register liveness check, and fuses direct accumulators.
+  - `-O3` (`-Ofast`): target-agnostic 4× unrolling for canonical counted loops with `i + 3 < n` guard and scalar tail loop.
+- **Ninja & `ccache` Integration (`src/main.cu`, `src/gpucc_client.c`, `src/host_vfs.hpp`)**:
+  - Quoted and nested `@file.rsp` response file parsing.
+  - Depfile emission (`-MD`, `-MMD`, `-MF`, `-MT`, `-MQ`, `-MP`), `--version`, and `-dumpversion`.
+  - Dynamic daemon request batching; verified with Ninja 1.13.2 + `ccache` 4.14.4 (`CCACHE_DEPEND=1`, 33/33 direct hits).
+
+### Staged Optimizer Benchmark
+
+Measured on **AMD Ryzen 7 7735HS** (`x86_64`, compiled on **RTX 4050 Laptop `sm_89`**, `nvcc 13.5`). All suites pass (`c99_torture.c` 39/39, `kernel_features_test.c`, `asm_torture.c`).
+
+| Compiler | `fib` (ms) | `dot` (ms) | `crc` (ms) | `matmul` (ms) | Total (ms) |
+|---|---:|---:|---:|---:|---:|
+| `gpucc -O0` | 33.86 | 14.12 | 4.07 | 10.15 | 62.20 |
+| `gpucc -O1` | 34.65 | 7.90 | 4.15 | 7.78 | 54.47 |
+| `gpucc -O2` | 34.06 | 7.90 | 4.16 | 7.76 | 53.89 |
+| `gpucc -O3` | 34.06 | 7.66 | 4.16 | 7.70 | 53.57 |
+| `gcc -O0` | 25.23 | 12.24 | 10.41 | 6.17 | 54.04 |
+| `gcc -O1` | 19.59 | 4.01 | 3.79 | 1.16 | 28.54 |
+| `gcc -O2` | 15.19 | 3.83 | 3.82 | 1.64 | 24.48 |
+| `gcc -O3` | 11.56 | 3.62 | 3.79 | 0.77 | 19.75 |
+
+AArch64 `-O3` GPU compile profile: `GPU_Total 14.73 ms` (`OptRA 1.31 ms`, `Lower 1.00 ms`, `ELF 0.21 ms`, `Wall_Total 47.76 ms`). CSE, LICM, NEON auto-vectorization, and on-device Android 35 ARM64 runtime execution are not yet completed.
+
+### Upstream Reference Benchmarks (`x86_64`)
 
 Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCPU AMD EPYC 7H12** (`-j32`):
 
@@ -43,7 +77,7 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ## Quickstart
 
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
+**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking (plus `aarch64-linux-gnu-gcc` or Android NDK for AArch64 linking).
 
 ```bash
 # Build gpucc (auto-detects your GPU architecture via nvidia-smi)
@@ -52,11 +86,18 @@ make -j$(nproc)
 # Run the C99, kernel-features, and inline-asm torture suites
 make test
 
-# Compile and link a C program directly
-./build/gpucc hello.c -o hello && ./hello
+# Compile and link a C program directly (x86-64)
+./build/gpucc -O3 hello.c -o hello && ./hello
+
+# Compile to an AArch64 ELF64 object and link for Android 35 (NDK r27)
+./build/gpucc --target=aarch64-linux-android35 -O3 -c hello.c -o hello.o
+aarch64-linux-android35-clang -fPIE -pie hello.o -o hello_android
 
 # Compile a multi-file project into .o files with per-stage GPU profiling
 ./build/gpucc --profile --outdir /tmp/objs -Iinclude src/*.c
+
+# Use with ccache + Ninja (depfile emission + response files)
+CCACHE_DEPEND=1 ccache ./build/gpucc-client -MMD -MF obj.d -MT obj.o @flags.rsp -c src.c -o obj.o
 ```
 
 For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](docs/daemon.md).
@@ -71,7 +112,7 @@ flowchart LR
     PP --> LEX["9-State DFA<br/>Monoid Lexer"]
     LEX --> IDX["Radix-Sort<br/>Brace Indexer"]
     IDX --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"]
-    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64"]
+    DECL --> CG["GPU Parse → IR<br/>→ Opt (-O1..-O3) → RegAlloc<br/>→ x86-64 / AArch64"]
     CG --> ELF["Parallel GPU<br/>ELF64 Emitter"]
 ```
 
@@ -132,6 +173,11 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
 - [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+
+## Credits
+
+- Upstream GPU C compiler: [kklemon/gpucc](https://github.com/kklemon/gpucc)
+- `gpucc-arm64` fork (AArch64 backend, Ninja/`ccache` integration, and `-O1`/`-O2`/`-O3` GPU optimizer): [IRedDragonICY](https://github.com/IRedDragonICY) with `gemini-4-neon-2-xhigh`
 
 ## License
 
