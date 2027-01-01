@@ -2977,15 +2977,30 @@ struct FuncCompilerT {
                 cur.pos++;
             }
             cur.match(TK_RPAREN);
-            // SysV va_list layout: { uint32 gp_offset; uint32 fp_offset; void* overflow_arg_area; void* reg_save_area; }
-            a.mov_ri32(RCX, va_gp_start);
-            a.mov_mr32(RAX, 0, RCX);
-            a.mov_ri32(RCX, va_fp_start);
-            a.mov_mr32(RAX, 4, RCX);
-            a.lea(RCX, RBP, va_overflow_off);
-            a.mov_mr64(RAX, 8, RCX);
-            a.lea(RCX, RBP, rsa_rbp_off, 176u);
-            a.mov_mr64(RAX, 16, RCX);
+            if (env->compile_flags & CF_TARGET_ARM64) {
+                // AAPCS64 struct __va_list (32B): { void* __stack; void* __gr_top; void* __vr_top; int __gr_offs; int __vr_offs; }
+                a.lea(RCX, RBP, va_overflow_off);
+                a.mov_mr64(RAX, 0, RCX);
+                a.lea(RCX, RBP, rsa_rbp_off, 192u);
+                a.add_ri64(RCX, 64);
+                a.mov_mr64(RAX, 8, RCX);
+                a.add_ri64(RCX, 128);
+                a.mov_mr64(RAX, 16, RCX);
+                a.mov_ri32(RCX, va_gp_start);
+                a.mov_mr32(RAX, 24, RCX);
+                a.mov_ri32(RCX, va_fp_start);
+                a.mov_mr32(RAX, 28, RCX);
+            } else {
+                // SysV va_list layout: { uint32 gp_offset; uint32 fp_offset; void* overflow_arg_area; void* reg_save_area; }
+                a.mov_ri32(RCX, va_gp_start);
+                a.mov_mr32(RAX, 0, RCX);
+                a.mov_ri32(RCX, va_fp_start);
+                a.mov_mr32(RAX, 4, RCX);
+                a.lea(RCX, RBP, va_overflow_off);
+                a.mov_mr64(RAX, 8, RCX);
+                a.lea(RCX, RBP, rsa_rbp_off, 176u);
+                a.mov_mr64(RAX, 16, RCX);
+            }
             return {TID_VOID, false, 0, 0};
         }
         if (k == TK_BUILTIN_VA_END) {
@@ -2999,7 +3014,8 @@ struct FuncCompilerT {
             cur.match(TK_COMMA);
             gen_assign(depth + 1); // src ptr in RAX
             a.pop(RCX);            // dst in RCX
-            for (int off = 0; off < 24; off += 8) {
+            int va_sz = (env->compile_flags & CF_TARGET_ARM64) ? 32 : 24;
+            for (int off = 0; off < va_sz; off += 8) {
                 a.mov_rm64(RDX, RAX, off);
                 a.mov_mr64(RCX, off, RDX);
             }
@@ -3016,7 +3032,52 @@ struct FuncCompilerT {
             a.pop(R10); // ap pointer in R10
 
             const TypeRec& vt = env->types[vtid];
-            if (ty_is_float(vt)) {
+            if (env->compile_flags & CF_TARGET_ARM64) {
+                if (ty_is_float(vt)) {
+                    a.movsxd_rm(RCX, R10, 28); // __vr_offs (signed int32 -> int64)
+                    a.cmp_ri32(RCX, 0);
+                    uint32_t j_ovf = a.jcc_rel32(CC_GE);
+                    a.mov_rr64(RDX, RCX);
+                    a.add_ri64(RDX, 16);
+                    a.mov_mr32(R10, 28, RDX);
+                    a.cmp_ri32(RDX, 0);
+                    uint32_t j_ovf2 = a.jcc_rel32(CC_G);
+                    a.mov_rm64(RDX, R10, 16);  // __vr_top
+                    a.add_rr64(RDX, RCX);
+                    uint32_t j_load = a.jmp_rel32();
+                    a.patch_branch(j_ovf, a.pos);
+                    a.patch_branch(j_ovf2, a.pos);
+                    a.mov_rm64(RDX, R10, 0);   // __stack
+                    a.lea(RCX, RDX, 8);
+                    a.mov_mr64(R10, 0, RCX);
+                    a.patch_branch(j_load, a.pos);
+                    emit_load(vtid, RDX, 0);
+                } else if (!ty_is_agg(vt)) {
+                    a.movsxd_rm(RCX, R10, 24); // __gr_offs (signed int32 -> int64)
+                    a.cmp_ri32(RCX, 0);
+                    uint32_t j_ovf = a.jcc_rel32(CC_GE);
+                    a.mov_rr64(RDX, RCX);
+                    a.add_ri64(RDX, 8);
+                    a.mov_mr32(R10, 24, RDX);
+                    a.cmp_ri32(RDX, 0);
+                    uint32_t j_ovf2 = a.jcc_rel32(CC_G);
+                    a.mov_rm64(RDX, R10, 8);   // __gr_top
+                    a.add_rr64(RDX, RCX);
+                    uint32_t j_load = a.jmp_rel32();
+                    a.patch_branch(j_ovf, a.pos);
+                    a.patch_branch(j_ovf2, a.pos);
+                    a.mov_rm64(RDX, R10, 0);   // __stack
+                    a.lea(RCX, RDX, 8);
+                    a.mov_mr64(R10, 0, RCX);
+                    a.patch_branch(j_load, a.pos);
+                    emit_load(vtid, RDX, 0);
+                } else {
+                    uint32_t step = (vt.size + 7u) & ~7u;
+                    a.mov_rm64(RAX, R10, 0);
+                    a.lea(RCX, RAX, (int32_t)step);
+                    a.mov_mr64(R10, 0, RCX);
+                }
+            } else if (ty_is_float(vt)) {
                 // Check fp_offset ([R10+4]) <= 160
                 a.mov_rm32(RCX, R10, 4);
                 a.cmp_ri32(RCX, 160);
@@ -8189,17 +8250,34 @@ struct FuncCompilerT {
         uint32_t frame_imm_at = a.pos;
         a.emit32(0);
 
-        // Save Register Save Area (176 bytes) for variadic functions
+        // Save Register Save Area for variadic functions (AAPCS64: 192B x0..x7 + v0..v7; SysV x86-64: 176B)
         if (ft.is_variadic) {
-            rsa_rbp_off = alloc_stack(176, 16);
-            a.mov_mr64(RBP, rsa_rbp_off + 0,  RDI);
-            a.mov_mr64(RBP, rsa_rbp_off + 8,  RSI);
-            a.mov_mr64(RBP, rsa_rbp_off + 16, RDX);
-            a.mov_mr64(RBP, rsa_rbp_off + 24, RCX);
-            a.mov_mr64(RBP, rsa_rbp_off + 32, R8);
-            a.mov_mr64(RBP, rsa_rbp_off + 40, R9);
-            if (!(env->compile_flags & CF_NO_SSE)) {
-                for (int x = 0; x < 8; x++) a.movsd_mx(RBP, rsa_rbp_off + 48 + x * 16, (uint8_t)x);
+            if (env->compile_flags & CF_TARGET_ARM64) {
+                rsa_rbp_off = alloc_stack(192, 16);
+                a.mov_mr64(RBP, rsa_rbp_off + 0,  RDI);
+                a.mov_mr64(RBP, rsa_rbp_off + 8,  RSI);
+                a.mov_mr64(RBP, rsa_rbp_off + 16, RDX);
+                a.mov_mr64(RBP, rsa_rbp_off + 24, RCX);
+                a.mov_mr64(RBP, rsa_rbp_off + 32, R8);
+                a.mov_mr64(RBP, rsa_rbp_off + 40, R9);
+                a.mov_rm64(R10, RBP, 16); // lowered to `mov x10, x6` in arch_arm64.cu
+                a.mov_mr64(RBP, rsa_rbp_off + 48, R10);
+                a.mov_rm64(R10, RBP, 24); // lowered to `mov x10, x7` in arch_arm64.cu
+                a.mov_mr64(RBP, rsa_rbp_off + 56, R10);
+                if (!(env->compile_flags & CF_NO_SSE)) {
+                    for (int x = 0; x < 8; x++) a.movsd_mx(RBP, rsa_rbp_off + 64 + x * 16, (uint8_t)x);
+                }
+            } else {
+                rsa_rbp_off = alloc_stack(176, 16);
+                a.mov_mr64(RBP, rsa_rbp_off + 0,  RDI);
+                a.mov_mr64(RBP, rsa_rbp_off + 8,  RSI);
+                a.mov_mr64(RBP, rsa_rbp_off + 16, RDX);
+                a.mov_mr64(RBP, rsa_rbp_off + 24, RCX);
+                a.mov_mr64(RBP, rsa_rbp_off + 32, R8);
+                a.mov_mr64(RBP, rsa_rbp_off + 40, R9);
+                if (!(env->compile_flags & CF_NO_SSE)) {
+                    for (int x = 0; x < 8; x++) a.movsd_mx(RBP, rsa_rbp_off + 48 + x * 16, (uint8_t)x);
+                }
             }
         }
 
@@ -8266,9 +8344,23 @@ struct FuncCompilerT {
             }
         }
 
-        va_gp_start = (uint32_t)(gp_idx * 8);
-        va_fp_start = (uint32_t)(48 + fp_idx * 16);
-        va_overflow_off = caller_stk_off;
+        if (env->compile_flags & CF_TARGET_ARM64) {
+            int named_gp = gp_idx;
+            int32_t arm64_ovf = 16;
+            if (caller_stk_off > 16) {
+                int extra_slots = (caller_stk_off - 16) / 8;
+                int promote = (named_gp < 8) ? ((8 - named_gp) < extra_slots ? (8 - named_gp) : extra_slots) : 0;
+                named_gp += promote;
+                arm64_ovf = 16 + (extra_slots - promote) * 8;
+            }
+            va_gp_start = (uint32_t)(-(8 - named_gp) * 8);
+            va_fp_start = (uint32_t)(-(8 - fp_idx) * 16);
+            va_overflow_off = arm64_ovf;
+        } else {
+            va_gp_start = (uint32_t)(gp_idx * 8);
+            va_fp_start = (uint32_t)(48 + fp_idx * 16);
+            va_overflow_off = caller_stk_off;
+        }
 
         // Parse and compile function body `{ ... }`!
         gen_stmt(0);

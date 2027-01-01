@@ -282,7 +282,7 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_F80,     TY_F80,   0, 16, 16);
     set(TID_VOIDPTR, TY_PTR,   1, 8,  8, TID_VOID);
     set(TID_CHARPTR, TY_PTR,   1, 8,  8, TID_I8);
-    set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
+    set(TID_VA_LIST, TY_VA_LIST, 0, (env.compile_flags & CF_TARGET_ARM64) ? 32 : 24, 8); // AAPCS64 32B / SysV 24B
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
