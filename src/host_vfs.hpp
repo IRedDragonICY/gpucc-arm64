@@ -1749,6 +1749,10 @@ struct HostVfsBuilder {
                 "#define __amd64 1\n";
         }
         pd +=
+            "#define _Nonnull\n"
+            "#define _Nullable\n"
+            "#define _Null_unspecified\n";
+        pd +=
             "#define __LP64__ 1\n"
             "#define _LP64 1\n"
             "#define __linux__ 1\n"

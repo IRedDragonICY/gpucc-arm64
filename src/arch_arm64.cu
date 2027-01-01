@@ -14,8 +14,9 @@
 // ============================================================
 
 __device__ __forceinline__ void emit_one_ir_op_arm64(
-    uint32_t ir_idx, const IrOp& o, const IrFuncMeta& fm, Arm64Asm& a)
+    uint32_t ir_idx, const IrOp* ops, uint32_t ir_cnt, const IrFuncMeta& fm, Arm64Asm& a)
 {
+    const IrOp& o = ops[ir_idx];
     static const uint8_t CALLEE_A64[5] = {19, 20, 21, 22, 23}; // RBX, R12..R15
     const uint8_t d = x64_to_a64_reg(o.r1);
     const uint8_t s = x64_to_a64_reg(o.r2);
@@ -93,8 +94,16 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_MOV_RI32: a.mov_imm32(d, (uint32_t)o.imm); break;
 
         case IR_MOV_RM64:
-            if (d == A64_SP) { a.ldr64(A64_IP0, s, disp); a.mov_rr(true, A64_SP, A64_IP0); }
-            else { a.ldr64(d, s, disp); }
+            if (s == A64_FP && disp >= 16) {
+                // AAPCS64 callee parameter ABI: arg 6 -> x6, arg 7 -> x7, arg 8+ -> [x29, #16+]
+                if (disp == 16)      a.mov_rr(true, d, 6);
+                else if (disp == 24) a.mov_rr(true, d, 7);
+                else                 a.ldr64(d, A64_FP, disp - 16);
+            } else if (d == A64_SP) {
+                a.ldr64(A64_IP0, s, disp); a.mov_rr(true, A64_SP, A64_IP0);
+            } else {
+                a.ldr64(d, s, disp);
+            }
             break;
         case IR_MOV_RM32:   a.ldr32(d, s, disp); break;
         case IR_MOVSXD_RM:  a.ldrsw(d, s, disp); break;
@@ -241,14 +250,37 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_SETCC:    a.cset(s, x64_cc_to_a64(o.r1)); break;
         case IR_JMP:      a.b_imm26(0); break;
         case IR_JCC:      a.b_cond(x64_cc_to_a64(o.r1), 0); break;
-        case IR_CALL_SYM:
+        case IR_CALL_SYM: {
+            uint32_t nxt = ir_idx + 1u;
+            while (nxt < ir_cnt && ops[nxt].op == IR_NOP) nxt++;
+            bool has_stk = (nxt < ir_cnt && ops[nxt].op == IR_ADD_RI64 &&
+                            ops[nxt].r1 == RSP && ops[nxt].imm >= 16ULL);
+            if (has_stk) {
+                // AAPCS64 caller ABI: promote [sp+0], [sp+8] -> x6, x7; advance SP by 16 so arg 8+ is at [sp+0]
+                a.ldr64(6, A64_SP, 0);
+                a.ldr64(7, A64_SP, 8);
+                a.add_any_imm(true, A64_SP, A64_SP, 16);
+            }
             a.bl_sym((uint32_t)o.imm);
+            if (has_stk) a.add_any_imm(true, A64_SP, A64_SP, -16);
             a.mov_rr(true, A64_X9, A64_X0); // Sync AAPCS64 return X0 -> RAX (X9)
             break;
-        case IR_CALL_R64:
+        }
+        case IR_CALL_R64: {
+            uint32_t nxt = ir_idx + 1u;
+            while (nxt < ir_cnt && ops[nxt].op == IR_NOP) nxt++;
+            bool has_stk = (nxt < ir_cnt && ops[nxt].op == IR_ADD_RI64 &&
+                            ops[nxt].r1 == RSP && ops[nxt].imm >= 16ULL);
+            if (has_stk) {
+                a.ldr64(6, A64_SP, 0);
+                a.ldr64(7, A64_SP, 8);
+                a.add_any_imm(true, A64_SP, A64_SP, 16);
+            }
             a.blr(d);
+            if (has_stk) a.add_any_imm(true, A64_SP, A64_SP, -16);
             a.mov_rr(true, A64_X9, A64_X0);
             break;
+        }
 
         // ---- String Copy/Set (RDI=X0, RSI=X1, RCX=X3, RAX=X9) ----
         case IR_REP_MOVSB:
@@ -367,7 +399,7 @@ __device__ inline void lower_arm64_warp(
 
     // Pass 1A: Zero-write exact sizing
     Arm64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
-    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op_arm64(i, ops[i], fm, sizer);
+    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op_arm64(i, ops, n, fm, sizer);
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
 
@@ -398,7 +430,7 @@ __device__ inline void lower_arm64_warp(
     Arm64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
     for (uint32_t i = c_s; i < c_e; i++) {
         ir_pos[i] = a.pos;
-        emit_one_ir_op_arm64(i, ops[i], fm, a);
+        emit_one_ir_op_arm64(i, ops, n, fm, a);
     }
     __syncwarp();
 
