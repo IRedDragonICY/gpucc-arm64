@@ -156,7 +156,7 @@ __device__ void opt_o3_single_func(
 {
     IrFuncMeta& fm = d_meta[jid];
     uint32_t n = fm.ir_len;
-    if (n < 4u || n > 16384u) return;
+    if (n < 4u || n > 65536u) return;
     IrOp* ops = d_ir_arena + fm.ir_off;
 
     bool has_call = false;
@@ -1858,18 +1858,52 @@ __global__ void k_arch_d_cleanup_ir(
 
     IrFuncMeta& fm = d_meta[jid];
     uint32_t n = fm.ir_len;
-    if (n < 5u || n > 3584u) return;
+    if (n < 5u || n > 65536u) return;
     IrOp* ops = d_ir_arena + fm.ir_off;
     if (ops[0].op != IR_PUSH || ops[1].op != IR_MOV_RR64 || ops[2].op != IR_PROLOGUE_SUB_RSP)
         return;
 
-    // Bitmap of branch targets (3584 bits = 112 uint32_t = 448 bytes)
-    uint32_t tgt_bm[112];
-    for (int i = 0; i < 112; i++) tgt_bm[i] = 0u;
-    auto mark_tgt = [&](uint32_t t) { if (t < n) tgt_bm[t >> 5] |= (1u << (t & 31u)); };
-    auto is_tgt   = [&](uint32_t t) -> bool { return (t < n) && ((tgt_bm[t >> 5] & (1u << (t & 31u))) != 0u); };
+    // Mark branch targets in ops[i].flags bit 0 (supports functions up to 65536 IR ops with 0 stack RAM!)
+    for (uint32_t i = 0u; i < n; i++) ops[i].flags &= ~1u;
     for (uint32_t i = 0u; i < n; i++) {
-        if (ops[i].op == IR_JMP || ops[i].op == IR_JCC) mark_tgt((uint32_t)ops[i].imm);
+        if ((ops[i].op == IR_JMP || ops[i].op == IR_JCC) && ops[i].imm < n)
+            ops[(uint32_t)ops[i].imm].flags |= 1u;
+    }
+    auto is_tgt = [&](uint32_t t) -> bool { return (t < n) && ((ops[t].flags & 1u) != 0u); };
+
+    // Pass A0: Whole-function dead `rsp` alignment wrapper elimination for pure leaf functions
+    // (0 calls, 0 inline asm/raw bytes, 0 push/pop in body, and RSP only touched by alignment wrappers)
+    bool leaf_rsp_clean = true;
+    for (uint32_t i = 3u; i < n; i++) {
+        const IrOp& o = ops[i];
+        uint8_t op = o.op;
+        if (op == IR_NOP || op == IR_LEAVE || op == IR_RET) continue;
+        if (op == IR_CALL_SYM || op == IR_CALL_R64 || op == IR_INLINE_ASM || op == IR_RAW_BYTES ||
+            op == IR_PUSH || op == IR_POP || op == IR_PROLOGUE_SUB_RSP) {
+            leaf_rsp_clean = false; break;
+        }
+        if ((op_touched_gprs(o) & (1u << RSP)) != 0u) {
+            bool is_wrap =
+                (op == IR_MOV_RR64 && (o.r1 & 15u) == R11 && (o.r2 & 15u) == RSP) ||
+                (op == IR_SUB_RI64 && (o.r1 & 15u) == RSP && o.imm == 16ULL) ||
+                (op == IR_AND_RI64 && (o.r1 & 15u) == RSP && o.imm == 0xFFFFFFFFFFFFFFF0ULL) ||
+                (op == IR_MOV_MR64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == R11 && o.imm == 0ULL) ||
+                (op == IR_MOV_RM64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == RSP && o.imm == 0ULL);
+            if (!is_wrap) { leaf_rsp_clean = false; break; }
+        }
+    }
+    if (leaf_rsp_clean) {
+        for (uint32_t i = 3u; i < n; i++) {
+            IrOp& o = ops[i];
+            uint8_t op = o.op;
+            if ((op == IR_MOV_RR64 && (o.r1 & 15u) == R11 && (o.r2 & 15u) == RSP) ||
+                (op == IR_SUB_RI64 && (o.r1 & 15u) == RSP && o.imm == 16ULL) ||
+                (op == IR_AND_RI64 && (o.r1 & 15u) == RSP && o.imm == 0xFFFFFFFFFFFFFFF0ULL) ||
+                (op == IR_MOV_MR64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == R11 && o.imm == 0ULL) ||
+                (op == IR_MOV_RM64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == RSP && o.imm == 0ULL)) {
+                o.op = IR_NOP;
+            }
+        }
     }
 
     // Pass A: Dead `rsp` call-alignment wrapper elimination (inside-out for nested inlined calls)
@@ -2180,7 +2214,7 @@ __global__ void k_arch_d_cleanup_ir(
         fm.used_callee_mask = new_cmask;
     }
 
-    if (nop_cnt > 0u) {
+    if (nop_cnt > 0u && n <= 3584u) {
         uint16_t map_idx[3585];
         uint32_t w = 0u;
         for (uint32_t i = 0u; i < n; i++) {
