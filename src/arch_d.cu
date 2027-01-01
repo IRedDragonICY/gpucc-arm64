@@ -6196,7 +6196,7 @@ void gpu_run_backend_arch_d(
     if (tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
     extern void gpu_launch_opt_o3(
         uint32_t warp_blocks, const FuncJob* d_jobs, const uint32_t* d_sorted_job_idx,
-        uint32_t num_jobs, IrOp* d_ir_arena, IrFuncMeta* d_meta,
+        const TuEnv* d_envs, uint32_t num_jobs, IrOp* d_ir_arena, IrFuncMeta* d_meta,
         uint32_t* d_ir_bump, uint32_t ir_arena_cap, uint32_t compile_flags);
 
     CUDA_CHECK(cudaEventRecord(P.ev0));
@@ -6205,7 +6205,7 @@ void gpu_run_backend_arch_d(
             d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, d_otr);
         if ((compile_flags & CF_OPT_MASK) != 0u) {
             gpu_launch_opt_o3(
-                warp_blocks, d_jobs, d_vals_out, total_funcs, d_ir_arena, d_meta,
+                warp_blocks, d_jobs, d_vals_out, d_envs, total_funcs, d_ir_arena, d_meta,
                 d_bumps + 1, IR_ARENA_CAP, compile_flags);
         }
     }

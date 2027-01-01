@@ -1544,6 +1544,482 @@ __device__ void opt_o3_single_func(
     }
 }
 
+// ============================================================
+// STAGE -1 (-O2+): GPU-Parallel Constant-Size memcpy/memset Intrinsic Lowering
+// Lowers memcpy(dst, src, 1/2/4/8/16) and memset(dst, 0, 1/2/4/8/16) directly
+// to inline unaligned load/store or 128-bit NEON/SSE ops (zero libc PLT call!).
+// ============================================================
+__device__ __forceinline__ constexpr uint64_t opt_fnv1a_cstr(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    while (*s) { h ^= (uint64_t)(unsigned char)(*s++); h *= 1099511628211ULL; }
+    return h;
+}
+
+__device__ __forceinline__ bool trace_const_reg_back(
+    const IrOp* ops, uint32_t call_idx, uint8_t target_reg, uint64_t& out_val)
+{
+    uint8_t cur_reg = target_reg & 15u;
+    uint32_t lo = (call_idx > 24u) ? (call_idx - 24u) : 0u;
+    for (int32_t k = (int32_t)call_idx - 1; k >= (int32_t)lo; k--) {
+        const IrOp& o = ops[k];
+        uint8_t op = o.op;
+        if (op == IR_NOP) continue;
+        if (op == IR_JMP || op == IR_JCC || op == IR_CALL_SYM || op == IR_CALL_R64 ||
+            op == IR_RET || op == IR_LEAVE || op == IR_PROLOGUE_SUB_RSP ||
+            op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_CLABEL || op == IR_RAW_BYTES)
+            return false;
+        uint16_t wg = op_written_gprs(o);
+        if ((wg & (1u << cur_reg)) == 0u) continue;
+        if ((op == IR_MOV_RI32 || op == IR_MOV_RI64) && (o.r1 & 15u) == cur_reg) {
+            out_val = (op == IR_MOV_RI32) ? (uint64_t)(uint32_t)o.imm : o.imm;
+            return true;
+        }
+        if ((op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR) && (o.r1 & 15u) == cur_reg) {
+            cur_reg = o.r2 & 15u;
+            continue;
+        }
+        if ((op == IR_XOR_RR32 || op == IR_XOR_RR64) && (o.r1 & 15u) == cur_reg && (o.r2 & 15u) == cur_reg) {
+            out_val = 0ULL;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+__global__ void k_arch_d_lower_mem_intrinsics(
+    const FuncJob* __restrict__ d_jobs,
+    const TuEnv* __restrict__ d_envs,
+    uint32_t num_jobs,
+    IrOp* __restrict__ d_ir_arena,
+    IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_bump,
+    uint32_t ir_arena_cap)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= num_jobs) return;
+
+    const IrFuncMeta fm = d_meta[jid];
+    const uint32_t n = fm.ir_len;
+    if (n < 5u || n > 4096u) return;
+    const IrOp* ops = d_ir_arena + fm.ir_off;
+    const TuEnv& env = d_envs[d_jobs[jid].tu_id];
+    const uint32_t nsyms = env.num_syms;
+
+    static constexpr uint64_t H_MEMCPY = opt_fnv1a_cstr("memcpy");
+    static constexpr uint64_t H_MEMSET = opt_fnv1a_cstr("memset");
+
+    uint32_t matches = 0u;
+    for (uint32_t i = 3u; i < n; i++) {
+        if (ops[i].op != IR_CALL_SYM) continue;
+        uint32_t sid = (uint32_t)ops[i].imm;
+        if (sid >= nsyms) continue;
+        uint64_t nh = env.syms[sid].name_hash;
+        uint32_t nl = env.syms[sid].name_len;
+        if (nl == 6u && nh == H_MEMCPY) {
+            uint64_t sz = 0;
+            if (trace_const_reg_back(ops, i, RDX, sz) &&
+                (sz == 1 || sz == 2 || sz == 4 || sz == 8 || sz == 16))
+                matches++;
+        } else if (nl == 6u && nh == H_MEMSET) {
+            uint64_t sz = 0, val = 1;
+            if (trace_const_reg_back(ops, i, RDX, sz) &&
+                trace_const_reg_back(ops, i, RSI, val) && val == 0 &&
+                (sz == 1 || sz == 2 || sz == 4 || sz == 8 || sz == 16))
+                matches++;
+        }
+    }
+    if (matches == 0u) return;
+
+    uint32_t new_cap = n + matches * 3u + 4u;
+    uint32_t new_off = atomicAdd(d_ir_bump, new_cap);
+    if (new_off + new_cap > ir_arena_cap) return;
+    IrOp* nops = d_ir_arena + new_off;
+
+    // 2-pass without huge local table: compute exact offsets on the fly? No, we need branch remap!
+    // Use compact uint16_t old_to_new only for n <= 2048; skip huge functions > 2048 for now.
+    if (n > 2048u) return;
+    uint16_t old_to_new[2049];
+    uint32_t w = 0u;
+
+    for (uint32_t i = 0u; i < n; i++) {
+        old_to_new[i] = (uint16_t)w;
+        const IrOp& o = ops[i];
+        if (o.op == IR_CALL_SYM) {
+            uint32_t sid = (uint32_t)o.imm;
+            if (sid < nsyms) {
+                uint64_t nh = env.syms[sid].name_hash;
+                uint32_t nl = env.syms[sid].name_len;
+                uint64_t sz = 0, val = 1;
+                if (nl == 6u && nh == H_MEMCPY && trace_const_reg_back(ops, i, RDX, sz)) {
+                    if (sz == 1) {
+                        nops[w++] = {IR_MOVZX_RM8, RAX, RSI, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR8, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 2) {
+                        nops[w++] = {IR_MOVZX_RM16, RAX, RSI, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR16, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 4) {
+                        nops[w++] = {IR_MOV_RM32, RAX, RSI, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR32, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 8) {
+                        nops[w++] = {IR_MOV_RM64, RAX, RSI, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR64, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 16) {
+                        nops[w++] = {IR_VLD128, 0u, RSI, 0, 0, 0};
+                        nops[w++] = {IR_VST128, RDI, 0u, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    }
+                } else if (nl == 6u && nh == H_MEMSET &&
+                           trace_const_reg_back(ops, i, RDX, sz) &&
+                           trace_const_reg_back(ops, i, RSI, val) && val == 0) {
+                    if (sz == 1) {
+                        nops[w++] = {IR_MOV_RI32, RAX, 0, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR8, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 2) {
+                        nops[w++] = {IR_MOV_RI32, RAX, 0, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR16, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 4) {
+                        nops[w++] = {IR_MOV_RI32, RAX, 0, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR32, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 8) {
+                        nops[w++] = {IR_MOV_RI64, RAX, 0, 0, 0, 0};
+                        nops[w++] = {IR_MOV_MR64, RDI, RAX, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    } else if (sz == 16) {
+                        nops[w++] = {IR_VZERO, 0u, 0, 0, 0, 0};
+                        nops[w++] = {IR_VST128, RDI, 0u, 0, 0, 0};
+                        nops[w++] = {IR_MOV_RR64, RAX, RDI, 0, 0, 0};
+                        continue;
+                    }
+                }
+            }
+        }
+        nops[w++] = o;
+    }
+    old_to_new[n] = (uint16_t)w;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (ops[i].op == IR_JMP || ops[i].op == IR_JCC) {
+            uint32_t nw = old_to_new[i];
+            uint32_t ot = (uint32_t)ops[i].imm;
+            if (ot <= n) nops[nw].imm = (uint64_t)old_to_new[ot];
+        }
+    }
+    d_meta[jid].ir_off = new_off;
+    d_meta[jid].ir_len = w;
+}
+
+// ============================================================
+// STAGE 0 (-O2+): GPU-Parallel Multi-Round IR Function Inliner
+// Zero-lock, race-free via IrFuncMeta snapshot + append-only d_ir_arena.
+// Inlines small/medium same-TU callees (<= 160 IR ops, <= 512B frame,
+// no stack args, no inline asm/indirect calls/self-recursion) directly
+// into caller IR before Stage 1-4 optimization!
+// ============================================================
+struct InlineSymSlot {
+    uint32_t tu_id;
+    uint32_t sym_id;
+    uint32_t jid; // 0xFFFFFFFFu = empty, 0xFFFFFFFEu = ambiguous/poison
+};
+
+__device__ __forceinline__ bool is_rbp_mem_load_or_lea(uint8_t op) {
+    return op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+           op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+           op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 ||
+           op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_LEA;
+}
+
+__device__ __forceinline__ bool is_rbp_mem_store(uint8_t op) {
+    return op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
+           op == IR_MOVSD_MX || op == IR_MOVSS_MX;
+}
+
+__device__ __forceinline__ bool can_inline_callee(
+    uint32_t callee_jid,
+    uint32_t callee_sym_id,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta_snap,
+    uint32_t& out_frame_size)
+{
+    const IrFuncMeta cm = d_meta_snap[callee_jid];
+    const uint32_t clen = cm.ir_len;
+    if (clen < 5u || clen > 240u) return false;
+    const IrOp* cops = d_ir_arena + cm.ir_off;
+    if (cops[0].op != IR_PUSH || (cops[0].r1 & 15u) != RBP) return false;
+    if (cops[1].op != IR_MOV_RR64 || (cops[1].r1 & 15u) != RBP || (cops[1].r2 & 15u) != RSP) return false;
+    if (cops[2].op != IR_PROLOGUE_SUB_RSP) return false;
+    uint32_t fsz = (uint32_t)((cops[2].imm + 15ULL) & ~15ULL);
+    if (fsz > 512u) return false;
+    if (cops[clen - 2u].op != IR_LEAVE || cops[clen - 1u].op != IR_RET) return false;
+
+    for (uint32_t i = 3u; i < clen; i++) {
+        const IrOp& o = cops[i];
+        uint8_t op = o.op;
+        if ((o.flags & 0x30u) != 0u) return false;
+        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_CLABEL ||
+            op == IR_RAW_BYTES || op == IR_UD2 || op == IR_CALL_R64 ||
+            op == IR_REP_MOVSB || op == IR_REP_STOSB || op == IR_PROLOGUE_SUB_RSP)
+            return false;
+        if (op == IR_CALL_SYM && (uint32_t)o.imm == callee_sym_id) return false; // no self-recursion
+        if (op == IR_RET) {
+            if (i < 4u || cops[i - 1u].op != IR_LEAVE) return false;
+            continue;
+        }
+        if (op == IR_LEAVE) {
+            if (i + 1u >= clen || cops[i + 1u].op != IR_RET) return false;
+            continue;
+        }
+        if (op == IR_JMP || op == IR_JCC) {
+            uint32_t t = (uint32_t)o.imm;
+            if (t < 3u || t > clen - 2u) return false;
+            continue;
+        }
+        if (is_rbp_mem_load_or_lea(op)) {
+            if ((o.r2 & 15u) == RBP) {
+                int32_t disp = (int32_t)(int64_t)o.imm;
+                if (disp >= 0 || disp < -512) return false; // reject incoming stack args / positive FP
+            }
+            if ((o.r1 & 15u) == RBP && op != IR_MOVSD_XM && op != IR_MOVSS_XM) return false;
+        } else if (is_rbp_mem_store(op)) {
+            if ((o.r1 & 15u) == RBP) {
+                int32_t disp = (int32_t)(int64_t)o.imm;
+                if (disp >= 0 || disp < -512) return false;
+            }
+            if ((o.r2 & 15u) == RBP && op != IR_MOVSD_MX && op != IR_MOVSS_MX) return false;
+        } else {
+            uint16_t tg = op_touched_gprs(o);
+            if (tg & (1u << RBP)) return false;
+        }
+    }
+    out_frame_size = fsz;
+    return true;
+}
+
+__global__ void k_build_inline_map(
+    const FuncJob* __restrict__ d_jobs,
+    uint32_t num_jobs,
+    InlineSymSlot* __restrict__ d_ht,
+    uint32_t ht_mask)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= num_jobs) return;
+    uint32_t tu  = d_jobs[jid].tu_id;
+    uint32_t sym = d_jobs[jid].sym_id;
+    uint32_t h = ((tu * 2654435761u) ^ (sym * 2246822519u)) & ht_mask;
+    for (uint32_t p = 0; p <= ht_mask; p++) {
+        uint32_t slot = (h + p) & ht_mask;
+        uint32_t prev = atomicCAS(&d_ht[slot].jid, 0xFFFFFFFFu, jid);
+        if (prev == 0xFFFFFFFFu) {
+            d_ht[slot].tu_id  = tu;
+            d_ht[slot].sym_id = sym;
+            return;
+        }
+        // Check if another thread inserted the exact same (tu_id, sym_id)
+        if (prev != 0xFFFFFFFEu && d_jobs[prev].tu_id == tu && d_jobs[prev].sym_id == sym) {
+            atomicExch(&d_ht[slot].jid, 0xFFFFFFFEu);
+            return;
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t lookup_inline_callee(
+    const FuncJob* __restrict__ d_jobs,
+    const InlineSymSlot* __restrict__ d_ht,
+    uint32_t ht_mask,
+    uint32_t tu_id,
+    uint32_t sym_id)
+{
+    uint32_t h = ((tu_id * 2654435761u) ^ (sym_id * 2246822519u)) & ht_mask;
+    for (uint32_t p = 0; p <= ht_mask; p++) {
+        uint32_t slot = (h + p) & ht_mask;
+        uint32_t jid = d_ht[slot].jid;
+        if (jid == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+        if (jid != 0xFFFFFFFEu && d_jobs[jid].tu_id == tu_id && d_jobs[jid].sym_id == sym_id)
+            return jid;
+    }
+    return 0xFFFFFFFFu;
+}
+
+__global__ void k_arch_d_inline(
+    const FuncJob* __restrict__ d_jobs,
+    uint32_t num_jobs,
+    const InlineSymSlot* __restrict__ d_ht,
+    uint32_t ht_mask,
+    IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta_snap,
+    IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_bump,
+    uint32_t ir_arena_cap)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= num_jobs) return;
+
+    const IrFuncMeta pm = d_meta_snap[jid];
+    const uint32_t n = pm.ir_len;
+    if (n < 5u || n > 2560u) return;
+    const IrOp* pops = d_ir_arena + pm.ir_off;
+    if (pops[0].op != IR_PUSH || (pops[0].r1 & 15u) != RBP ||
+        pops[1].op != IR_MOV_RR64 || (pops[1].r1 & 15u) != RBP || (pops[1].r2 & 15u) != RSP ||
+        pops[2].op != IR_PROLOGUE_SUB_RSP)
+        return;
+
+    const uint32_t my_tu = d_jobs[jid].tu_id;
+    uint32_t cur_frame = (uint32_t)((pops[2].imm + 15ULL) & ~15ULL);
+
+    // Pass 1: Estimate exact growth & count inlineable call sites
+    uint32_t est_len = n;
+    uint32_t added_stack = 0u;
+    uint32_t inline_sites = 0u;
+    for (uint32_t i = 3u; i < n; i++) {
+        if (pops[i].op != IR_CALL_SYM) continue;
+        uint32_t cjid = lookup_inline_callee(d_jobs, d_ht, ht_mask, my_tu, (uint32_t)pops[i].imm);
+        if (cjid == 0xFFFFFFFFu || cjid == jid) continue;
+        uint32_t cfsz = 0u;
+        if (!can_inline_callee(cjid, (uint32_t)pops[i].imm, d_ir_arena, d_meta_snap, cfsz)) continue;
+        uint8_t cmask = d_meta_snap[cjid].used_callee_mask;
+        uint32_t nsave = (uint32_t)__popc((unsigned)cmask);
+        uint32_t save_bytes = ((nsave * 8u) + 15u) & ~15u;
+        uint32_t body_ops = (d_meta_snap[cjid].ir_len - 5u) + nsave * 2u; // minus 3 prologue + 2 epilogue, plus saves/restores
+        if (est_len + body_ops > 3584u) continue;
+        if (added_stack + cfsz + save_bytes > 2048u) continue;
+        est_len += body_ops;
+        added_stack += cfsz + save_bytes;
+        inline_sites++;
+    }
+    if (inline_sites == 0u) return;
+
+    // Allocate fresh immutable output slice in d_ir_arena
+    uint32_t new_off = atomicAdd(d_ir_bump, est_len + 4u);
+    if (new_off + est_len + 4u > ir_arena_cap) return;
+    IrOp* nops = d_ir_arena + new_off;
+
+    static constexpr uint8_t CALLEE_GPRS[5] = {RBX, R12, R13, R14, R15};
+    uint16_t old_to_new[2561];
+    uint16_t c_old_to_new[242];
+    uint32_t w = 0u;
+    uint32_t cur_est = n;
+    uint32_t cur_add_stk = 0u;
+
+    // Copy caller prologue (updated IR_PROLOGUE_SUB_RSP after loop)
+    for (uint32_t i = 0u; i < 3u; i++) {
+        old_to_new[i] = (uint16_t)w;
+        nops[w++] = pops[i];
+    }
+
+    for (uint32_t i = 3u; i < n; i++) {
+        old_to_new[i] = (uint16_t)w;
+        const IrOp& po = pops[i];
+        if (po.op == IR_CALL_SYM) {
+            uint32_t cjid = lookup_inline_callee(d_jobs, d_ht, ht_mask, my_tu, (uint32_t)po.imm);
+            uint32_t cfsz = 0u;
+            if (cjid != 0xFFFFFFFFu && cjid != jid &&
+                can_inline_callee(cjid, (uint32_t)po.imm, d_ir_arena, d_meta_snap, cfsz)) {
+                const IrFuncMeta cm = d_meta_snap[cjid];
+                uint8_t cmask = cm.used_callee_mask;
+                uint32_t nsave = (uint32_t)__popc((unsigned)cmask);
+                uint32_t save_bytes = ((nsave * 8u) + 15u) & ~15u;
+                uint32_t body_ops = (cm.ir_len - 5u) + nsave * 2u;
+                if (cur_est + body_ops <= 3584u && cur_add_stk + cfsz + save_bytes <= 2048u) {
+                    cur_est += body_ops;
+                    int32_t rbp_delta = -(int32_t)(cur_frame + cur_add_stk);
+                    int32_t save_base = -(int32_t)(cur_frame + cur_add_stk + cfsz + 8u);
+                    cur_add_stk += cfsz + save_bytes;
+
+                    // Save callee's used callee-saved registers
+                    int sidx = 0;
+                    for (int r = 0; r < 5; r++) {
+                        if (cmask & (1u << r)) {
+                            nops[w++] = {IR_MOV_MR64, RBP, CALLEE_GPRS[r], 0, 0,
+                                         (uint64_t)(int64_t)(save_base - sidx * 8)};
+                            sidx++;
+                        }
+                    }
+
+                    // Copy callee body (3 .. clen - 3)
+                    const IrOp* cops = d_ir_arena + cm.ir_off;
+                    const uint32_t clen = cm.ir_len;
+                    uint32_t body_w_start = w;
+                    for (uint32_t c = 3u; c < clen - 2u; c++) {
+                        c_old_to_new[c] = (uint16_t)w;
+                        IrOp co = cops[c];
+                        if (co.op == IR_LEAVE && c + 1u < clen && cops[c + 1u].op == IR_RET) {
+                            // Early return -> jump to l_after_body (patched below)
+                            nops[w++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)(clen - 2u)};
+                            c_old_to_new[c + 1u] = (uint16_t)w;
+                            c++; // skip IR_RET
+                            continue;
+                        }
+                        if (is_rbp_mem_load_or_lea(co.op) && (co.r2 & 15u) == RBP) {
+                            int32_t d = (int32_t)(int64_t)co.imm + rbp_delta;
+                            co.imm = (uint64_t)(int64_t)d;
+                        } else if (is_rbp_mem_store(co.op) && (co.r1 & 15u) == RBP) {
+                            int32_t d = (int32_t)(int64_t)co.imm + rbp_delta;
+                            co.imm = (uint64_t)(int64_t)d;
+                        }
+                        nops[w++] = co;
+                    }
+                    uint32_t l_after_body = w;
+                    c_old_to_new[clen - 2u] = (uint16_t)l_after_body;
+                    c_old_to_new[clen - 1u] = (uint16_t)l_after_body;
+
+                    // Patch internal callee branches & early-return jumps
+                    for (uint32_t pw = body_w_start; pw < l_after_body; pw++) {
+                        if (nops[pw].op == IR_JMP || nops[pw].op == IR_JCC) {
+                            uint32_t ct = (uint32_t)nops[pw].imm;
+                            if (ct >= 3u && ct <= clen - 1u)
+                                nops[pw].imm = (uint64_t)c_old_to_new[ct];
+                        }
+                    }
+
+                    // Restore callee's used callee-saved registers
+                    sidx = 0;
+                    for (int r = 0; r < 5; r++) {
+                        if (cmask & (1u << r)) {
+                            nops[w++] = {IR_MOV_RM64, CALLEE_GPRS[r], RBP, 0, 0,
+                                         (uint64_t)(int64_t)(save_base - sidx * 8)};
+                            sidx++;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        nops[w++] = po;
+    }
+    old_to_new[n] = (uint16_t)w;
+
+    // Update caller's IR_PROLOGUE_SUB_RSP with added stack bytes
+    nops[2].imm = (uint64_t)(cur_frame + cur_add_stk);
+
+    // Patch caller's original IR_JMP / IR_JCC targets
+    for (uint32_t i = 3u; i < n; i++) {
+        uint8_t op = pops[i].op;
+        if (op == IR_JMP || op == IR_JCC) {
+            uint32_t nw = old_to_new[i];
+            uint32_t ot = (uint32_t)pops[i].imm;
+            if (ot <= n) nops[nw].imm = (uint64_t)old_to_new[ot];
+        }
+    }
+
+    d_meta[jid].ir_off = new_off;
+    d_meta[jid].ir_len = w;
+}
+
 __global__ void k_arch_d_opt_o3(
     const FuncJob* __restrict__ d_jobs,
     const uint32_t* __restrict__ d_sorted_job_idx,
@@ -1566,6 +2042,7 @@ void gpu_launch_opt_o3(
     uint32_t warp_blocks,
     const FuncJob* d_jobs,
     const uint32_t* d_sorted_job_idx,
+    const TuEnv* d_envs,
     uint32_t num_jobs,
     IrOp* d_ir_arena,
     IrFuncMeta* d_meta,
@@ -1575,6 +2052,46 @@ void gpu_launch_opt_o3(
 {
     uint32_t opt_level = (compile_flags & CF_OPT_MASK) >> CF_OPT_SHIFT;
     if (opt_level == 0u || num_jobs == 0u) return;
+
+    // Stage -1 (-O2+): Constant-size memcpy/memset intrinsic lowering
+    if (opt_level >= 2u && d_envs != nullptr) {
+        uint32_t mem_blocks = (num_jobs + 63u) / 64u;
+        k_arch_d_lower_mem_intrinsics<<<mem_blocks, 64>>>(
+            d_jobs, d_envs, num_jobs, d_ir_arena, d_meta, d_ir_bump, ir_arena_cap);
+    }
+
+    // Stage 0 (-O2+): 3-round GPU-parallel IR function inlining
+    if (opt_level >= 2u && num_jobs > 1u) {
+        static IrFuncMeta*    s_meta_snap = nullptr;
+        static uint32_t       s_snap_cap  = 0u;
+        static InlineSymSlot* s_ht        = nullptr;
+        static uint32_t       s_ht_cap    = 0u;
+
+        if (num_jobs > s_snap_cap) {
+            if (s_meta_snap) cudaFree(s_meta_snap);
+            s_snap_cap = num_jobs < 1024u ? 1024u : num_jobs * 2u;
+            cudaMalloc(&s_meta_snap, s_snap_cap * sizeof(IrFuncMeta));
+        }
+        uint32_t need_ht = 256u;
+        while (need_ht < num_jobs * 2u) need_ht <<= 1;
+        if (need_ht > s_ht_cap) {
+            if (s_ht) cudaFree(s_ht);
+            s_ht_cap = need_ht;
+            cudaMalloc(&s_ht, s_ht_cap * sizeof(InlineSymSlot));
+        }
+        uint32_t ht_mask = need_ht - 1u;
+        cudaMemsetAsync(s_ht, 0xFF, need_ht * sizeof(InlineSymSlot));
+        uint32_t map_blocks = (num_jobs + 127u) / 128u;
+        k_build_inline_map<<<map_blocks, 128>>>(d_jobs, num_jobs, s_ht, ht_mask);
+
+        uint32_t inl_blocks = (num_jobs + 63u) / 64u;
+        for (int round = 0; round < 3; round++) {
+            cudaMemcpyAsync(s_meta_snap, d_meta, num_jobs * sizeof(IrFuncMeta), cudaMemcpyDeviceToDevice);
+            k_arch_d_inline<<<inl_blocks, 64>>>(
+                d_jobs, num_jobs, s_ht, ht_mask, d_ir_arena, s_meta_snap, d_meta, d_ir_bump, ir_arena_cap);
+        }
+    }
+
     uint32_t blocks = (num_jobs + 127u) / 128u;
     if (blocks > warp_blocks) blocks = warp_blocks;
     if (blocks == 0u) blocks = 1u;
