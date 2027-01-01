@@ -754,13 +754,14 @@ __device__ __forceinline__ void a64_emit_alu3(
 }
 
 __device__ __forceinline__ uint32_t try_emit_3addr_arm64(
-    uint32_t i, uint32_t c_e, const IrOp* ops, Arm64Asm& a)
+    uint32_t i, uint32_t c_e, uint32_t n, const IrOp* ops, Arm64Asm& a)
 {
     const IrOp& o0 = ops[i];
     if ((o0.flags & 0x30u) != 0u) return 0u;
 
     auto next_reads_flags = [&](uint32_t after_idx) -> bool {
-        if (after_idx >= c_e) return false;
+        while (after_idx < n && ops[after_idx].op == IR_NOP) after_idx++;
+        if (after_idx >= n) return false;
         uint8_t nop = ops[after_idx].op;
         return (nop == IR_JCC || nop == IR_SETCC);
     };
@@ -823,6 +824,120 @@ __device__ __forceinline__ uint32_t try_emit_3addr_arm64(
                 a64_reg_dead_next(i + 2u, c_e, ops, tmp)) {
                 a64_emit_alu3(o0, xd, xn, xm, a);
                 return 2u;
+            }
+        }
+    }
+    return 0u;
+}
+
+__device__ __forceinline__ bool try_emit_cbz_arm64(
+    uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a)
+{
+    if (i + 1u >= c_e || n > 60000u) return false;
+    const IrOp& o0 = ops[i];
+    const IrOp& o1 = ops[i + 1u];
+    if (o1.op != IR_JCC || (o1.flags & 1u) != 0u) return false;
+    if (o1.r1 != 0x4u && o1.r1 != 0x5u) return false; // JE / JNE only
+    // Ensure flags are not read by the immediately following instruction
+    if (i + 2u < n && (ops[i + 2u].op == IR_JCC || ops[i + 2u].op == IR_SETCC)) return false;
+
+    bool is64 = false;
+    uint8_t rt = 0xFFu;
+    if ((o0.op == IR_TEST_RR64 || o0.op == IR_TEST_RR32) && (o0.r1 & 15u) == (o0.r2 & 15u)) {
+        is64 = (o0.op == IR_TEST_RR64);
+        rt = x64_to_a64_reg(o0.r1);
+    } else if ((o0.op == IR_CMP_RI64 || o0.op == IR_CMP_RI32) && o0.imm == 0ULL) {
+        is64 = (o0.op == IR_CMP_RI64);
+        rt = x64_to_a64_reg(o0.r1);
+    } else {
+        return false;
+    }
+    if (rt == A64_SP) return false;
+    if (o1.r1 == 0x4u) a.cbz(is64, rt, 0);
+    else               a.cbnz(is64, rt, 0);
+    return true;
+}
+
+__device__ __forceinline__ bool a64_extract_mov_or_zero(
+    const IrOp& o, bool& out_is64, uint8_t& out_rd, uint8_t& out_rs)
+{
+    uint8_t op = o.op;
+    if (op == IR_MOV_RR64 || op == IR_MOV_RR32) {
+        out_is64 = (op == IR_MOV_RR64);
+        out_rd = x64_to_a64_reg(o.r1);
+        out_rs = x64_to_a64_reg(o.r2);
+        return (out_rd != A64_SP && out_rs != A64_SP);
+    }
+    if ((op == IR_MOV_RI64 || op == IR_MOV_RI32) && o.imm == 0ULL) {
+        out_is64 = (op == IR_MOV_RI64);
+        out_rd = x64_to_a64_reg(o.r1);
+        out_rs = 31u; // XZR / WZR
+        return (out_rd != A64_SP);
+    }
+    if ((op == IR_XOR_RR64 || op == IR_XOR_RR32) && (o.r1 & 15u) == (o.r2 & 15u)) {
+        out_is64 = (op == IR_XOR_RR64);
+        out_rd = x64_to_a64_reg(o.r1);
+        out_rs = 31u; // XZR / WZR
+        return (out_rd != A64_SP);
+    }
+    return false;
+}
+
+__device__ __forceinline__ uint32_t try_emit_csel_arm64(
+    uint32_t i, uint32_t c_e, const IrOp* __restrict__ ops, Arm64Asm& a)
+{
+    const IrOp& o0 = ops[i];
+    if (o0.op != IR_JCC) return 0u;
+    uint32_t tgt = (uint32_t)o0.imm;
+    uint8_t cond = x64_cc_to_a64(o0.r1);
+
+    // 5-op CSNEG: JCC cc, i+4; MOV dst, src; NEG dst; JMP i+5; MOV dst, src  (abs64 / abs32!)
+    if (i + 4u < c_e && tgt == i + 4u && (ops[i + 4u].flags & 5u) == 5u &&
+        (ops[i + 1u].flags & 1u) == 0u && (ops[i + 2u].flags & 1u) == 0u && (ops[i + 3u].flags & 1u) == 0u) {
+        const IrOp& o1 = ops[i + 1u];
+        const IrOp& o2 = ops[i + 2u];
+        const IrOp& o3 = ops[i + 3u];
+        const IrOp& o4 = ops[i + 4u];
+        if (o3.op == IR_JMP && (uint32_t)o3.imm == i + 5u &&
+            ((o1.op == IR_MOV_RR64 && o2.op == IR_NEG64 && o4.op == IR_MOV_RR64) ||
+             (o1.op == IR_MOV_RR32 && o2.op == IR_NEG32 && o4.op == IR_MOV_RR32)) &&
+            (o1.r1 & 15u) == (o2.r1 & 15u) &&
+            (o1.r1 & 15u) == (o4.r1 & 15u) &&
+            (o1.r2 & 15u) == (o4.r2 & 15u)) {
+            uint8_t rd = x64_to_a64_reg(o1.r1);
+            uint8_t rs = x64_to_a64_reg(o1.r2);
+            if (rd != A64_SP && rs != A64_SP) {
+                a.csneg(o1.op == IR_MOV_RR64, rd, rs, rs, cond);
+                return 5u;
+            }
+        }
+    }
+
+    // 4-op CSEL / CSNEG: JCC cc, i+3; <then>; JMP i+4; <else>
+    if (i + 3u < c_e && tgt == i + 3u && (ops[i + 3u].flags & 5u) == 5u &&
+        (ops[i + 1u].flags & 1u) == 0u && (ops[i + 2u].flags & 1u) == 0u) {
+        const IrOp& o1 = ops[i + 1u];
+        const IrOp& o2 = ops[i + 2u];
+        const IrOp& o3 = ops[i + 3u];
+        if (o2.op == IR_JMP && (uint32_t)o2.imm == i + 4u) {
+            // 4-op CSNEG: JCC cc, i+3; NEG dst; JMP i+4; MOV dst, dst
+            if (((o1.op == IR_NEG64 && o3.op == IR_MOV_RR64) ||
+                 (o1.op == IR_NEG32 && o3.op == IR_MOV_RR32)) &&
+                (o1.r1 & 15u) == (o3.r1 & 15u) && (o1.r1 & 15u) == (o3.r2 & 15u)) {
+                uint8_t rd = x64_to_a64_reg(o1.r1);
+                if (rd != A64_SP) {
+                    a.csneg(o1.op == IR_NEG64, rd, rd, rd, cond);
+                    return 4u;
+                }
+            }
+            // 4-op CSEL: JCC cc, i+3; MOV/ZERO dst, then; JMP i+4; MOV/ZERO dst, else
+            bool is64_t = false, is64_e = false;
+            uint8_t rd_t = 0, rs_t = 0, rd_e = 0, rs_e = 0;
+            if (a64_extract_mov_or_zero(o1, is64_t, rd_t, rs_t) &&
+                a64_extract_mov_or_zero(o3, is64_e, rd_e, rs_e) &&
+                is64_t == is64_e && rd_t == rd_e) {
+                a.csel(is64_t, rd_t, rs_e, rs_t, cond);
+                return 4u;
             }
         }
     }
@@ -896,12 +1011,14 @@ __device__ inline void lower_arm64_warp(
     uint32_t* ir_pos = d_ir_to_byte + fm.ir_off;
 
     uint32_t c_s = 0u, c_e = 0u;
-    if (n < 128u) {
+    if (n <= 256u) {
         if (lane == 0u) { c_s = 0u; c_e = n; }
     } else {
         uint32_t chunk = (n + 31u) >> 5;
+        if (chunk < 64u) chunk = 64u;
         c_s = lane * chunk;
-        c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
+        if (c_s >= n) { c_s = n; c_e = n; }
+        else          { c_e = (c_s + chunk < n) ? (c_s + chunk) : n; }
     }
 
     // Check if SP == FP - sp_fsz is invariant across the entire function body (enables 1-insn [SP, +off] loads/stores!)
@@ -927,12 +1044,22 @@ __device__ inline void lower_arm64_warp(
         }
     }
 
-    // Pass 1A: Zero-write exact sizing (with indexed-mem, 3-addr ALU & LDP/STP pair fusion)
+    // Pass 1A: Zero-write exact sizing (with CSEL/CSNEG, CBZ/CBNZ, indexed-mem, 3-addr ALU & LDP/STP pair fusion)
     Arm64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
     for (uint32_t i = c_s; i < c_e; i++) {
+        uint32_t c_csel = try_emit_csel_arm64(i, c_e, ops, sizer);
+        if (c_csel > 0u) { i += c_csel - 1u; continue; }
+        if (ops[i].op == IR_TEST_RR64 || ops[i].op == IR_TEST_RR32 ||
+            ops[i].op == IR_CMP_RI64 || ops[i].op == IR_CMP_RI32) {
+            Arm64Asm probe{nullptr, 0, 0, nullptr, 0, 0, false};
+            if (try_emit_csel_arm64(i + 1u, c_e, ops, probe) == 0u &&
+                try_emit_cbz_arm64(i, c_e, n, ops, sizer)) {
+                i++; continue;
+            }
+        }
         uint32_t c_idx = try_emit_indexed_arm64(i, c_e, ops, sizer);
         if (c_idx > 0u) { i += c_idx - 1u; continue; }
-        uint32_t c_alu = try_emit_3addr_arm64(i, c_e, ops, sizer);
+        uint32_t c_alu = try_emit_3addr_arm64(i, c_e, n, ops, sizer);
         if (c_alu > 0u) { i += c_alu - 1u; continue; }
         if (try_emit_pair_arm64(i, c_e, ops, sizer)) { i++; continue; }
         emit_one_ir_op_arm64(i, ops, n, fm, sizer, sp_fsz);
@@ -963,17 +1090,34 @@ __device__ inline void lower_arm64_warp(
         return;
     }
 
-    // Pass 1B: Parallel emit into disjoint slices (with indexed-mem, 3-addr ALU & LDP/STP pair fusion)
+    // Pass 1B: Parallel emit into disjoint slices (with CSEL/CSNEG, CBZ/CBNZ, indexed-mem, 3-addr ALU & LDP/STP pair fusion)
     Arm64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
     for (uint32_t i = c_s; i < c_e; i++) {
-        ir_pos[i] = a.pos;
+        uint32_t start_pos = a.pos;
+        ir_pos[i] = start_pos;
+        uint32_t c_csel = try_emit_csel_arm64(i, c_e, ops, a);
+        if (c_csel > 0u) {
+            for (uint32_t k = 0u; k < c_csel; k++) ir_pos[i + k] = start_pos | 0x80000000u;
+            i += c_csel - 1u;
+            continue;
+        }
+        if (ops[i].op == IR_TEST_RR64 || ops[i].op == IR_TEST_RR32 ||
+            ops[i].op == IR_CMP_RI64 || ops[i].op == IR_CMP_RI32) {
+            Arm64Asm probe{nullptr, 0, 0, nullptr, 0, 0, false};
+            if (try_emit_csel_arm64(i + 1u, c_e, ops, probe) == 0u &&
+                try_emit_cbz_arm64(i, c_e, n, ops, a)) {
+                ir_pos[i + 1u] = start_pos | 0x40000000u;
+                i++;
+                continue;
+            }
+        }
         uint32_t c_idx = try_emit_indexed_arm64(i, c_e, ops, a);
         if (c_idx > 0u) {
             for (uint32_t k = 1u; k < c_idx; k++) ir_pos[i + k] = a.pos;
             i += c_idx - 1u;
             continue;
         }
-        uint32_t c_alu = try_emit_3addr_arm64(i, c_e, ops, a);
+        uint32_t c_alu = try_emit_3addr_arm64(i, c_e, n, ops, a);
         if (c_alu > 0u) {
             for (uint32_t k = 1u; k < c_alu; k++) ir_pos[i + k] = a.pos;
             i += c_alu - 1u;
@@ -988,18 +1132,26 @@ __device__ inline void lower_arm64_warp(
     }
     __syncwarp();
 
-    // Pass 2: Parallel B / B.cond branch patching
+    // Pass 2: Parallel B / B.cond / CBZ / CBNZ branch patching
     Arm64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         if (op == IR_JMP) {
+            uint32_t p = ir_pos[i];
+            if (p & 0x80000000u) continue; // fused into CSEL/CSNEG
             uint32_t tgt_ir = (uint32_t)ops[i].imm;
-            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            pa.patch_b(ir_pos[i], tgt_byte);
+            uint32_t tgt_byte = (tgt_ir < n) ? (ir_pos[tgt_ir] & 0x3FFFFFFFu) : tot_code;
+            pa.patch_b(p & 0x3FFFFFFFu, tgt_byte);
         } else if (op == IR_JCC) {
+            uint32_t p = ir_pos[i];
+            if (p & 0x80000000u) continue; // fused into CSEL/CSNEG
             uint32_t tgt_ir = (uint32_t)ops[i].imm;
-            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            pa.patch_b_cond(ir_pos[i], x64_cc_to_a64(ops[i].r1), tgt_byte);
+            uint32_t tgt_byte = (tgt_ir < n) ? (ir_pos[tgt_ir] & 0x3FFFFFFFu) : tot_code;
+            if (p & 0x40000000u) {
+                pa.patch_cbz_cbnz(p & 0x3FFFFFFFu, tgt_byte);
+            } else {
+                pa.patch_b_cond(p & 0x3FFFFFFFu, x64_cc_to_a64(ops[i].r1), tgt_byte);
+            }
         }
     }
     __syncwarp();

@@ -146,6 +146,18 @@ struct Arm64Asm {
         uint32_t imm19 = ((uint32_t)(byte_off >> 2)) & 0x7FFFFu;
         emit32((sf ? 0xB4000000u : 0x34000000u) | (imm19 << 5) | (rt & 31u));
     }
+    __device__ __forceinline__ void cbnz(bool sf, uint8_t rt, int32_t byte_off) {
+        uint32_t imm19 = ((uint32_t)(byte_off >> 2)) & 0x7FFFFu;
+        emit32((sf ? 0xB5000000u : 0x35000000u) | (imm19 << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void csel(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
+        emit32((sf ? 0x9A800000u : 0x1A800000u) | ((uint32_t)(rm & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void csneg(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
+        emit32((sf ? 0xDA800400u : 0x5A800400u) | ((uint32_t)(rm & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void patch_b(uint32_t at, uint32_t target_byte) {
         int32_t diff = (int32_t)target_byte - (int32_t)at;
         uint32_t imm26 = ((uint32_t)(diff >> 2)) & 0x03FFFFFFu;
@@ -155,6 +167,14 @@ struct Arm64Asm {
         int32_t diff = (int32_t)target_byte - (int32_t)at;
         uint32_t imm19 = ((uint32_t)(diff >> 2)) & 0x7FFFFu;
         patch32(at, 0x54000000u | (imm19 << 5) | (cond & 15u));
+    }
+    __device__ __forceinline__ void patch_cbz_cbnz(uint32_t at, uint32_t target_byte) {
+        if (!buf || at + 4u > cap) return;
+        uint32_t insn = (uint32_t)buf[at] | ((uint32_t)buf[at + 1u] << 8) |
+                        ((uint32_t)buf[at + 2u] << 16) | ((uint32_t)buf[at + 3u] << 24);
+        int32_t diff = (int32_t)target_byte - (int32_t)at;
+        uint32_t imm19 = ((uint32_t)(diff >> 2)) & 0x7FFFFu;
+        patch32(at, (insn & ~0x00FFFFE0u) | (imm19 << 5));
     }
 
     // ---- Moves & Immediates ----
