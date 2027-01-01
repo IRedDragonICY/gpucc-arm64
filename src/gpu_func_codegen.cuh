@@ -6329,10 +6329,45 @@ struct FuncCompilerT {
         uint32_t tpl_tok_e = cur.pos;
 
         // Fast path: empty barrier `asm volatile("" ::: "memory")` or `OPTIMIZER_HIDE_VAR`
+        // Also on ARM64: architectural prefetch/hint/barrier templates (`prfm ...`, `nop`, `yield`, `dmb`, `dsb`, `isb`)
+        // with no outputs -> lower directly as compiler barrier without invoking x86 /usr/bin/as!
         bool all_ws = true;
+        uint32_t first_non_ws = tpl_len;
         for (uint32_t i = 0; i < tpl_len; i++) {
             char c = tpl[i];
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { all_ws = false; break; }
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { all_ws = false; first_non_ws = i; break; }
+        }
+        bool arm64_hint_asm = false;
+        if (!all_ws && !is_goto && (env->compile_flags & CF_TARGET_ARM64)) {
+            const char* p = tpl + first_non_ws;
+            uint32_t rem = tpl_len - first_non_ws;
+            auto starts_ci = [&](const char* kw) -> bool {
+                uint32_t k = 0;
+                while (kw[k]) {
+                    if (k >= rem) return false;
+                    char c = p[k];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                    if (c != kw[k]) return false;
+                    k++;
+                }
+                if (k == rem) return true;
+                char next = p[k];
+                return next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == ';';
+            };
+            if (starts_ci("prfm") || starts_ci("nop") || starts_ci("yield") ||
+                starts_ci("wfe") || starts_ci("wfi") || starts_ci("sev") || starts_ci("sevl") ||
+                starts_ci("hint") || starts_ci("dmb") || starts_ci("dsb") || starts_ci("isb")) {
+                // Only fast-path if there are no output operands (empty outputs before 2nd colon or no colons)
+                if (cur.pos >= cur.end || cur.kind() != TK_COLON || cur.kind(1) == TK_COLON) {
+                    arm64_hint_asm = true;
+                }
+            }
+        }
+        if (arm64_hint_asm) {
+            a.asm_barrier();
+            cur = saved_cur;
+            cur.pos = after_semi;
+            return;
         }
         if (all_ws && !is_goto) {
             // Handle tied input->output empty-template asm such as Linux `RELOC_HIDE` / `SHIFT_PERCPU_PTR`:

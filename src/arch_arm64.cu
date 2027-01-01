@@ -140,6 +140,9 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
             } else if (s == A64_SP) {
                 a.mov_rr(true, A64_IP0, A64_SP);
                 a.add_rr(true, d, d, A64_IP0);
+            } else if (ir_idx + 1 < ir_cnt && ops[ir_idx + 1].op == IR_SETCC &&
+                       (ops[ir_idx + 1].r1 == CC_B || ops[ir_idx + 1].r1 == CC_O)) {
+                a.adds_rr(true, d, d, s);
             } else {
                 a.add_rr(true, d, d, s);
             }
@@ -155,6 +158,9 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
             } else if (s == A64_SP) {
                 a.mov_rr(true, A64_IP0, A64_SP);
                 a.sub_rr(true, d, d, A64_IP0);
+            } else if (ir_idx + 1 < ir_cnt && ops[ir_idx + 1].op == IR_SETCC &&
+                       (ops[ir_idx + 1].r1 == CC_B || ops[ir_idx + 1].r1 == CC_O)) {
+                a.subs_rr(true, d, d, s);
             } else {
                 a.sub_rr(true, d, d, s);
             }
@@ -166,8 +172,22 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_TEST_RR64: a.ands_rr(true, A64_ZR, d, s); break;
 
         // ---- 32-bit ALU reg-reg ----
-        case IR_ADD_RR32:  a.add_rr(false, d, d, s); break;
-        case IR_SUB_RR32:  a.sub_rr(false, d, d, s); break;
+        case IR_ADD_RR32:
+            if (ir_idx + 1 < ir_cnt && ops[ir_idx + 1].op == IR_SETCC &&
+                (ops[ir_idx + 1].r1 == CC_B || ops[ir_idx + 1].r1 == CC_O)) {
+                a.adds_rr(false, d, d, s);
+            } else {
+                a.add_rr(false, d, d, s);
+            }
+            break;
+        case IR_SUB_RR32:
+            if (ir_idx + 1 < ir_cnt && ops[ir_idx + 1].op == IR_SETCC &&
+                (ops[ir_idx + 1].r1 == CC_B || ops[ir_idx + 1].r1 == CC_O)) {
+                a.subs_rr(false, d, d, s);
+            } else {
+                a.sub_rr(false, d, d, s);
+            }
+            break;
         case IR_AND_RR32:  a.and_rr(false, d, d, s); break;
         case IR_OR_RR32:   a.orr_rr(false, d, d, s); break;
         case IR_XOR_RR32:  a.eor_rr(false, d, d, s); break;
@@ -227,8 +247,28 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
             break;
 
         // ---- Multiply & Divide (x86 implicit RAX=X9, RDX=X2) ----
-        case IR_IMUL_RR64:  a.mul(true, d, d, s); break;
-        case IR_IMUL_RR32:  a.mul(false, d, d, s); break;
+        case IR_IMUL_RR64:
+            if (ir_idx + 1 < ir_cnt && ops[ir_idx + 1].op == IR_SETCC && ops[ir_idx + 1].r1 == CC_O) {
+                a.smulh(A64_IP0, d, s);
+                a.mul(true, d, d, s);
+                a.asr_imm64(A64_IP1, d, 63);
+                a.subs_rr(true, A64_ZR, A64_IP0, A64_IP1);
+            } else {
+                a.mul(true, d, d, s);
+            }
+            break;
+        case IR_IMUL_RR32:
+            if (ir_idx + 1 < ir_cnt && ops[ir_idx + 1].op == IR_SETCC && ops[ir_idx + 1].r1 == CC_O) {
+                a.sxtw64(A64_IP0, d);
+                a.sxtw64(A64_IP1, s);
+                a.mul(true, A64_IP0, A64_IP0, A64_IP1);
+                a.mov_rr(false, d, A64_IP0);
+                a.sxtw64(A64_IP1, d);
+                a.subs_rr(true, A64_ZR, A64_IP0, A64_IP1);
+            } else {
+                a.mul(false, d, d, s);
+            }
+            break;
         case IR_IMUL_RRI64: a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.mul(true, d, s, A64_IP0); break;
         case IR_IDIV64:
             a.sdiv(true, A64_IP0, A64_X9, d);
@@ -272,7 +312,18 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_SAR_I64:  a.asr_imm64(d, d, o.r2); break;
 
         // ---- Branches & Calls ----
-        case IR_SETCC:    a.cset(s, x64_cc_to_a64(o.r1)); break;
+        case IR_SETCC: {
+            uint8_t cond = x64_cc_to_a64(o.r1);
+            if (ir_idx > 0) {
+                uint8_t pop = ops[ir_idx - 1].op;
+                if ((pop == IR_ADD_RR64 || pop == IR_ADD_RR32) && o.r1 == CC_B)
+                    cond = 0x2u; // ARM64 ADDS carry-out is C=1 (CS)
+                else if ((pop == IR_IMUL_RR64 || pop == IR_IMUL_RR32) && o.r1 == CC_O)
+                    cond = 0x1u; // NE from high-bits comparison above
+            }
+            a.cset(s, cond);
+            break;
+        }
         case IR_JMP:      a.b_imm26(0); break;
         case IR_JCC:      a.b_cond(x64_cc_to_a64(o.r1), 0); break;
         case IR_CALL_SYM: {

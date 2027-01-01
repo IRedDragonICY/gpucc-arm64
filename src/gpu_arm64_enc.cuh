@@ -224,6 +224,12 @@ struct Arm64Asm {
     __device__ __forceinline__ void add_rr(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
         emit32((sf ? 0x8B000000u : 0x0B000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
+    __device__ __forceinline__ void adds_rr(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
+        emit32((sf ? 0xAB000000u : 0x2B000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void smulh(uint8_t rd, uint8_t rn, uint8_t rm) {
+        emit32(0x9B407C00u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void sub_rr(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
         emit32((sf ? 0xCB000000u : 0x4B000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }

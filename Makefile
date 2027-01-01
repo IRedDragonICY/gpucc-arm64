@@ -52,6 +52,10 @@ test: all
 		./build/gpucc --target=aarch64-linux-gnu -O3 --sysroot=/usr/aarch64-linux-gnu -c tests/c99_torture.c -o build/test_c99_torture_arm64.o && \
 		aarch64-linux-gnu-gcc build/test_c99_torture_arm64.o -lm -o build/test_c99_torture_arm64 && \
 		qemu-aarch64-static -L /usr/aarch64-linux-gnu build/test_c99_torture_arm64; \
+		echo "==> Running LIVE AArch64 -O3 kernel_features_test suite (qemu-aarch64-static)..."; \
+		./build/gpucc --target=aarch64-linux-gnu -O3 --sysroot=/usr/aarch64-linux-gnu -D__GNUC__=13 -funsigned-char -c tests/kernel_features_test.c -o build/test_kernel_features_arm64.o && \
+		aarch64-linux-gnu-gcc build/test_kernel_features_arm64.o -o build/test_kernel_features_arm64 && \
+		qemu-aarch64-static -L /usr/aarch64-linux-gnu build/test_kernel_features_arm64; \
 	fi
 	@echo "==> All test suites passed!"
 
