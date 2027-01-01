@@ -6354,12 +6354,16 @@ struct FuncCompilerT {
                 char next = p[k];
                 return next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == ';';
             };
-            if (starts_ci("prfm") || starts_ci("nop") || starts_ci("yield") ||
-                starts_ci("wfe") || starts_ci("wfi") || starts_ci("sev") || starts_ci("sevl") ||
-                starts_ci("hint") || starts_ci("dmb") || starts_ci("dsb") || starts_ci("isb")) {
+            bool is_pure_hint = (starts_ci("prfm") || starts_ci("nop") || starts_ci("yield") || starts_ci("hint"));
+            bool is_barrier_hint = (starts_ci("wfe") || starts_ci("wfi") || starts_ci("sev") ||
+                                    starts_ci("sevl") || starts_ci("dmb") || starts_ci("dsb") || starts_ci("isb"));
+            if (is_pure_hint || is_barrier_hint) {
                 // Only fast-path if there are no output operands (empty outputs before 2nd colon or no colons)
                 if (cur.pos >= cur.end || cur.kind() != TK_COLON || cur.kind(1) == TK_COLON) {
-                    arm64_hint_asm = true;
+                    if (is_barrier_hint) a.asm_barrier();
+                    cur = saved_cur;
+                    cur.pos = after_semi;
+                    return;
                 }
             }
         }

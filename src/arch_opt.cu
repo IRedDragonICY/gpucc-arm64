@@ -206,7 +206,7 @@ __device__ void opt_o3_single_func(
     uint16_t func_touched_gprs = 0u;
     for (uint32_t i = 0; i < n; i++) {
         uint8_t op = ops[i].op;
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) return;
+        if (op == IR_INLINE_ASM || op == IR_RAW_BYTES) return;
         if (op == IR_CALL_SYM || op == IR_CALL_R64) has_call = true;
         if (op == IR_REP_MOVSB || op == IR_REP_STOSB) has_rep = true;
         func_touched_gprs |= op_touched_gprs(ops[i]);
