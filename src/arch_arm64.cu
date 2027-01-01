@@ -132,8 +132,33 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_MOV_SYM_32S:   a.adrp_add_reloc(d, (uint32_t)o.imm, 0, REL_SYM); break;
 
         // ---- 64-bit ALU reg-reg ----
-        case IR_ADD_RR64:  a.add_rr(true, d, d, s); break;
-        case IR_SUB_RR64:  a.sub_rr(true, d, d, s); break;
+        case IR_ADD_RR64:
+            if (d == A64_SP) {
+                a.mov_rr(true, A64_IP0, A64_SP);
+                a.add_rr(true, A64_IP0, A64_IP0, s);
+                a.mov_rr(true, A64_SP, A64_IP0);
+            } else if (s == A64_SP) {
+                a.mov_rr(true, A64_IP0, A64_SP);
+                a.add_rr(true, d, d, A64_IP0);
+            } else {
+                a.add_rr(true, d, d, s);
+            }
+            break;
+        case IR_SUB_RR64:
+            if (d == A64_SP) {
+                // C99 VLA / alloca: subtract from SP via IP0 and enforce 16-byte SP alignment
+                a.mov_rr(true, A64_IP0, A64_SP);
+                a.sub_rr(true, A64_IP0, A64_IP0, s);
+                a.mov_imm64(A64_IP1, ~15ULL);
+                a.and_rr(true, A64_IP0, A64_IP0, A64_IP1);
+                a.mov_rr(true, A64_SP, A64_IP0);
+            } else if (s == A64_SP) {
+                a.mov_rr(true, A64_IP0, A64_SP);
+                a.sub_rr(true, d, d, A64_IP0);
+            } else {
+                a.sub_rr(true, d, d, s);
+            }
+            break;
         case IR_AND_RR64:  a.and_rr(true, d, d, s); break;
         case IR_OR_RR64:   a.orr_rr(true, d, d, s); break;
         case IR_XOR_RR64:  a.eor_rr(true, d, d, s); break;

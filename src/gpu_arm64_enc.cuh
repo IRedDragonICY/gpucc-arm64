@@ -74,6 +74,8 @@ __device__ __forceinline__ uint8_t x64_cc_to_a64(uint8_t cc) {
         case CC_NS: return 0x5; // PL
         case CC_O:  return 0x6; // VS
         case CC_NO: return 0x7; // VC
+        case CC_P:  return 0x6; // VS (AArch64 FCMP sets V=1 on unordered/NaN)
+        case CC_NP: return 0x7; // VC (AArch64 FCMP sets V=0 on ordered/non-NaN)
         case CC_A:  return 0x8; // HI (unsigned >)
         case CC_BE: return 0x9; // LS (unsigned <=)
         case CC_GE: return 0xA; // GE (signed >=)
