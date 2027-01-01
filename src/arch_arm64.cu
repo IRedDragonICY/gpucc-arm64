@@ -47,9 +47,9 @@ __device__ __forceinline__ bool emit_a64_logic_imm(
 }
 
 struct A64ExtRegs {
-    int32_t  disp[7];
-    uint8_t  kind[7];      // 1=i64, 2=i32s, 3=u32, 5=u8, 6=i8, 8=u16, 9=i16
-    uint8_t  a64_reg[7];   // X14, X15 (leaf only), X24..X28 (callee-saved)
+    int32_t  disp[12];
+    uint8_t  kind[12];     // 1=i64, 2=i32s, 3=u32, 5=u8, 6=i8, 8=u16, 9=i16, 11..14=mixed
+    uint8_t  a64_reg[12];  // X12..X15, X30, X6..X7 (leaf only), X24..X28 (callee-saved)
     int      n;
     int      n_cs;         // count of regs >= 24
     int32_t  ext_save_base; // -(orig_fsz + 8)
@@ -184,7 +184,7 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
                 int32_t eoffs[5];
                 int ecnt = 0;
                 for (int j = 0; j < ext->n; j++) {
-                    if (ext->a64_reg[j] >= 24u) {
+                    if (ext->a64_reg[j] >= 24u && ext->a64_reg[j] <= 28u) {
                         eregs[ecnt] = ext->a64_reg[j];
                         eoffs[ecnt] = ext->ext_save_base - ecnt * 8;
                         ecnt++;
@@ -238,7 +238,7 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
                 int32_t eoffs[5];
                 int ecnt = 0;
                 for (int j = 0; j < ext->n; j++) {
-                    if (ext->a64_reg[j] >= 24u) {
+                    if (ext->a64_reg[j] >= 24u && ext->a64_reg[j] <= 28u) {
                         eregs[ecnt] = ext->a64_reg[j];
                         eoffs[ecnt] = ext->ext_save_base - ecnt * 8;
                         ecnt++;
@@ -695,7 +695,8 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
             }
             a.bl_sym((uint32_t)o.imm);
             if (has_stk) a.add_any_imm(true, A64_SP, A64_SP, -16);
-            a.mov_rr(true, A64_X9, A64_X0); // Sync AAPCS64 return X0 -> RAX (X9)
+            if (!a64_reg_dead_next(ir_idx + 1u, ir_cnt, ops, RAX))
+                a.mov_rr(true, A64_X9, A64_X0); // Sync AAPCS64 return X0 -> RAX (X9)
             break;
         }
         case IR_CALL_R64: {
@@ -710,7 +711,8 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
             }
             a.blr(d);
             if (has_stk) a.add_any_imm(true, A64_SP, A64_SP, -16);
-            a.mov_rr(true, A64_X9, A64_X0);
+            if (!a64_reg_dead_next(ir_idx + 1u, ir_cnt, ops, RAX))
+                a.mov_rr(true, A64_X9, A64_X0);
             break;
         }
 
@@ -1184,6 +1186,77 @@ __device__ __forceinline__ uint32_t try_emit_3addr_arm64(
         return (nop == IR_JCC || nop == IR_SETCC);
     };
 
+    // Pattern 0a (Wave 10B): MOV tmp, src1; MOV RCX, src2; SHL/SHR/SAR_CL tmp [; MOV dst, tmp]
+    if ((o0.op == IR_MOV_RR64 || o0.op == IR_MOV_RR32) && i + 2u < c_e) {
+        const IrOp& o1 = ops[i + 1u];
+        const IrOp& o2 = ops[i + 2u];
+        bool is64 = false, uses_r2 = false, uses_cl = false;
+        if ((o1.op == IR_MOV_RR64 || o1.op == IR_MOV_RR32) && (o1.flags & 0x31u) == 0u &&
+            (o1.r1 & 15u) == RCX && (o2.flags & 0x31u) == 0u &&
+            a64_is_alu3_op(o2.op, is64, uses_r2, uses_cl) && uses_cl) {
+            uint8_t tmp = o0.r1 & 15u, src1 = o0.r2 & 15u, src2 = o1.r2 & 15u;
+            if (tmp != RCX && (o2.r1 & 15u) == tmp && (!is64 || o0.op == IR_MOV_RR64)) {
+                uint8_t xn = x64_to_a64_reg(src1);
+                uint8_t xm = (src2 == tmp) ? xn : x64_to_a64_reg(src2);
+                if (xn != A64_SP && xm != A64_SP) {
+                    if (i + 3u < c_e) {
+                        const IrOp& o3 = ops[i + 3u];
+                        bool mov_ok = (o3.op == IR_MOV_RR64) || (!is64 && o3.op == IR_MOV_RR32);
+                        if (mov_ok && (o3.flags & 0x31u) == 0u && (o3.r2 & 15u) == tmp &&
+                            !next_reads_flags(i + 4u) &&
+                            a64_reg_dead_next(i + 4u, c_e, ops, RCX)) {
+                            uint8_t dst = o3.r1 & 15u;
+                            uint8_t xd = x64_to_a64_reg(dst);
+                            if (xd != A64_SP && (dst == tmp || a64_reg_dead_next(i + 4u, c_e, ops, tmp))) {
+                                a64_emit_alu3(o2, xd, xn, xm, a);
+                                return 4u;
+                            }
+                        }
+                    }
+                    uint8_t xd = x64_to_a64_reg(tmp);
+                    if (xd != A64_SP && !next_reads_flags(i + 3u) &&
+                        a64_reg_dead_next(i + 3u, c_e, ops, RCX)) {
+                        a64_emit_alu3(o2, xd, xn, xm, a);
+                        return 3u;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 0b (Wave 10B): MOV RCX, src2; SHL/SHR/SAR_CL tmp [; MOV dst, tmp]
+    if ((o0.op == IR_MOV_RR64 || o0.op == IR_MOV_RR32) && (o0.r1 & 15u) == RCX && i + 1u < c_e) {
+        const IrOp& o1 = ops[i + 1u];
+        bool is64 = false, uses_r2 = false, uses_cl = false;
+        if ((o1.flags & 0x31u) == 0u && a64_is_alu3_op(o1.op, is64, uses_r2, uses_cl) && uses_cl) {
+            uint8_t tmp = o1.r1 & 15u, src2 = o0.r2 & 15u;
+            if (tmp != RCX) {
+                uint8_t xn = x64_to_a64_reg(tmp);
+                uint8_t xm = x64_to_a64_reg(src2);
+                if (xn != A64_SP && xm != A64_SP) {
+                    if (i + 2u < c_e) {
+                        const IrOp& o2 = ops[i + 2u];
+                        bool mov_ok = (o2.op == IR_MOV_RR64) || (!is64 && o2.op == IR_MOV_RR32);
+                        if (mov_ok && (o2.flags & 0x31u) == 0u && (o2.r2 & 15u) == tmp &&
+                            !next_reads_flags(i + 3u) &&
+                            a64_reg_dead_next(i + 3u, c_e, ops, RCX)) {
+                            uint8_t dst = o2.r1 & 15u;
+                            uint8_t xd = x64_to_a64_reg(dst);
+                            if (xd != A64_SP && (dst == tmp || a64_reg_dead_next(i + 3u, c_e, ops, tmp))) {
+                                a64_emit_alu3(o1, xd, xn, xm, a);
+                                return 3u;
+                            }
+                        }
+                    }
+                    if (!next_reads_flags(i + 2u) && a64_reg_dead_next(i + 2u, c_e, ops, RCX)) {
+                        a64_emit_alu3(o1, xn, xn, xm, a);
+                        return 2u;
+                    }
+                }
+            }
+        }
+    }
+
     // Pattern A: MOV_RR64/32 tmp, src1; ALU tmp, [src2] [; MOV_RR64/32 dst, tmp]
     if ((o0.op == IR_MOV_RR64 || o0.op == IR_MOV_RR32) && i + 1u < c_e) {
         const IrOp& o1 = ops[i + 1u];
@@ -1435,6 +1508,81 @@ __device__ __forceinline__ uint32_t try_emit_ext_fuse_arm64(
                         return 2u;
                     }
                 }
+                // 1h. Wave 10C 2-op: ext_load tmp, xext; MOV_RR64/32 dst, tmp -> mov xdst/wdst, xext
+                if ((o1.op == IR_MOV_RR64 || o1.op == IR_MOV_RR32) && (o1.r2 & 15u) == tmp &&
+                    (o1.op == IR_MOV_RR32 || is64_val)) {
+                    uint8_t dst = o1.r1 & 15u;
+                    uint8_t xd = x64_to_a64_reg(dst);
+                    if (xd != A64_SP && (dst == tmp || a64_reg_dead_next(i + 2u, c_e, ops, tmp))) {
+                        a.mov_rr(o1.op == IR_MOV_RR64, xd, xe);
+                        return 2u;
+                    }
+                }
+                // 1k. Wave 10D 2-op: ext_load tmp, xe1; ext_store [rbp, ext2], tmp -> mov xe2, xe1
+                if ((o1.op == IR_MOV_MR64 || o1.op == IR_MOV_MR32) &&
+                    (o1.r1 & 15u) == RBP && (o1.r2 & 15u) == tmp && (int32_t)(int64_t)o1.imm < 0 &&
+                    a64_reg_dead_next(i + 2u, c_e, ops, tmp)) {
+                    int ei2 = ext->find((int32_t)(int64_t)o1.imm);
+                    if (ei2 >= 0) {
+                        uint8_t k2 = ext->kind[ei2];
+                        bool ok64 = (o1.op == IR_MOV_MR64 && is64_val && k2 == 1u);
+                        bool ok32 = (o1.op == IR_MOV_MR32 && (k2 == 3u || k2 == 4u || k2 == 12u));
+                        if (ok64 || ok32) {
+                            a.mov_rr(ok64, ext->a64_reg[ei2], xe);
+                            return 2u;
+                        }
+                    }
+                }
+                // 1i. Wave 10C 3-op RMW on ext reg: ext_load tmp; ALU tmp, ...; ext_store [rbp, same_ext], tmp -> 1-insn ALU xext, ...
+                if (i + 2u < c_e && (ops[i + 2u].flags & 0x31u) == 0u) {
+                    const IrOp& o2 = ops[i + 2u];
+                    bool alu64 = false, alu_r2 = false, alu_cl = false;
+                    if (a64_is_alu3_op(o1.op, alu64, alu_r2, alu_cl) && (o1.r1 & 15u) == tmp &&
+                        (!alu64 || is64_val) &&
+                        ((alu64 && o2.op == IR_MOV_MR64 && k == 1u) ||
+                         (!alu64 && o2.op == IR_MOV_MR32 && (k == 3u || k == 4u || k == 12u))) &&
+                        (o2.r1 & 15u) == RBP && (o2.r2 & 15u) == tmp &&
+                        (int32_t)(int64_t)o2.imm == (int32_t)(int64_t)o0.imm &&
+                        !next_reads_flags(i + 3u) &&
+                        a64_reg_dead_next(i + 3u, c_e, ops, tmp)) {
+                        uint8_t xm = 0u;
+                        if (alu_r2) xm = ((o1.r2 & 15u) == tmp) ? xe : x64_to_a64_reg(o1.r2);
+                        else if (alu_cl) xm = (RCX == tmp) ? xe : x64_to_a64_reg(RCX);
+                        if ((!alu_r2 && !alu_cl) || xm != A64_SP) {
+                            a64_emit_alu3(o1, xe, xe, xm, a);
+                            return 3u;
+                        }
+                    }
+                }
+                // 1j. Wave 10D 2-op/3-op: ext_load tmp, xe; ALU tmp, [src2/imm] [; MOV_RR dst, tmp] -> 1-insn 3-addr ALU xdst, xe, ...
+                {
+                    bool alu64 = false, alu_r2 = false, alu_cl = false;
+                    if (a64_is_alu3_op(o1.op, alu64, alu_r2, alu_cl) && (o1.r1 & 15u) == tmp &&
+                        (!alu64 || is64_val)) {
+                        uint8_t xm = 0u;
+                        if (alu_r2) xm = ((o1.r2 & 15u) == tmp) ? xe : x64_to_a64_reg(o1.r2);
+                        else if (alu_cl) xm = (RCX == tmp) ? xe : x64_to_a64_reg(RCX);
+                        if ((!alu_r2 && !alu_cl) || xm != A64_SP) {
+                            if (i + 2u < c_e && (ops[i + 2u].flags & 0x31u) == 0u) {
+                                const IrOp& o2 = ops[i + 2u];
+                                bool mov_ok = (o2.op == IR_MOV_RR64) || (!alu64 && o2.op == IR_MOV_RR32);
+                                if (mov_ok && (o2.r2 & 15u) == tmp && !next_reads_flags(i + 3u)) {
+                                    uint8_t dst = o2.r1 & 15u;
+                                    uint8_t xd = x64_to_a64_reg(dst);
+                                    if (xd != A64_SP && (dst == tmp || a64_reg_dead_next(i + 3u, c_e, ops, tmp))) {
+                                        a64_emit_alu3(o1, xd, xe, xm, a);
+                                        return 3u;
+                                    }
+                                }
+                            }
+                            uint8_t xd = x64_to_a64_reg(tmp);
+                            if (xd != A64_SP && !next_reads_flags(i + 2u)) {
+                                a64_emit_alu3(o1, xd, xe, xm, a);
+                                return 2u;
+                            }
+                        }
+                    }
+                }
                 // 1g. Wave 9D 3-op: MOVSXD_RM tmp, [rbp, ext]; ADD_RR64 tmp, base; LOAD dst, [tmp, 0] -> ldr* [x_base, w_ext, sxtw]
                 if (o0.op == IR_MOVSXD_RM && (k == 2u || k == 11u || k == 12u) &&
                     i + 2u < c_e && (ops[i + 2u].flags & 0x31u) == 0u &&
@@ -1466,9 +1614,10 @@ __device__ __forceinline__ uint32_t try_emit_ext_fuse_arm64(
         int ei = ext->find((int32_t)(int64_t)o1.imm);
         if (ei >= 0) {
             bool is64 = false, uses_r2 = false, uses_cl = false;
+            uint8_t k = ext->kind[ei];
+            uint8_t xe = ext->a64_reg[ei];
             if (a64_is_alu3_op(o0.op, is64, uses_r2, uses_cl)) {
                 uint8_t tmp = o0.r1 & 15u;
-                uint8_t k = ext->kind[ei];
                 bool match = (is64 && o1.op == IR_MOV_MR64 && k == 1u) ||
                              (!is64 && o1.op == IR_MOV_MR32 && (k == 3u || k == 4u || k == 12u));
                 if (match && (o1.r2 & 15u) == tmp && !next_reads_flags(i + 2u) &&
@@ -1476,7 +1625,32 @@ __device__ __forceinline__ uint32_t try_emit_ext_fuse_arm64(
                     uint8_t xn = x64_to_a64_reg(tmp);
                     uint8_t xm = uses_r2 ? x64_to_a64_reg(o0.r2 & 15u) : (uses_cl ? x64_to_a64_reg(RCX) : 0u);
                     if (xn != A64_SP && ((!uses_r2 && !uses_cl) || xm != A64_SP)) {
-                        a64_emit_alu3(o0, ext->a64_reg[ei], xn, xm, a);
+                        a64_emit_alu3(o0, xe, xn, xm, a);
+                        return 2u;
+                    }
+                }
+            }
+            // 2b. Wave 10C: MOV_RI/MOV_RR/LOAD tmp; ext_store [RBP, ext], tmp -> direct into xe!
+            if ((o0.op == IR_MOV_RI64 || o0.op == IR_MOV_RI32 ||
+                 o0.op == IR_MOV_RR64 || o0.op == IR_MOV_RR32 ||
+                 o0.op == IR_MOV_RM64 || o0.op == IR_MOV_RM32) &&
+                (o1.r2 & 15u) == (o0.r1 & 15u) &&
+                a64_reg_dead_next(i + 2u, c_e, ops, o0.r1 & 15u)) {
+                bool m64 = (o1.op == IR_MOV_MR64 && k == 1u);
+                bool m32 = (o1.op == IR_MOV_MR32 && (k == 3u || k == 4u || k == 12u));
+                if (o0.op == IR_MOV_RI64 && m64) { a.mov_imm64(xe, o0.imm); return 2u; }
+                if (o0.op == IR_MOV_RI32 && (m32 || m64)) { a.mov_imm32(xe, (uint32_t)o0.imm); return 2u; }
+                if ((o0.op == IR_MOV_RR64 && m64) || (o0.op == IR_MOV_RR32 && m32)) {
+                    uint8_t xs = x64_to_a64_reg(o0.r2);
+                    if (xs != A64_SP) { a.mov_rr(m64, xe, xs); return 2u; }
+                }
+                if (((o0.op == IR_MOV_RM64 && m64) || (o0.op == IR_MOV_RM32 && m32)) &&
+                    (o0.r2 & 15u) != RBP && (o0.r2 & 15u) != RSP) {
+                    uint8_t xb = x64_to_a64_reg(o0.r2);
+                    int32_t d0 = (int32_t)(int64_t)o0.imm;
+                    if (xb != A64_SP) {
+                        if (m64) a.ldr64(xe, xb, d0);
+                        else     a.ldr32(xe, xb, d0);
                         return 2u;
                     }
                 }
@@ -1689,12 +1863,15 @@ __device__ __noinline__ void arm64_find_ext_regs(
     if (lane == 0u) { ws.n_leas = 0u; ws.lea_ovf = 0u; }
     __syncwarp();
 
-    bool my_bad = false, my_call = false;
+    bool my_bad = false, my_call = false, my_arg67 = false;
     for (uint32_t i = lane; i < n; i += 32u) {
         const IrOp& o = ops[i];
         uint8_t op = o.op;
         if (op == IR_INLINE_ASM || op == IR_RAW_BYTES) my_bad = true;
-        if (op == IR_CALL_SYM || op == IR_CALL_R64 || op == IR_REP_MOVSB || op == IR_REP_STOSB) my_call = true;
+        if (op == IR_CALL_SYM || op == IR_CALL_R64) my_call = true;
+        if (op != IR_JMP && op != IR_JCC && op != IR_CALL_SYM && op != IR_SW_JUMPTABLE &&
+            op != IR_SW_JT_DEFAULT && op != IR_SW_JT_ENTRY &&
+            (o.r2 & 15u) == RBP && (int32_t)(int64_t)o.imm >= 16) my_arg67 = true;
         if ((op == IR_JMP || op == IR_JCC) && o.imm < (uint64_t)i && (i - (uint32_t)o.imm) <= 16384u) {
             uint32_t b0 = ((uint32_t)o.imm) >> 5;
             uint32_t b1 = i >> 5;
@@ -1704,6 +1881,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
     }
     if (__any_sync(0xFFFFFFFFu, my_bad)) return;
     bool has_call = (__any_sync(0xFFFFFFFFu, my_call) != 0);
+    bool has_arg67 = (__any_sync(0xFFFFFFFFu, my_arg67) != 0);
     // Functions calling setjmp always have used_callee_mask == 0; requiring !has_call || used_callee_mask != 0 guarantees setjmp safety!
     if (has_call && fm.used_callee_mask == 0u) return;
     __syncwarp();
@@ -1839,11 +2017,12 @@ __device__ __noinline__ void arm64_find_ext_regs(
     }
     __syncwarp();
 
-    // 4. Pick top hottest eligible locals -> X14, X15 (leaf only) + X24..X28 (callee-saved)
-    static const uint8_t LEAF_AVAIL[7]    = {14, 15, 24, 25, 26, 27, 28};
+    // 4. Pick top hottest eligible locals (Wave 10C: 12 regs in leaf w/o arg6/7 incl. x30 LR!, 10 w/ arg6/7, 5 non-leaf)
+    static const uint8_t LEAF_AVAIL12[12] = {12, 13, 14, 15, 30, 6, 7, 24, 25, 26, 27, 28};
+    static const uint8_t LEAF_AVAIL10[10] = {12, 13, 14, 15, 30, 24, 25, 26, 27, 28};
     static const uint8_t NONLEAF_AVAIL[5] = {24, 25, 26, 27, 28};
-    int max_ext = has_call ? 5 : 7;
-    const uint8_t* avail = has_call ? NONLEAF_AVAIL : LEAF_AVAIL;
+    int max_ext = has_call ? 5 : (has_arg67 ? 10 : 12);
+    const uint8_t* avail = has_call ? NONLEAF_AVAIL : (has_arg67 ? LEAF_AVAIL10 : LEAF_AVAIL12);
 
     for (int r = 0; r < max_ext; r++) {
         uint32_t best_u = 1u; // require >= 2 weighted uses
@@ -1871,7 +2050,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
         out.disp[out.n]    = ws.ht_disp[best_s];
         out.kind[out.n]    = (uint8_t)(ws.ht_state[best_s] >> 24);
         out.a64_reg[out.n] = avail[r];
-        if (avail[r] >= 24u) out.n_cs++;
+        if (avail[r] >= 24u && avail[r] <= 28u) out.n_cs++;
         if (lane == 0u) ws.ht_state[best_s] = (254u << 24);
         __syncwarp();
         out.n++;

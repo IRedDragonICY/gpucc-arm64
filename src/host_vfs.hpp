@@ -1827,6 +1827,7 @@ struct HostVfsBuilder {
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }
+        pd += "#define __USER_LABEL_PREFIX__\n";
         if (is_kernel) {
             pd += "#define __GNUC__ 13\n"
                   "#define __GNUC_MINOR__ 3\n"
@@ -1834,6 +1835,11 @@ struct HostVfsBuilder {
                   "#define __GNUC_STDC_INLINE__ 1\n"
                   "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
                   "#define __NO_INLINE__ 1\n";
+        } else {
+            pd += "#define __GNUC__ 4\n"
+                  "#define __GNUC_MINOR__ 6\n"
+                  "#define __GNUC_PATCHLEVEL__ 4\n"
+                  "#define __GNUC_STDC_INLINE__ 1\n";
         }
         for (auto& def : cli_defines) {
             auto eq = def.find('=');
