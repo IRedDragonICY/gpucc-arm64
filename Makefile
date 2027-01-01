@@ -43,11 +43,17 @@ test: all
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
 	@echo "==> Running -O3 optimizer differential torture suite..."
 	./build/gpucc -O3 tests/opt_torture.c -o build/test_opt_torture && ./build/test_opt_torture
+	@echo "==> Running -O3 scheduler & auto-vectorizer torture suite..."
+	./build/gpucc -O3 tests/sched_vec_torture.c -o build/test_sched_vec_torture && ./build/test_sched_vec_torture
 	@if command -v qemu-aarch64-static >/dev/null 2>&1 && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then \
 		echo "==> Running LIVE AArch64 -O3 opt_torture suite (qemu-aarch64-static)..."; \
 		./build/gpucc --target=aarch64-linux-gnu -O3 -c tests/opt_torture.c -o build/test_opt_torture_arm64.o && \
 		aarch64-linux-gnu-gcc build/test_opt_torture_arm64.o -o build/test_opt_torture_arm64 && \
 		qemu-aarch64-static -L /usr/aarch64-linux-gnu build/test_opt_torture_arm64; \
+		echo "==> Running LIVE AArch64 -O3 sched_vec_torture suite (qemu-aarch64-static)..."; \
+		./build/gpucc --target=aarch64-linux-gnu -O3 --sysroot=/usr/aarch64-linux-gnu -c tests/sched_vec_torture.c -o build/test_sched_vec_torture_arm64.o && \
+		aarch64-linux-gnu-gcc build/test_sched_vec_torture_arm64.o -o build/test_sched_vec_torture_arm64 && \
+		qemu-aarch64-static -L /usr/aarch64-linux-gnu build/test_sched_vec_torture_arm64; \
 		echo "==> Running LIVE AArch64 -O3 c99_torture suite (qemu-aarch64-static)..."; \
 		./build/gpucc --target=aarch64-linux-gnu -O3 --sysroot=/usr/aarch64-linux-gnu -c tests/c99_torture.c -o build/test_c99_torture_arm64.o && \
 		aarch64-linux-gnu-gcc build/test_c99_torture_arm64.o -lm -o build/test_c99_torture_arm64 && \

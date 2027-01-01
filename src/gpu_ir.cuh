@@ -72,7 +72,17 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    // 128-bit Packed SIMD (Auto-Vectorizer: x86-64 XMM0..7 / ARM64 V16..V23 caller-saved)
+    IR_VLD128,       // r1 = vreg(0..7), r2 = base GPR, imm = disp
+    IR_VST128,       // r1 = base GPR, r2 = vreg(0..7), imm = disp
+    IR_VDUP32,       // r1 = vreg(0..7), r2 = src GPR32
+    IR_VZERO,        // r1 = vreg(0..7)
+    IR_VADD_I32, IR_VSUB_I32, IR_VMUL_I32,
+    IR_VAND_128, IR_VOR_128, IR_VXOR_128,
+    IR_VADD_F32, IR_VSUB_F32, IR_VMUL_F32,
+    IR_VADD_F64, IR_VSUB_F64, IR_VMUL_F64,
+    IR_VHADD_I32     // r1 = dst GPR32, r2 = src vreg(0..6) (clobbers v7)
 };
 
 struct alignas(16) IrOp {
@@ -1101,6 +1111,30 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_CVTSI2SS64: a.cvtsi2ss64(o.r1, o.r2); break;
             case IR_CVTTSD2SI64: a.cvttsd2si64(o.r1, o.r2); break;
             case IR_CVTTSS2SI64: a.cvttss2si64(o.r1, o.r2); break;
+            // 128-bit Packed SIMD (SSE2 / SSE4.1)
+            case IR_VLD128:   a.movdqu_xm(o.r1 & 7u, o.r2, (int32_t)(int64_t)o.imm); break;
+            case IR_VST128:   a.movdqu_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2 & 7u); break;
+            case IR_VDUP32:   a.movd_xr(o.r1 & 7u, o.r2); a.pshufd(o.r1 & 7u, o.r1 & 7u, 0x00); break;
+            case IR_VZERO:    a.pxor_xx(o.r1 & 7u, o.r1 & 7u); break;
+            case IR_VADD_I32: a.paddd(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VSUB_I32: a.psubd(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VMUL_I32: a.pmulld(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VAND_128: a.pand_xx(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VOR_128:  a.por_xx(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VXOR_128: a.pxor_xx(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VADD_F32: a.addps(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VSUB_F32: a.subps(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VMUL_F32: a.mulps(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VADD_F64: a.addpd(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VSUB_F64: a.subpd(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VMUL_F64: a.mulpd(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VHADD_I32: {
+                uint8_t vs = o.r2 & 7u;
+                a.pshufd(7, vs, 0x4E); a.paddd(vs, 7);
+                a.pshufd(7, vs, 0xB1); a.paddd(vs, 7);
+                a.movd_rx(o.r1, vs);
+                break;
+            }
     }
 }
 

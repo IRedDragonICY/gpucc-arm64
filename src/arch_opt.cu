@@ -41,13 +41,17 @@ __device__ __forceinline__ uint16_t op_touched_gprs(const IrOp& o) {
     if (op == IR_MOVSD_RR || op == IR_MOVSS_RR || op == IR_ADDSD || op == IR_SUBSD ||
         op == IR_MULSD || op == IR_DIVSD || op == IR_ADDSS || op == IR_SUBSS ||
         op == IR_MULSS || op == IR_DIVSS || op == IR_UCOMISD || op == IR_UCOMISS ||
-        op == IR_PXOR_XX || op == IR_CVTSS2SD || op == IR_CVTSD2SS)
+        op == IR_PXOR_XX || op == IR_CVTSS2SD || op == IR_CVTSD2SS ||
+        op == IR_VZERO || op == IR_VADD_I32 || op == IR_VSUB_I32 || op == IR_VMUL_I32 ||
+        op == IR_VAND_128 || op == IR_VOR_128 || op == IR_VXOR_128 ||
+        op == IR_VADD_F32 || op == IR_VSUB_F32 || op == IR_VMUL_F32 ||
+        op == IR_VADD_F64 || op == IR_VSUB_F64 || op == IR_VMUL_F64)
         return 0u;
     if (op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_MOVQ_XR || op == IR_MOVD_XR ||
-        op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64)
+        op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64 || op == IR_VLD128 || op == IR_VDUP32)
         return (1u << (o.r2 & 15u));
     if (op == IR_MOVSD_MX || op == IR_MOVSS_MX || op == IR_MOVQ_RX || op == IR_MOVD_RX ||
-        op == IR_CVTTSD2SI64 || op == IR_CVTTSS2SI64)
+        op == IR_CVTTSD2SI64 || op == IR_CVTTSS2SI64 || op == IR_VST128 || op == IR_VHADD_I32)
         return (1u << (o.r1 & 15u));
     if (op == IR_PUSH || op == IR_POP || op == IR_PROLOGUE_SUB_RSP ||
         op == IR_MOV_RI64 || op == IR_MOV_RI32 ||
@@ -76,7 +80,12 @@ __device__ __forceinline__ uint16_t op_written_gprs(const IrOp& o) {
         op == IR_MULSS || op == IR_DIVSS || op == IR_UCOMISD || op == IR_UCOMISS ||
         op == IR_PXOR_XX || op == IR_CVTSS2SD || op == IR_CVTSD2SS ||
         op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_MOVQ_XR || op == IR_MOVD_XR ||
-        op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64) return 0u;
+        op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64 ||
+        op == IR_VLD128 || op == IR_VST128 || op == IR_VDUP32 || op == IR_VZERO ||
+        op == IR_VADD_I32 || op == IR_VSUB_I32 || op == IR_VMUL_I32 ||
+        op == IR_VAND_128 || op == IR_VOR_128 || op == IR_VXOR_128 ||
+        op == IR_VADD_F32 || op == IR_VSUB_F32 || op == IR_VMUL_F32 ||
+        op == IR_VADD_F64 || op == IR_VSUB_F64 || op == IR_VMUL_F64) return 0u;
     if (op == IR_PUSH || op == IR_PROLOGUE_SUB_RSP) return (1u << RSP);
     if (op == IR_POP) return (1u << RSP) | (1u << (o.r1 & 15u));
     if (op == IR_CALL_SYM || op == IR_CALL_R64 || op == IR_RET || op == IR_LEAVE ||
@@ -608,6 +617,379 @@ __device__ void opt_o3_single_func(
         }
 
         if (unroll_head >= 0) {
+            // ========================================================
+            // STAGE 3V (-O3): GPU-Parallel Symbolic 128-bit Auto-Vectorizer!
+            // Recognizes unit-stride affine elementwise ops (i32/f32 VF=4, f64 VF=2)
+            // and integer sum reductions (i32 VF=4) with:
+            //   - Zero-overflow 64-bit trip-count guard (sext(n) - sext(i) >= VF)
+            //   - Exact runtime alias-overlap versioning (fallback to scalar loop!)
+            //   - Scalar epilogue tail for remaining 0..(VF-1) elements
+            // ========================================================
+            bool vectorized = false;
+            bool has_outer_xmm = false;
+            for (uint32_t k = 0; k < n; k++) {
+                if (k > (uint32_t)unroll_jcc && k < (uint32_t)unroll_inc) continue;
+                uint8_t op = ops[k].op;
+                if (op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) { has_outer_xmm = true; break; }
+            }
+            if (!has_outer_xmm) {
+                enum : uint8_t { SK_UNK = 0, SK_INV, SK_IDX, SK_SCALED, SK_ADDR, SK_LOAD, SK_BIN, SK_BIN_SCALAR, SK_RED_ADD };
+                enum : uint8_t { EK_NONE = 0, EK_I32 = 1, EK_F32 = 2, EK_F64 = 3 };
+                struct SymVal {
+                    uint8_t kind;
+                    uint8_t shift;
+                    uint8_t r1;     // base/inv/lhs_base/acc
+                    uint8_t ek;     // EK_*
+                    uint8_t r2;     // rhs_base/inv/load_base
+                    uint8_t vop;    // IR_V*
+                };
+                SymVal sgpr[16], sxmm[16], gstk[8], fstk[4];
+                for (int r = 0; r < 16; r++) {
+                    sgpr[r] = {SK_UNK, 0, 0, 0, 0, 0};
+                    sxmm[r] = {SK_UNK, 0, 0, 0, 0, 0};
+                    if (is_prom_or_leaf_reg((uint8_t)r, leaf_prom_mask) && r != p_i && r != p_n) {
+                        sgpr[r] = {SK_INV, 0, (uint8_t)r, 0, 0, 0};
+                    }
+                }
+                sgpr[p_i] = {SK_IDX, 0, p_i, 0, 0, 0};
+                int gsp = 0, fsp = 0;
+                bool sym_ok = true;
+                int store_cnt = 0;
+                uint8_t st_dst_base = 0, st_ek = 0, st_shift = 0;
+                SymVal  st_val = {SK_UNK, 0, 0, 0, 0, 0};
+                uint16_t prom_written_mask = 0u;
+
+                for (uint32_t k = (uint32_t)unroll_jcc + 1u; k < (uint32_t)unroll_inc && sym_ok; k++) {
+                    const IrOp& o = ops[k];
+                    uint8_t op = o.op;
+                    if (op == IR_NOP) continue;
+                    if ((o.flags & 0x30u) != 0u) { sym_ok = false; break; }
+                    uint16_t wg = op_written_gprs(o);
+                    for (int r = 0; r < 16; r++) {
+                        if ((wg & (1u << r)) && is_prom_or_leaf_reg((uint8_t)r, leaf_prom_mask))
+                            prom_written_mask |= (uint16_t)(1u << r);
+                    }
+                    uint8_t r1 = o.r1 & 15u, r2 = o.r2 & 15u;
+                    int32_t disp = (int32_t)(int64_t)o.imm;
+                    switch (op) {
+                        case IR_MOV_RR64: case IR_MOV_RR32: case IR_MOVSXD_RR:
+                            sgpr[r1] = sgpr[r2]; break;
+                        case IR_MOVSS_RR: case IR_MOVSD_RR:
+                            sxmm[r1] = sxmm[r2]; break;
+                        case IR_SHL_I64:
+                            if (sgpr[r1].kind == SK_IDX && (o.r2 == 2u || o.r2 == 3u))
+                                sgpr[r1] = {SK_SCALED, o.r2, 0, 0, 0, 0};
+                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0};
+                            break;
+                        case IR_ADD_RR64:
+                            if (sgpr[r1].kind == SK_SCALED && sgpr[r2].kind == SK_INV)
+                                sgpr[r1] = {SK_ADDR, sgpr[r1].shift, sgpr[r2].r1, 0, 0, 0};
+                            else if (sgpr[r2].kind == SK_SCALED && sgpr[r1].kind == SK_INV)
+                                sgpr[r1] = {SK_ADDR, sgpr[r2].shift, sgpr[r1].r1, 0, 0, 0};
+                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0};
+                            break;
+                        case IR_PUSH:
+                            if (gsp < 8) gstk[gsp++] = sgpr[r1]; else sym_ok = false;
+                            break;
+                        case IR_POP:
+                            if (gsp > 0) sgpr[r1] = gstk[--gsp]; else sym_ok = false;
+                            break;
+                        case IR_SUB_RI64:
+                            if (r1 == RSP && (disp == 8 || disp == 16) && fsp < 4) fstk[fsp++] = {SK_UNK, 0, 0, 0, 0, 0};
+                            else sym_ok = false;
+                            break;
+                        case IR_ADD_RI64:
+                            if (r1 == RSP && (disp == 8 || disp == 16) && fsp > 0) fsp--;
+                            else sym_ok = false;
+                            break;
+                        case IR_MOVSXD_RM: case IR_MOV_RM32:
+                            if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 2u)
+                                sgpr[r1] = {SK_LOAD, 2u, sgpr[r2].r1, EK_I32, 0, 0};
+                            else sym_ok = false;
+                            break;
+                        case IR_MOVSS_XM:
+                            if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 2u)
+                                sxmm[r1] = {SK_LOAD, 2u, sgpr[r2].r1, EK_F32, 0, 0};
+                            else sym_ok = false;
+                            break;
+                        case IR_MOVSD_XM:
+                            if (r2 == RSP && disp == 0 && fsp > 0)
+                                sxmm[r1] = fstk[fsp - 1];
+                            else if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 3u)
+                                sxmm[r1] = {SK_LOAD, 3u, sgpr[r2].r1, EK_F64, 0, 0};
+                            else sym_ok = false;
+                            break;
+                        case IR_MOV_MR32:
+                            if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 2u &&
+                                (sgpr[r2].kind == SK_BIN || sgpr[r2].kind == SK_BIN_SCALAR || sgpr[r2].kind == SK_RED_ADD) &&
+                                sgpr[r2].ek == EK_I32) {
+                                store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_I32; st_shift = 2u;
+                                if (sgpr[r2].kind == SK_RED_ADD)
+                                    st_val = {SK_BIN_SCALAR, 2u, sgpr[r2].r2, EK_I32, sgpr[r2].r1, IR_VADD_I32};
+                                else
+                                    st_val = sgpr[r2];
+                            } else sym_ok = false;
+                            break;
+                        case IR_MOVSS_MX:
+                            if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 2u &&
+                                sxmm[r2].kind == SK_BIN && sxmm[r2].ek == EK_F32) {
+                                store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_F32; st_shift = 2u; st_val = sxmm[r2];
+                            } else sym_ok = false;
+                            break;
+                        case IR_MOVSD_MX:
+                            if (r1 == RSP && disp == 0 && fsp > 0) {
+                                fstk[fsp - 1] = sxmm[r2];
+                            } else if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 3u &&
+                                       sxmm[r2].kind == SK_BIN && sxmm[r2].ek == EK_F64) {
+                                store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_F64; st_shift = 3u; st_val = sxmm[r2];
+                            } else sym_ok = false;
+                            break;
+                        case IR_ADD_RR32: case IR_SUB_RR32: case IR_IMUL_RR32:
+                        case IR_AND_RR32: case IR_OR_RR32: case IR_XOR_RR32: {
+                            uint8_t vop = (op == IR_ADD_RR32) ? IR_VADD_I32 :
+                                          (op == IR_SUB_RR32) ? IR_VSUB_I32 :
+                                          (op == IR_IMUL_RR32) ? IR_VMUL_I32 :
+                                          (op == IR_AND_RR32) ? IR_VAND_128 :
+                                          (op == IR_OR_RR32)  ? IR_VOR_128  : IR_VXOR_128;
+                            bool comm = (op != IR_SUB_RR32);
+                            SymVal L = sgpr[r1], R = sgpr[r2];
+                            if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_LOAD && R.ek == EK_I32) {
+                                sgpr[r1] = {SK_BIN, 2u, L.r1, EK_I32, R.r1, vop};
+                            } else if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_INV) {
+                                if (op == IR_ADD_RR32)
+                                    sgpr[r1] = {SK_RED_ADD, 2u, R.r1, EK_I32, L.r1, IR_VADD_I32};
+                                else
+                                    sgpr[r1] = {SK_BIN_SCALAR, 2u, L.r1, EK_I32, R.r1, vop};
+                            } else if (comm && R.kind == SK_LOAD && R.ek == EK_I32 && L.kind == SK_INV) {
+                                if (op == IR_ADD_RR32)
+                                    sgpr[r1] = {SK_RED_ADD, 2u, L.r1, EK_I32, R.r1, IR_VADD_I32};
+                                else
+                                    sgpr[r1] = {SK_BIN_SCALAR, 2u, R.r1, EK_I32, L.r1, vop};
+                            } else {
+                                sym_ok = false;
+                            }
+                            break;
+                        }
+                        case IR_ADDSS: case IR_SUBSS: case IR_MULSS: {
+                            uint8_t vop = (op == IR_ADDSS) ? IR_VADD_F32 : (op == IR_SUBSS) ? IR_VSUB_F32 : IR_VMUL_F32;
+                            SymVal L = sxmm[r1], R = sxmm[r2];
+                            if (L.kind == SK_LOAD && L.ek == EK_F32 && R.kind == SK_LOAD && R.ek == EK_F32)
+                                sxmm[r1] = {SK_BIN, 2u, L.r1, EK_F32, R.r1, vop};
+                            else sym_ok = false;
+                            break;
+                        }
+                        case IR_ADDSD: case IR_SUBSD: case IR_MULSD: {
+                            uint8_t vop = (op == IR_ADDSD) ? IR_VADD_F64 : (op == IR_SUBSD) ? IR_VSUB_F64 : IR_VMUL_F64;
+                            SymVal L = sxmm[r1], R = sxmm[r2];
+                            if (L.kind == SK_LOAD && L.ek == EK_F64 && R.kind == SK_LOAD && R.ek == EK_F64)
+                                sxmm[r1] = {SK_BIN, 3u, L.r1, EK_F64, R.r1, vop};
+                            else sym_ok = false;
+                            break;
+                        }
+                        default:
+                            sym_ok = false;
+                            break;
+                    }
+                }
+
+                // Case A: Elementwise vector store (`dst[i] = a[i] OP b[i]` or `a[i] OP scalar`)
+                // Note: if `st_val.kind == SK_RED_ADD` was stored into memory, it's actually `a[i] + scalar`!
+                if (sym_ok && gsp == 0 && fsp == 0 && store_cnt == 1 && prom_written_mask == 0u) {
+                    uint8_t lhs_b = st_val.r1, rhs_b = st_val.r2;
+                    bool rhs_scalar = (st_val.kind == SK_BIN_SCALAR);
+                    uint8_t vop = st_val.vop;
+                    uint32_t vf = (st_ek == EK_F64) ? 2u : 4u;
+                    bool regs_ok = (st_dst_base != RAX && st_dst_base != RCX && st_dst_base != R11 &&
+                                    lhs_b != RAX && lhs_b != RCX && lhs_b != R11 &&
+                                    rhs_b != RAX && rhs_b != RCX && rhs_b != R11);
+                    if (regs_ok) {
+                        uint32_t extra = 64u;
+                        uint32_t new_n = n + extra;
+                        uint32_t new_off = atomicAdd(d_ir_bump, new_n);
+                        if (new_off + new_n <= ir_arena_cap) {
+                            IrOp* nops = d_ir_arena + new_off;
+                            uint16_t old_to_new[512];
+                            uint32_t w = 0u;
+                            uint32_t j_to_scalar[8];
+                            int nj_sc = 0;
+
+                            for (uint32_t k = 0; k < (uint32_t)unroll_head; k++) {
+                                old_to_new[k] = (uint16_t)w;
+                                nops[w++] = ops[k];
+                            }
+
+                            // Entry guard: if p_i >= p_n or (sext(p_n) - sext(p_i)) < VF -> L_scalar
+                            uint32_t l_entry = w;
+                            old_to_new[unroll_head] = (uint16_t)l_entry;
+                            nops[w++] = {IR_CMP_RR32, p_i, p_n, 1u, 0, 0};
+                            j_to_scalar[nj_sc++] = w;
+                            nops[w++] = {IR_JCC, CC_GE, 0, 0, 0, 0};
+                            nops[w++] = {IR_MOVSXD_RR, R11, p_n, 0, 0, 0};
+                            nops[w++] = {IR_MOVSXD_RR, RAX, p_i, 0, 0, 0};
+                            nops[w++] = {IR_SUB_RR64, R11, RAX, 0, 0, 0};
+                            nops[w++] = {IR_CMP_RI64, R11, 0, 0, 0, (uint64_t)vf};
+                            j_to_scalar[nj_sc++] = w;
+                            nops[w++] = {IR_JCC, CC_L, 0, 0, 0, 0};
+
+                            // Runtime alias check: R11 = remaining_bytes = (n - i) << shift
+                            nops[w++] = {IR_SHL_I64, R11, st_shift, 0, 0, 0};
+                            auto emit_alias_check = [&](uint8_t src_b) {
+                                if (src_b == st_dst_base) return; // in-place (dst == src) is 100% safe!
+                                // If dst != src && ((uint64_t)(dst - src) < R11 || (uint64_t)(src - dst) < R11) -> L_scalar
+                                nops[w++] = {IR_MOV_RR64, RAX, st_dst_base, 0, 0, 0};
+                                nops[w++] = {IR_SUB_RR64, RAX, src_b, 0, 0, 0};
+                                nops[w++] = {IR_CMP_RI64, RAX, 0, 0, 0, 0ULL};
+                                uint32_t j_eq = w;
+                                nops[w++] = {IR_JCC, CC_E, 0, 0, 0, 0}; // equal pointers -> safe!
+                                nops[w++] = {IR_CMP_RR64, RAX, R11, 0, 0, 0};
+                                j_to_scalar[nj_sc++] = w;
+                                nops[w++] = {IR_JCC, CC_B, 0, 0, 0, 0}; // unsigned < rem_bytes -> overlap!
+                                nops[w++] = {IR_MOV_RR64, RCX, src_b, 0, 0, 0};
+                                nops[w++] = {IR_SUB_RR64, RCX, st_dst_base, 0, 0, 0};
+                                nops[w++] = {IR_CMP_RR64, RCX, R11, 0, 0, 0};
+                                j_to_scalar[nj_sc++] = w;
+                                nops[w++] = {IR_JCC, CC_B, 0, 0, 0, 0}; // unsigned < rem_bytes -> overlap!
+                                nops[j_eq].imm = (uint64_t)w;
+                            };
+                            emit_alias_check(lhs_b);
+                            if (!rhs_scalar && rhs_b != lhs_b) emit_alias_check(rhs_b);
+
+                            if (rhs_scalar) {
+                                nops[w++] = {IR_VDUP32, 2u, rhs_b, 0, 0, 0};
+                            }
+
+                            // Vectorized 128-bit SIMD loop (VF = 4 for i32/f32, 2 for f64)
+                            uint32_t l_vec = w;
+                            nops[w++] = {IR_MOVSXD_RR, R11, p_n, 1u, 0, 0};
+                            nops[w++] = {IR_MOVSXD_RR, RAX, p_i, 0, 0, 0};
+                            nops[w++] = {IR_SUB_RR64, R11, RAX, 0, 0, 0};
+                            nops[w++] = {IR_CMP_RI64, R11, 0, 0, 0, (uint64_t)vf};
+                            j_to_scalar[nj_sc++] = w;
+                            nops[w++] = {IR_JCC, CC_L, 0, 0, 0, 0};
+                            nops[w++] = {IR_SHL_I64, RAX, st_shift, 0, 0, 0};
+                            nops[w++] = {IR_MOV_RR64, RCX, lhs_b, 0, 0, 0};
+                            nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                            nops[w++] = {IR_VLD128, 0u, RCX, 0, 0, 0};
+                            if (!rhs_scalar) {
+                                nops[w++] = {IR_MOV_RR64, R11, rhs_b, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, R11, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VLD128, 1u, R11, 0, 0, 0};
+                                nops[w++] = {vop, 0u, 1u, 0, 0, 0};
+                            } else {
+                                nops[w++] = {vop, 0u, 2u, 0, 0, 0};
+                            }
+                            nops[w++] = {IR_MOV_RR64, RCX, st_dst_base, 0, 0, 0};
+                            nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                            nops[w++] = {IR_VST128, RCX, 0u, 0, 0, 0};
+                            nops[w++] = {IR_ADD_RI32, p_i, 0, 0, 0, (uint64_t)vf};
+                            uint32_t vec_jmp_idx = w;
+                            nops[w++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)l_vec};
+
+                            // Scalar epilogue & alias fallback loop
+                            uint32_t l_scalar = w;
+                            for (int j = 0; j < nj_sc; j++) nops[j_to_scalar[j]].imm = (uint64_t)l_scalar;
+                            for (uint32_t k = (uint32_t)unroll_head; k < n; k++) {
+                                if (k > (uint32_t)unroll_head) old_to_new[k] = (uint16_t)w;
+                                IrOp cp = ops[k];
+                                if (k == (uint32_t)unroll_head) cp.flags |= 1u;
+                                nops[w++] = cp;
+                            }
+                            uint32_t scalar_jmp_new = old_to_new[unroll_jmp];
+                            for (uint32_t k = 0; k < w; k++) {
+                                if (k < l_scalar && k >= l_entry) continue;
+                                if (k == vec_jmp_idx) continue;
+                                if (k == scalar_jmp_new) { nops[k].imm = (uint64_t)l_scalar; continue; }
+                                uint8_t op = nops[k].op;
+                                if ((op == IR_JMP || op == IR_JCC) && nops[k].imm < n) {
+                                    nops[k].imm = (uint64_t)old_to_new[(uint32_t)nops[k].imm];
+                                }
+                            }
+                            fm.ir_off = new_off;
+                            fm.ir_len = w;
+                            vectorized = true;
+                        }
+                    }
+                }
+                // Case B: Integer sum reduction (`sum += a[i]`, VF=4, bit-identical wrapping i32!)
+                else if (sym_ok && gsp == 0 && fsp == 0 && store_cnt == 0 &&
+                         prom_written_mask != 0u && (prom_written_mask & (prom_written_mask - 1u)) == 0u) {
+                    uint8_t p_acc = (uint8_t)(__ffs((int)prom_written_mask) - 1);
+                    if (sgpr[p_acc].kind == SK_RED_ADD && sgpr[p_acc].r1 == p_acc) {
+                        uint8_t load_b = sgpr[p_acc].r2;
+                        if (load_b != RAX && load_b != RCX && load_b != R11 && load_b != p_acc &&
+                            p_acc != RAX && p_acc != RCX && p_acc != R11) {
+                            uint32_t extra = 32u;
+                            uint32_t new_n = n + extra;
+                            uint32_t new_off = atomicAdd(d_ir_bump, new_n);
+                            if (new_off + new_n <= ir_arena_cap) {
+                                IrOp* nops = d_ir_arena + new_off;
+                                uint16_t old_to_new[512];
+                                uint32_t w = 0u;
+                                for (uint32_t k = 0; k < (uint32_t)unroll_head; k++) {
+                                    old_to_new[k] = (uint16_t)w;
+                                    nops[w++] = ops[k];
+                                }
+                                uint32_t l_entry = w;
+                                old_to_new[unroll_head] = (uint16_t)l_entry;
+                                nops[w++] = {IR_CMP_RR32, p_i, p_n, 1u, 0, 0};
+                                uint32_t j_ge = w;
+                                nops[w++] = {IR_JCC, CC_GE, 0, 0, 0, 0};
+                                nops[w++] = {IR_MOVSXD_RR, R11, p_n, 0, 0, 0};
+                                nops[w++] = {IR_MOVSXD_RR, RAX, p_i, 0, 0, 0};
+                                nops[w++] = {IR_SUB_RR64, R11, RAX, 0, 0, 0};
+                                nops[w++] = {IR_CMP_RI64, R11, 0, 0, 0, 4ULL};
+                                uint32_t j_lt = w;
+                                nops[w++] = {IR_JCC, CC_L, 0, 0, 0, 0};
+                                nops[w++] = {IR_VZERO, 0u, 0, 0, 0, 0};
+
+                                uint32_t l_vec = w;
+                                nops[w++] = {IR_MOVSXD_RR, R11, p_n, 1u, 0, 0};
+                                nops[w++] = {IR_MOVSXD_RR, RAX, p_i, 0, 0, 0};
+                                nops[w++] = {IR_SUB_RR64, R11, RAX, 0, 0, 0};
+                                nops[w++] = {IR_CMP_RI64, R11, 0, 0, 0, 4ULL};
+                                uint32_t j_hadd = w;
+                                nops[w++] = {IR_JCC, CC_L, 0, 0, 0, 0};
+                                nops[w++] = {IR_SHL_I64, RAX, 2u, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, RAX, load_b, 0, 0, 0};
+                                nops[w++] = {IR_VLD128, 1u, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VADD_I32, 0u, 1u, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RI32, p_i, 0, 0, 0, 4ULL};
+                                nops[w++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)l_vec};
+
+                                uint32_t l_hadd = w;
+                                nops[j_hadd].imm = (uint64_t)l_hadd;
+                                nops[w++] = {IR_VHADD_I32, RAX, 0u, 1u, 0, 0};
+                                nops[w++] = {IR_ADD_RR32, p_acc, RAX, 0, 0, 0};
+                                nops[w++] = {IR_MOVSXD_RR, p_acc, p_acc, 0, 0, 0};
+
+                                uint32_t l_scalar = w;
+                                nops[j_ge].imm = (uint64_t)l_scalar;
+                                nops[j_lt].imm = (uint64_t)l_scalar;
+                                for (uint32_t k = (uint32_t)unroll_head; k < n; k++) {
+                                    if (k > (uint32_t)unroll_head) old_to_new[k] = (uint16_t)w;
+                                    IrOp cp = ops[k];
+                                    if (k == (uint32_t)unroll_head) cp.flags |= 1u;
+                                    nops[w++] = cp;
+                                }
+                                uint32_t scalar_jmp_new = old_to_new[unroll_jmp];
+                                for (uint32_t k = 0; k < w; k++) {
+                                    if (k < l_scalar && k >= l_entry) continue;
+                                    if (k == scalar_jmp_new) { nops[k].imm = (uint64_t)l_scalar; continue; }
+                                    uint8_t op = nops[k].op;
+                                    if ((op == IR_JMP || op == IR_JCC) && nops[k].imm < n) {
+                                        nops[k].imm = (uint64_t)old_to_new[(uint32_t)nops[k].imm];
+                                    }
+                                }
+                                fm.ir_off = new_off;
+                                fm.ir_len = w;
+                                vectorized = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!vectorized) {
             // Extra ops added: 4 header ops + 4 * (body_count + 1) + 1 jmp = 5 + 4*(body_count+1)
             uint32_t extra = 6u + 4u * (body_count + 1u);
             uint32_t new_n = n + extra;
@@ -675,6 +1057,373 @@ __device__ void opt_o3_single_func(
 
                 fm.ir_off = new_off;
                 fm.ir_len = w;
+            }
+            } // end if (!vectorized)
+        }
+    }
+
+    // ========================================================
+    // STAGE 4 (-O2+): GPU-Parallel Windowed List Instruction Scheduler!
+    // Intra-basic-block DAG scheduling (W <= 32) hiding load/mul/fp latency
+    // while strictly preserving RAW/WAR/WAW, XMM, NZCV/EFLAGS, IR_SETCC
+    // adjacency, and conservative memory alias order.
+    // ========================================================
+    if (opt_level >= 2u) {
+        ops = d_ir_arena + fm.ir_off;
+        n   = fm.ir_len;
+        if (n >= 4u && n <= 16384u) {
+            // Rebuild exact branch-target bits after Stage 3
+            for (uint32_t i = 0; i < n; i++) ops[i].flags &= ~1u;
+            for (uint32_t i = 0; i < n; i++) {
+                uint8_t op = ops[i].op;
+                if ((op == IR_JMP || op == IR_JCC) && ops[i].imm < n) {
+                    ops[(uint32_t)ops[i].imm].flags |= 1u;
+                }
+            }
+
+            // Collect address-taken stack ranges (IR_LEA RBP) for sound stack disambiguation
+            bool s_untracked_lea = false;
+            int32_t s_lea_d[16], s_lea_s[16];
+            int s_nlea = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                const IrOp& o = ops[i];
+                if (o.op == IR_LEA && o.r2 == RBP) {
+                    int32_t d = (int32_t)(int64_t)o.imm;
+                    if (s_nlea < 16) {
+                        s_lea_d[s_nlea] = d;
+                        s_lea_s[s_nlea] = o.aux ? (int32_t)o.aux : 1024;
+                        s_nlea++;
+                    } else {
+                        s_untracked_lea = true;
+                    }
+                }
+            }
+
+            struct SchedInfo {
+                uint16_t r_gpr;
+                uint16_t w_gpr;
+                uint16_t r_xmm;
+                uint16_t w_xmm;
+                uint8_t  flags_rw;   // bit0=read, bit1=write
+                uint8_t  mem_kind;   // 0=none, 1=load, 2=store
+                uint8_t  mem_base;
+                uint8_t  mem_size;
+                uint8_t  latency;
+                bool     is_barrier;
+            };
+
+            auto get_sched_info = [](const IrOp& o) -> SchedInfo {
+                SchedInfo s = {0, 0, 0, 0, 0, 0, 0, 0, 1, false};
+                uint8_t op = o.op;
+                if ((o.flags & 0x30u) != 0u) { s.is_barrier = true; return s; }
+                uint16_t b1 = (uint16_t)(1u << (o.r1 & 15u));
+                uint16_t b2 = (uint16_t)(1u << (o.r2 & 15u));
+                switch (op) {
+                    case IR_NOP:
+                        return s;
+                    case IR_UD2: case IR_RET: case IR_LEAVE:
+                    case IR_PUSH: case IR_POP: case IR_PROLOGUE_SUB_RSP:
+                    case IR_JMP: case IR_JCC: case IR_SETCC:
+                    case IR_CALL_SYM: case IR_CALL_R64:
+                    case IR_REP_MOVSB: case IR_REP_STOSB:
+                    case IR_IDIV64: case IR_DIV64: case IR_IDIV32: case IR_DIV32:
+                    case IR_ASM_BARRIER: case IR_INLINE_ASM: case IR_CLABEL: case IR_RAW_BYTES:
+                        s.is_barrier = true;
+                        return s;
+
+                    case IR_MOV_RR64: case IR_MOV_RR32:
+                    case IR_MOVSX_RR8: case IR_MOVZX_RR8:
+                    case IR_MOVSX_RR16: case IR_MOVZX_RR16: case IR_MOVSXD_RR:
+                    case IR_LEA:
+                        s.r_gpr = b2; s.w_gpr = b1; s.latency = 1; break;
+
+                    case IR_MOV_RI64: case IR_MOV_RI32:
+                    case IR_LEA_RIP_RELOC: case IR_MOV_SYM_32S:
+                        s.w_gpr = b1; s.latency = 1; break;
+
+                    case IR_MOV_RIP_GOT:
+                        s.w_gpr = b1; s.latency = 4; break;
+
+                    case IR_MOV_RM64:
+                        s.r_gpr = b2; s.w_gpr = b1; s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 8; s.latency = 4; break;
+                    case IR_MOV_RM32: case IR_MOVSXD_RM:
+                        s.r_gpr = b2; s.w_gpr = b1; s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 4; s.latency = 4; break;
+                    case IR_MOVSX_RM16: case IR_MOVZX_RM16:
+                        s.r_gpr = b2; s.w_gpr = b1; s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 2; s.latency = 4; break;
+                    case IR_MOVSX_RM8: case IR_MOVZX_RM8:
+                        s.r_gpr = b2; s.w_gpr = b1; s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 1; s.latency = 4; break;
+
+                    case IR_MOV_MR64:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 8; s.latency = 1; break;
+                    case IR_MOV_MR32:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 4; s.latency = 1; break;
+                    case IR_MOV_MR16:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 2; s.latency = 1; break;
+                    case IR_MOV_MR8:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 1; s.latency = 1; break;
+
+                    case IR_ADD_RR64: case IR_SUB_RR64: case IR_AND_RR64: case IR_OR_RR64: case IR_XOR_RR64:
+                    case IR_ADD_RR32: case IR_SUB_RR32: case IR_AND_RR32: case IR_OR_RR32: case IR_XOR_RR32:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.w_gpr = b1; s.flags_rw = 2; s.latency = 1; break;
+
+                    case IR_CMP_RR64: case IR_TEST_RR64: case IR_CMP_RR32: case IR_TEST_RR32:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.flags_rw = 2; s.latency = 1; break;
+
+                    case IR_ADD_RI64: case IR_OR_RI64: case IR_AND_RI64: case IR_SUB_RI64: case IR_XOR_RI64:
+                    case IR_ADD_RI32: case IR_OR_RI32: case IR_AND_RI32: case IR_SUB_RI32: case IR_XOR_RI32:
+                        s.r_gpr = b1; s.w_gpr = b1; s.flags_rw = 2; s.latency = 1; break;
+
+                    case IR_CMP_RI64: case IR_CMP_RI32:
+                        s.r_gpr = b1; s.flags_rw = 2; s.latency = 1; break;
+
+                    case IR_IMUL_RR64: case IR_IMUL_RR32:
+                        s.r_gpr = (uint16_t)(b1 | b2); s.w_gpr = b1; s.flags_rw = 2; s.latency = 3; break;
+                    case IR_IMUL_RRI64:
+                        s.r_gpr = b2; s.w_gpr = b1; s.flags_rw = 2; s.latency = 3; break;
+                    case IR_MUL64:
+                        s.r_gpr = (uint16_t)((1u << RAX) | b1);
+                        s.w_gpr = (uint16_t)((1u << RAX) | (1u << RDX));
+                        s.flags_rw = 2; s.latency = 3; break;
+                    case IR_CQO: case IR_CDQ:
+                        s.r_gpr = (uint16_t)(1u << RAX);
+                        s.w_gpr = (uint16_t)(1u << RDX);
+                        s.latency = 1; break;
+
+                    case IR_NEG64: case IR_NEG32:
+                        s.r_gpr = b1; s.w_gpr = b1; s.flags_rw = 2; s.latency = 1; break;
+                    case IR_NOT64: case IR_NOT32: case IR_BSWAP32: case IR_BSWAP64:
+                        s.r_gpr = b1; s.w_gpr = b1; s.latency = 1; break;
+
+                    case IR_SHL_CL64: case IR_SHR_CL64: case IR_SAR_CL64:
+                    case IR_SHL_CL32: case IR_SHR_CL32: case IR_SAR_CL32:
+                        s.r_gpr = (uint16_t)(b1 | (1u << RCX)); s.w_gpr = b1; s.flags_rw = 2; s.latency = 1; break;
+                    case IR_SHL_I64: case IR_SHR_I64: case IR_SAR_I64:
+                        s.r_gpr = b1; s.w_gpr = b1; s.flags_rw = 2; s.latency = 1; break;
+
+                    case IR_BSR32: case IR_BSR64: case IR_BSF32: case IR_BSF64:
+                    case IR_POPCNT32: case IR_POPCNT64:
+                        s.r_gpr = b2; s.w_gpr = b1; s.flags_rw = 2; s.latency = 2; break;
+
+                    case IR_MOVSD_RR: case IR_MOVSS_RR: case IR_CVTSS2SD: case IR_CVTSD2SS:
+                        s.r_xmm = b2; s.w_xmm = b1; s.latency = 2; break;
+                    case IR_MOVSD_XM:
+                        s.r_gpr = b2; s.w_xmm = b1; s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 8; s.latency = 4; break;
+                    case IR_MOVSS_XM:
+                        s.r_gpr = b2; s.w_xmm = b1; s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 4; s.latency = 4; break;
+                    case IR_MOVSD_MX:
+                        s.r_gpr = b1; s.r_xmm = b2; s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 8; s.latency = 1; break;
+                    case IR_MOVSS_MX:
+                        s.r_gpr = b1; s.r_xmm = b2; s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 4; s.latency = 1; break;
+                    case IR_MOVQ_XR: case IR_MOVD_XR: case IR_CVTSI2SD64: case IR_CVTSI2SS64:
+                        s.r_gpr = b2; s.w_xmm = b1; s.latency = 3; break;
+                    case IR_MOVQ_RX: case IR_MOVD_RX: case IR_CVTTSD2SI64: case IR_CVTTSS2SI64:
+                        s.r_xmm = b2; s.w_gpr = b1; s.latency = 3; break;
+                    case IR_ADDSD: case IR_SUBSD: case IR_MULSD:
+                    case IR_ADDSS: case IR_SUBSS: case IR_MULSS:
+                        s.r_xmm = (uint16_t)(b1 | b2); s.w_xmm = b1; s.latency = 3; break;
+                    case IR_DIVSD: case IR_DIVSS:
+                        s.r_xmm = (uint16_t)(b1 | b2); s.w_xmm = b1; s.latency = 10; break;
+                    case IR_PXOR_XX:
+                        s.r_xmm = (uint16_t)(b1 | b2); s.w_xmm = b1; s.latency = 1; break;
+                    case IR_UCOMISD: case IR_UCOMISS:
+                        s.r_xmm = (uint16_t)(b1 | b2); s.flags_rw = 2; s.latency = 2; break;
+                    // 128-bit Packed SIMD
+                    case IR_VLD128:
+                        s.r_gpr = b2; s.w_xmm = (uint16_t)(1u << (o.r1 & 7u));
+                        s.mem_kind = 1; s.mem_base = o.r2 & 15u; s.mem_size = 16; s.latency = 4; break;
+                    case IR_VST128:
+                        s.r_gpr = b1; s.r_xmm = (uint16_t)(1u << (o.r2 & 7u));
+                        s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 16; s.latency = 1; break;
+                    case IR_VDUP32:
+                        s.r_gpr = b2; s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 2; break;
+                    case IR_VZERO:
+                        s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 1; break;
+                    case IR_VADD_I32: case IR_VSUB_I32: case IR_VAND_128: case IR_VOR_128: case IR_VXOR_128:
+                        s.r_xmm = (uint16_t)((1u << (o.r1 & 7u)) | (1u << (o.r2 & 7u)));
+                        s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 2; break;
+                    case IR_VMUL_I32: case IR_VADD_F32: case IR_VSUB_F32: case IR_VMUL_F32:
+                    case IR_VADD_F64: case IR_VSUB_F64: case IR_VMUL_F64:
+                        s.r_xmm = (uint16_t)((1u << (o.r1 & 7u)) | (1u << (o.r2 & 7u)));
+                        s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 3; break;
+                    case IR_VHADD_I32:
+                        s.r_xmm = (uint16_t)(1u << (o.r2 & 7u));
+                        s.w_xmm = (uint16_t)((1u << (o.r2 & 7u)) | (1u << 7u));
+                        s.w_gpr = b1; s.latency = 4; break;
+                    default:
+                        s.is_barrier = true; break;
+                }
+                if (s.w_gpr & (1u << RSP)) s.is_barrier = true;
+                return s;
+            };
+
+            auto is_non_escaped_local = [&](uint8_t base, int32_t disp, uint8_t sz) -> bool {
+                if (base != RBP || disp >= 0 || s_untracked_lea) return false;
+                for (int l = 0; l < s_nlea; l++) {
+                    if (disp < s_lea_d[l] + s_lea_s[l] && disp + (int32_t)sz > s_lea_d[l]) return false;
+                }
+                return true;
+            };
+
+            uint32_t pos = 0u;
+            while (pos < n) {
+                SchedInfo s0 = get_sched_info(ops[pos]);
+                if (s0.is_barrier) { pos++; continue; }
+
+                // Collect maximal straight-line scheduling window [win_s .. win_e) with <= 32 non-NOP ops
+                uint32_t win_s = pos;
+                bool win_had_target = ((ops[win_s].flags & 1u) != 0u);
+                IrOp      wops[32];
+                SchedInfo winfo[32];
+                int       m = 0;
+                uint32_t  win_e = win_s;
+
+                while (win_e < n && m < 32) {
+                    if (win_e > win_s && (ops[win_e].flags & 1u)) break;
+                    SchedInfo si = get_sched_info(ops[win_e]);
+                    if (si.is_barrier) break;
+                    if (ops[win_e].op != IR_NOP) {
+                        wops[m]  = ops[win_e];
+                        winfo[m] = si;
+                        m++;
+                    }
+                    win_e++;
+                }
+
+                // Preserve ARM64/x86 {flag-producer, IR_SETCC} strict adjacency!
+                if (win_e < n && ops[win_e].op == IR_SETCC && win_e > win_s) {
+                    uint32_t pin = win_e - 1u;
+                    if (ops[pin].op != IR_NOP && m > 0) m--;
+                    win_e = pin;
+                }
+
+                if (m >= 3) {
+                    uint32_t pred_mask[32];
+                    uint32_t succ_mask[32];
+                    uint32_t raw_mask[32];
+                    for (int a = 0; a < m; a++) { pred_mask[a] = 0u; succ_mask[a] = 0u; raw_mask[a] = 0u; }
+
+                    for (int a = 0; a < m; a++) {
+                        uint16_t modified_between = 0u;
+                        for (int b = a + 1; b < m; b++) {
+                            bool raw = ((winfo[a].w_gpr & winfo[b].r_gpr) != 0u) ||
+                                       ((winfo[a].w_xmm & winfo[b].r_xmm) != 0u);
+                            bool war = ((winfo[a].r_gpr & winfo[b].w_gpr) != 0u) ||
+                                       ((winfo[a].r_xmm & winfo[b].w_xmm) != 0u);
+                            bool waw = ((winfo[a].w_gpr & winfo[b].w_gpr) != 0u) ||
+                                       ((winfo[a].w_xmm & winfo[b].w_xmm) != 0u);
+                            // Strict flag-writer ordering (preserves final CMP/TEST before JCC)
+                            bool flg = ((winfo[a].flags_rw & 2u) != 0u && (winfo[b].flags_rw & 3u) != 0u) ||
+                                       ((winfo[a].flags_rw & 1u) != 0u && (winfo[b].flags_rw & 2u) != 0u);
+                            bool mem = false;
+                            if (winfo[a].mem_kind != 0u && winfo[b].mem_kind != 0u &&
+                                (winfo[a].mem_kind == 2u || winfo[b].mem_kind == 2u)) {
+                                int32_t da = (int32_t)(int64_t)wops[a].imm;
+                                int32_t db = (int32_t)(int64_t)wops[b].imm;
+                                bool same_base_unmod = (winfo[a].mem_base == winfo[b].mem_base) &&
+                                                       ((modified_between & (1u << winfo[a].mem_base)) == 0u);
+                                if (same_base_unmod) {
+                                    bool disjoint = (da + (int32_t)winfo[a].mem_size <= db) ||
+                                                    (db + (int32_t)winfo[b].mem_size <= da);
+                                    mem = !disjoint;
+                                } else {
+                                    bool la = is_non_escaped_local(winfo[a].mem_base, da, winfo[a].mem_size);
+                                    bool lb = is_non_escaped_local(winfo[b].mem_base, db, winfo[b].mem_size);
+                                    // Non-escaped local stack slot cannot alias a non-RBP pointer
+                                    if ((la && winfo[b].mem_base != RBP) || (lb && winfo[a].mem_base != RBP)) {
+                                        mem = false;
+                                    } else {
+                                        mem = true;
+                                    }
+                                }
+                            }
+                            if (raw || war || waw || flg || mem) {
+                                pred_mask[b] |= (1u << a);
+                                succ_mask[a] |= (1u << b);
+                                if (raw || (mem && winfo[a].mem_kind == 2u && winfo[b].mem_kind == 1u)) {
+                                    raw_mask[a] |= (1u << b);
+                                }
+                            }
+                            modified_between |= winfo[b].w_gpr;
+                        }
+                    }
+
+                    // Backward critical-path height
+                    uint16_t height[32];
+                    for (int a = m - 1; a >= 0; a--) {
+                        uint16_t h = winfo[a].latency;
+                        uint32_t sm = succ_mask[a];
+                        while (sm) {
+                            int b = __ffs((int)sm) - 1;
+                            sm &= (sm - 1u);
+                            uint16_t elat = (raw_mask[a] & (1u << b)) ? winfo[a].latency : 1u;
+                            uint16_t cand = (uint16_t)(elat + height[b]);
+                            if (cand > h) h = cand;
+                        }
+                        height[a] = h;
+                    }
+
+                    // Forward greedy list scheduling
+                    uint32_t scheduled = 0u;
+                    uint16_t ready_cyc[32];
+                    for (int a = 0; a < m; a++) ready_cyc[a] = 0u;
+                    uint16_t cur_cyc = 0u;
+                    uint8_t  order[32];
+                    bool     changed = false;
+
+                    for (int step = 0; step < m; step++) {
+                        int best = -1;
+                        uint16_t best_h = 0u;
+                        uint16_t min_rdy = 0xFFFFu;
+                        for (int a = 0; a < m; a++) {
+                            if (scheduled & (1u << a)) continue;
+                            if ((pred_mask[a] & ~scheduled) != 0u) continue;
+                            if (ready_cyc[a] < min_rdy) min_rdy = ready_cyc[a];
+                            if (ready_cyc[a] <= cur_cyc) {
+                                if (best < 0 || height[a] > best_h) {
+                                    best = a; best_h = height[a];
+                                }
+                            }
+                        }
+                        if (best < 0) {
+                            cur_cyc = min_rdy;
+                            for (int a = 0; a < m; a++) {
+                                if (scheduled & (1u << a)) continue;
+                                if ((pred_mask[a] & ~scheduled) != 0u) continue;
+                                if (ready_cyc[a] <= cur_cyc) {
+                                    if (best < 0 || height[a] > best_h) {
+                                        best = a; best_h = height[a];
+                                    }
+                                }
+                            }
+                        }
+                        order[step] = (uint8_t)best;
+                        if (best != step) changed = true;
+                        scheduled |= (1u << best);
+                        uint32_t sm = succ_mask[best];
+                        while (sm) {
+                            int b = __ffs((int)sm) - 1;
+                            sm &= (sm - 1u);
+                            uint16_t elat = (raw_mask[best] & (1u << b)) ? winfo[best].latency : 1u;
+                            uint16_t r = (uint16_t)(cur_cyc + elat);
+                            if (r > ready_cyc[b]) ready_cyc[b] = r;
+                        }
+                        cur_cyc++;
+                    }
+
+                    if (changed) {
+                        for (int step = 0; step < m; step++) {
+                            IrOp op_out = wops[order[step]];
+                            op_out.flags &= ~1u;
+                            if (step == 0 && win_had_target) op_out.flags |= 1u;
+                            ops[win_s + (uint32_t)step] = op_out;
+                        }
+                        for (uint32_t k = win_s + (uint32_t)m; k < win_e; k++) {
+                            ops[k] = {IR_NOP, 0, 0, 0, 0, 0};
+                        }
+                    }
+                }
+
+                pos = (win_e > win_s) ? win_e : (win_s + 1u);
             }
         }
     }

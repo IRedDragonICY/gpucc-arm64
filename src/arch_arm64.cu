@@ -436,6 +436,30 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_CVTSI2SS64:  a.scvtf_sx(o.r1 & 15u, s); break;
         case IR_CVTTSD2SI64: a.fcvtzs_xd(d, o.r2 & 15u); break;
         case IR_CVTTSS2SI64: a.fcvtzs_xs(d, o.r2 & 15u); break;
+
+        // ---- 128-bit Packed NEON SIMD (V16..V23 caller-saved scratch; V0..V15 untouched!) ----
+        case IR_VLD128:   a.ldr_q(16u + (o.r1 & 7u), s, disp); break;
+        case IR_VST128:   a.str_q(16u + (o.r2 & 7u), d, disp); break;
+        case IR_VDUP32:   a.dup_v4s(16u + (o.r1 & 7u), s); break;
+        case IR_VZERO:    { uint8_t v = 16u + (o.r1 & 7u); a.eor_v16b(v, v, v); break; }
+        case IR_VADD_I32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.add_v4s(vd, vd, vs); break; }
+        case IR_VSUB_I32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.sub_v4s(vd, vd, vs); break; }
+        case IR_VMUL_I32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.mul_v4s(vd, vd, vs); break; }
+        case IR_VAND_128: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.and_v16b(vd, vd, vs); break; }
+        case IR_VOR_128:  { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.orr_v16b(vd, vd, vs); break; }
+        case IR_VXOR_128: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.eor_v16b(vd, vd, vs); break; }
+        case IR_VADD_F32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.fadd_v4s(vd, vd, vs); break; }
+        case IR_VSUB_F32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.fsub_v4s(vd, vd, vs); break; }
+        case IR_VMUL_F32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.fmul_v4s(vd, vd, vs); break; }
+        case IR_VADD_F64: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.fadd_v2d(vd, vd, vs); break; }
+        case IR_VSUB_F64: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.fsub_v2d(vd, vd, vs); break; }
+        case IR_VMUL_F64: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.fmul_v2d(vd, vd, vs); break; }
+        case IR_VHADD_I32: {
+            uint8_t vs = 16u + (o.r2 & 7u);
+            a.addv_s_v4s(23u, vs);
+            a.umov_ws0(d, 23u);
+            break;
+        }
     }
 }
 

@@ -448,4 +448,28 @@ struct X64Asm {
     __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n) {
         for (uint8_t i = 0; i < n; i++) emit8(b[i]);
     }
+
+    // ---- 128-bit Packed SIMD (SSE2 / SSE4.1) for GPU Auto-Vectorizer ----
+    __device__ __forceinline__ void movdqu_xm(uint8_t d, uint8_t base, int32_t disp) {
+        emit8(0xF3); rex(false, d, 0, base); emit8(0x0F); emit8(0x6F); emit_mem_disp(d, base, disp);
+    }
+    __device__ __forceinline__ void movdqu_mx(uint8_t base, int32_t disp, uint8_t s) {
+        emit8(0xF3); rex(false, s, 0, base); emit8(0x0F); emit8(0x7F); emit_mem_disp(s, base, disp);
+    }
+    __device__ __forceinline__ void paddd(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xFE, d, s); }
+    __device__ __forceinline__ void psubd(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xFA, d, s); }
+    __device__ __forceinline__ void pmulld(uint8_t d, uint8_t s) {
+        emit8(0x66); rex(false, d, 0, s); emit8(0x0F); emit8(0x38); emit8(0x40); modrm(3, d, s);
+    }
+    __device__ __forceinline__ void pand_xx(uint8_t d, uint8_t s) { sse_rr(0x66, 0xDB, d, s); }
+    __device__ __forceinline__ void por_xx(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xEB, d, s); }
+    __device__ __forceinline__ void addps(uint8_t d, uint8_t s)   { sse_rr(0x00, 0x58, d, s); }
+    __device__ __forceinline__ void subps(uint8_t d, uint8_t s)   { sse_rr(0x00, 0x5C, d, s); }
+    __device__ __forceinline__ void mulps(uint8_t d, uint8_t s)   { sse_rr(0x00, 0x59, d, s); }
+    __device__ __forceinline__ void addpd(uint8_t d, uint8_t s)   { sse_rr(0x66, 0x58, d, s); }
+    __device__ __forceinline__ void subpd(uint8_t d, uint8_t s)   { sse_rr(0x66, 0x5C, d, s); }
+    __device__ __forceinline__ void mulpd(uint8_t d, uint8_t s)   { sse_rr(0x66, 0x59, d, s); }
+    __device__ __forceinline__ void pshufd(uint8_t d, uint8_t s, uint8_t imm8) {
+        sse_rr(0x66, 0x70, d, s); emit8(imm8);
+    }
 };
