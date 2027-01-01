@@ -1693,7 +1693,8 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr)
+        DaemonVfsCache* dcache = nullptr,
+        const std::string& sysroot = "")
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1709,12 +1710,32 @@ struct HostVfsBuilder {
         inc_dirs.push_back(norm_path(builtin_inc_dir));
         bool is_arm64 = (compile_flags & CF_TARGET_ARM64) != 0;
         if (!nostdinc) {
-            if (is_arm64) {
-                inc_dirs.push_back("/usr/aarch64-linux-gnu/include");
+            if (!sysroot.empty()) {
+                std::string sr = norm_path(make_abs(sysroot));
+                if (is_arm64) {
+                    std::string ndk_arch = sr + "/usr/include/aarch64-linux-android";
+                    struct stat st_nd{};
+                    if (::stat(ndk_arch.c_str(), &st_nd) == 0 && S_ISDIR(st_nd.st_mode))
+                        inc_dirs.push_back(ndk_arch);
+                    std::string gnu_arch = sr + "/usr/include/aarch64-linux-gnu";
+                    if (::stat(gnu_arch.c_str(), &st_nd) == 0 && S_ISDIR(st_nd.st_mode))
+                        inc_dirs.push_back(gnu_arch);
+                }
+                struct stat st_sr{};
+                std::string sr_usr_inc = sr + "/usr/include";
+                if (::stat(sr_usr_inc.c_str(), &st_sr) == 0 && S_ISDIR(st_sr.st_mode))
+                    inc_dirs.push_back(sr_usr_inc);
+                std::string sr_inc = sr + "/include";
+                if (::stat(sr_inc.c_str(), &st_sr) == 0 && S_ISDIR(st_sr.st_mode))
+                    inc_dirs.push_back(sr_inc);
             } else {
-                inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+                if (is_arm64) {
+                    inc_dirs.push_back("/usr/aarch64-linux-gnu/include");
+                } else {
+                    inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+                }
+                inc_dirs.push_back("/usr/include");
             }
-            inc_dirs.push_back("/usr/include");
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
@@ -1739,8 +1760,7 @@ struct HostVfsBuilder {
                 "#define __ARM_ARCH 8\n"
                 "#define __ARM_ARCH_8A 1\n"
                 "#define __ARM_ARCH_ISA_A64 1\n"
-                "#define __ARM_FP 14\n"
-                "#define __ARM_NEON 1\n";
+                "#define __ARM_FP 14\n";
         } else {
             pd +=
                 "#define __x86_64__ 1\n"

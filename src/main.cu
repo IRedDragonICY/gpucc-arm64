@@ -51,6 +51,7 @@ struct CliOpts {
     std::string out_dir;
     std::string emit_archive;
     std::string builtin_inc = resolve_builtin_inc();
+    std::string sysroot;
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
     bool profile = false;
@@ -321,11 +322,27 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--arm64" || a.rfind("--target=aarch64", 0) == 0 || a.rfind("--target=arm64", 0) == 0 ||
                  a.rfind("-march=arm64", 0) == 0 || a.rfind("-march=armv8", 0) == 0 || a.rfind("-march=armv9", 0) == 0) {
             opt.compile_flags |= CF_TARGET_ARM64;
+            size_t ap = a.find("android");
+            if (ap != std::string::npos) {
+                opt.defines.push_back("__ANDROID__=1");
+                std::string api = a.substr(ap + 7);
+                if (!api.empty() && api[0] >= '0' && api[0] <= '9')
+                    opt.defines.push_back("__ANDROID_API__=" + api);
+            }
         }
         else if ((a == "-target" || a == "--target") && i + 1 < exp_args.size()) {
             std::string tgt = exp_args[++i];
             if (tgt.rfind("aarch64", 0) == 0 || tgt.rfind("arm64", 0) == 0) opt.compile_flags |= CF_TARGET_ARM64;
+            size_t ap = tgt.find("android");
+            if (ap != std::string::npos) {
+                opt.defines.push_back("__ANDROID__=1");
+                std::string api = tgt.substr(ap + 7);
+                if (!api.empty() && api[0] >= '0' && api[0] <= '9')
+                    opt.defines.push_back("__ANDROID_API__=" + api);
+            }
         }
+        else if (a.rfind("--sysroot=", 0) == 0) { opt.sysroot = a.substr(10); }
+        else if ((a == "--sysroot" || a == "-isysroot") && i + 1 < exp_args.size()) { opt.sysroot = exp_args[++i]; }
         else if (a == "-O0") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (0u << CF_OPT_SHIFT); }
         else if (a == "-O1" || a == "-O") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (1u << CF_OPT_SHIFT); }
         else if (a == "-O2" || a == "-Os" || a == "-Oz") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (2u << CF_OPT_SHIFT); }
@@ -597,6 +614,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.push_back(opt.nostdinc ? '1' : '0');
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
+        env_key.append("SR:"); env_key.append(opt.sysroot); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
@@ -647,7 +665,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr);
+            daemon ? &daemon->vfs_cache : nullptr, opt.sysroot);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -1398,6 +1416,7 @@ static std::string make_batch_key(const PendingClientReq& r) {
     k.push_back(r.opt.nostdinc ? '1' : '0');
     k.push_back('\0');
     k.append(r.opt.builtin_inc); k.push_back('\0');
+    k.append("SR:"); k.append(r.opt.sysroot); k.push_back('\0');
     for (const auto& s : r.opt.inc_dirs) { k.append("I:"); k.append(s); k.push_back('\0'); }
     for (const auto& s : r.opt.defines) { k.append("D:"); k.append(s); k.push_back('\0'); }
     for (const auto& s : r.opt.force_includes) { k.append("F:"); k.append(s); k.push_back('\0'); }
