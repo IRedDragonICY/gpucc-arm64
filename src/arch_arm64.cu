@@ -14,13 +14,21 @@
 // ============================================================
 
 __device__ __forceinline__ void emit_one_ir_op_arm64(
-    uint32_t ir_idx, const IrOp* ops, uint32_t ir_cnt, const IrFuncMeta& fm, Arm64Asm& a)
+    uint32_t ir_idx, const IrOp* ops, uint32_t ir_cnt, const IrFuncMeta& fm, Arm64Asm& a, uint32_t sp_fsz = 0u)
 {
     const IrOp& o = ops[ir_idx];
     static const uint8_t CALLEE_A64[5] = {19, 20, 21, 22, 23}; // RBX, R12..R15
     const uint8_t d = x64_to_a64_reg(o.r1);
     const uint8_t s = x64_to_a64_reg(o.r2);
     const int32_t disp = (int32_t)(int64_t)o.imm;
+    auto fix_fp_base = [&](uint8_t base, int32_t off, uint8_t& out_base, int32_t& out_off) {
+        if (sp_fsz > 0u && base == A64_FP && off < -256) {
+            int32_t soff = (int32_t)sp_fsz + off;
+            if (soff >= 0) { out_base = A64_SP; out_off = soff; return; }
+        }
+        out_base = base;
+        out_off  = off;
+    };
 
     switch (o.op) {
         case IR_NOP:
@@ -124,25 +132,29 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
                 else if (disp == 24) a.mov_rr(true, d, 7);
                 else                 a.ldr64(d, A64_FP, disp - 16);
             } else if (d == A64_SP) {
-                a.ldr64(A64_IP0, s, disp); a.mov_rr(true, A64_SP, A64_IP0);
+                uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo);
+                a.ldr64(A64_IP0, mb, mo); a.mov_rr(true, A64_SP, A64_IP0);
             } else {
-                a.ldr64(d, s, disp);
+                uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo);
+                a.ldr64(d, mb, mo);
             }
             break;
-        case IR_MOV_RM32:   a.ldr32(d, s, disp); break;
-        case IR_MOVSXD_RM:  a.ldrsw(d, s, disp); break;
-        case IR_MOVSX_RM8:  a.ldrsb64(d, s, disp); break;
-        case IR_MOVZX_RM8:  a.ldrb(d, s, disp); break;
-        case IR_MOVSX_RM16: a.ldrsh64(d, s, disp); break;
-        case IR_MOVZX_RM16: a.ldrh(d, s, disp); break;
+        case IR_MOV_RM32:   { uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo); a.ldr32(d, mb, mo); } break;
+        case IR_MOVSXD_RM:  { uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo); a.ldrsw(d, mb, mo); } break;
+        case IR_MOVSX_RM8:  { uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo); a.ldrsb64(d, mb, mo); } break;
+        case IR_MOVZX_RM8:  { uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo); a.ldrb(d, mb, mo); } break;
+        case IR_MOVSX_RM16: { uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo); a.ldrsh64(d, mb, mo); } break;
+        case IR_MOVZX_RM16: { uint8_t mb; int32_t mo; fix_fp_base(s, disp, mb, mo); a.ldrh(d, mb, mo); } break;
 
-        case IR_MOV_MR64:
-            if (s == A64_SP) { a.mov_rr(true, A64_IP0, A64_SP); a.str64(A64_IP0, d, disp); }
-            else { a.str64(s, d, disp); }
+        case IR_MOV_MR64: {
+            uint8_t mb; int32_t mo; fix_fp_base(d, disp, mb, mo);
+            if (s == A64_SP) { a.mov_rr(true, A64_IP0, A64_SP); a.str64(A64_IP0, mb, mo); }
+            else { a.str64(s, mb, mo); }
             break;
-        case IR_MOV_MR32:   a.str32(s, d, disp); break;
-        case IR_MOV_MR16:   a.strh(s, d, disp); break;
-        case IR_MOV_MR8:    a.strb(s, d, disp); break;
+        }
+        case IR_MOV_MR32:   { uint8_t mb; int32_t mo; fix_fp_base(d, disp, mb, mo); a.str32(s, mb, mo); } break;
+        case IR_MOV_MR16:   { uint8_t mb; int32_t mo; fix_fp_base(d, disp, mb, mo); a.strh(s, mb, mo); } break;
+        case IR_MOV_MR8:    { uint8_t mb; int32_t mo; fix_fp_base(d, disp, mb, mo); a.strb(s, mb, mo); } break;
 
         case IR_MOVSX_RR8:  a.sxtb64(d, s); break;
         case IR_MOVZX_RR8:  a.uxtb32(d, s); break;
@@ -565,11 +577,34 @@ __device__ inline void lower_arm64_warp(
         c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
     }
 
+    // Check if SP == FP - sp_fsz is invariant across the entire function body (enables 1-insn [SP, +off] loads/stores!)
+    uint32_t sp_fsz = 0u;
+    if (n >= 3u && ops[0].op == IR_PUSH && (ops[0].r1 & 15u) == RBP &&
+        ops[1].op == IR_MOV_RR64 && (ops[1].r1 & 15u) == RBP && (ops[1].r2 & 15u) == RSP &&
+        ops[2].op == IR_PROLOGUE_SUB_RSP) {
+        bool my_dirty = false;
+        for (uint32_t i = 3u + lane; i < n; i += 32u) {
+            uint8_t op = ops[i].op;
+            if (op == IR_PUSH || op == IR_POP || op == IR_INLINE_ASM || op == IR_RAW_BYTES ||
+                op == IR_PROLOGUE_SUB_RSP) {
+                my_dirty = true; break;
+            }
+            if ((op == IR_SUB_RR64 || op == IR_ADD_RR64 || op == IR_SUB_RI64 || op == IR_ADD_RI64 ||
+                 op == IR_AND_RI64 || op == IR_MOV_RR64 || op == IR_MOV_RM64 || op == IR_LEA) &&
+                (ops[i].r1 & 15u) == RSP) {
+                my_dirty = true; break;
+            }
+        }
+        if (!__any_sync(0xFFFFFFFFu, my_dirty)) {
+            sp_fsz = (uint32_t)((ops[2].imm + 15ULL) & ~15ULL);
+        }
+    }
+
     // Pass 1A: Zero-write exact sizing (with LDP/STP pair fusion)
     Arm64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
     for (uint32_t i = c_s; i < c_e; i++) {
         if (try_emit_pair_arm64(i, c_e, ops, sizer)) { i++; continue; }
-        emit_one_ir_op_arm64(i, ops, n, fm, sizer);
+        emit_one_ir_op_arm64(i, ops, n, fm, sizer, sp_fsz);
     }
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
@@ -606,7 +641,7 @@ __device__ inline void lower_arm64_warp(
             i++;
             continue;
         }
-        emit_one_ir_op_arm64(i, ops, n, fm, a);
+        emit_one_ir_op_arm64(i, ops, n, fm, a, sp_fsz);
     }
     __syncwarp();
 
