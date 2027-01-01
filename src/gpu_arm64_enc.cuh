@@ -150,13 +150,59 @@ struct Arm64Asm {
         uint32_t imm19 = ((uint32_t)(byte_off >> 2)) & 0x7FFFFu;
         emit32((sf ? 0xB5000000u : 0x35000000u) | (imm19 << 5) | (rt & 31u));
     }
+    __device__ __forceinline__ void tbz(uint8_t rt, uint8_t bit, int32_t byte_off) {
+        uint32_t b5 = ((uint32_t)bit >> 5) & 1u;
+        uint32_t b40 = (uint32_t)bit & 31u;
+        uint32_t imm14 = ((uint32_t)(byte_off >> 2)) & 0x3FFFu;
+        emit32((b5 << 31) | 0x36000000u | (b40 << 19) | (imm14 << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void tbnz(uint8_t rt, uint8_t bit, int32_t byte_off) {
+        uint32_t b5 = ((uint32_t)bit >> 5) & 1u;
+        uint32_t b40 = (uint32_t)bit & 31u;
+        uint32_t imm14 = ((uint32_t)(byte_off >> 2)) & 0x3FFFu;
+        emit32((b5 << 31) | 0x37000000u | (b40 << 19) | (imm14 << 5) | (rt & 31u));
+    }
     __device__ __forceinline__ void csel(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
         emit32((sf ? 0x9A800000u : 0x1A800000u) | ((uint32_t)(rm & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void csinc(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
+        emit32((sf ? 0x9A800400u : 0x1A800400u) | ((uint32_t)(rm & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void csinv(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
+        emit32((sf ? 0xDA800000u : 0x5A800000u) | ((uint32_t)(rm & 31u) << 16) |
                ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
     __device__ __forceinline__ void csneg(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
         emit32((sf ? 0xDA800400u : 0x5A800400u) | ((uint32_t)(rm & 31u) << 16) |
                ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void br(uint8_t rn) { emit32(0xD61F0000u | ((uint32_t)(rn & 31u) << 5)); }
+    __device__ __forceinline__ void adr(uint8_t rd, int32_t byte_off) {
+        uint32_t imm = (uint32_t)byte_off;
+        uint32_t immlo = imm & 3u;
+        uint32_t immhi = (imm >> 2) & 0x7FFFFu;
+        emit32(0x10000000u | (immlo << 29) | (immhi << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void ldrsw_reg_lsl2(uint8_t rt, uint8_t rn, uint8_t rm) {
+        emit32(0xB8A07800u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    // Wave 9D: [Xn, Wm, SXTW] register-offset loads (option=110=SXTW, S=0)
+    __device__ __forceinline__ void ldrb_reg_sxtw(uint8_t rt, uint8_t rn, uint8_t rm) {
+        emit32(0x3860C800u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void ldrh_reg_sxtw(uint8_t rt, uint8_t rn, uint8_t rm) {
+        emit32(0x7860C800u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void ldr32_reg_sxtw(uint8_t rt, uint8_t rn, uint8_t rm) {
+        emit32(0xB860C800u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void ldr64_reg_sxtw(uint8_t rt, uint8_t rn, uint8_t rm) {
+        emit32(0xF860C800u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void ldrsw_reg_sxtw(uint8_t rt, uint8_t rn, uint8_t rm) {
+        emit32(0xB8A0C800u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
     }
     __device__ __forceinline__ void patch_b(uint32_t at, uint32_t target_byte) {
         int32_t diff = (int32_t)target_byte - (int32_t)at;
@@ -173,8 +219,13 @@ struct Arm64Asm {
         uint32_t insn = (uint32_t)buf[at] | ((uint32_t)buf[at + 1u] << 8) |
                         ((uint32_t)buf[at + 2u] << 16) | ((uint32_t)buf[at + 3u] << 24);
         int32_t diff = (int32_t)target_byte - (int32_t)at;
-        uint32_t imm19 = ((uint32_t)(diff >> 2)) & 0x7FFFFu;
-        patch32(at, (insn & ~0x00FFFFE0u) | (imm19 << 5));
+        if ((insn & 0x7E000000u) == 0x36000000u) {
+            uint32_t imm14 = ((uint32_t)(diff >> 2)) & 0x3FFFu;
+            patch32(at, (insn & ~0x0007FFE0u) | (imm14 << 5));
+        } else {
+            uint32_t imm19 = ((uint32_t)(diff >> 2)) & 0x7FFFFu;
+            patch32(at, (insn & ~0x00FFFFE0u) | (imm19 << 5));
+        }
     }
 
     // ---- Moves & Immediates ----
@@ -323,6 +374,9 @@ struct Arm64Asm {
     __device__ __forceinline__ void mul(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
         emit32((sf ? 0x9B007C00u : 0x1B007C00u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
+    __device__ __forceinline__ void madd(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+        emit32((sf ? 0x9B000000u : 0x1B000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(ra & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void msub(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
         emit32((sf ? 0x9B008000u : 0x1B008000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(ra & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
@@ -369,6 +423,12 @@ struct Arm64Asm {
     __device__ __forceinline__ void bfi64_low8(uint8_t rd, uint8_t rn)  { emit32(0xB3401C00u | ((uint32_t)(rn & 31u) << 5) | (rd & 31u)); }
     __device__ __forceinline__ void bfi64_low16(uint8_t rd, uint8_t rn) { emit32(0xB3403C00u | ((uint32_t)(rn & 31u) << 5) | (rd & 31u)); }
     __device__ __forceinline__ void bfi64_low32(uint8_t rd, uint8_t rn) { emit32(0xB3407C00u | ((uint32_t)(rn & 31u) << 5) | (rd & 31u)); }
+    __device__ __forceinline__ void ubfx(bool sf, uint8_t rd, uint8_t rn, uint8_t lsb, uint8_t width) {
+        uint32_t mask = sf ? 63u : 31u;
+        uint32_t immr = (uint32_t)lsb & mask;
+        uint32_t imms = ((uint32_t)lsb + (uint32_t)width - 1u) & mask;
+        emit32((sf ? 0xD3400000u : 0x53000000u) | (immr << 16) | (imms << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void rev(bool sf, uint8_t rd, uint8_t rn) {
         emit32((sf ? 0xDAC00C00u : 0x5AC00800u) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
@@ -392,6 +452,14 @@ struct Arm64Asm {
     __device__ __forceinline__ void ldp64(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
         uint32_t imm7 = ((uint32_t)(simm_bytes >> 3)) & 0x7Fu;
         emit32(0xA9400000u | (imm7 << 15) | ((uint32_t)(rt2 & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rt1 & 31u));
+    }
+    __device__ __forceinline__ void stp32(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
+        uint32_t imm7 = ((uint32_t)(simm_bytes >> 2)) & 0x7Fu;
+        emit32(0x29000000u | (imm7 << 15) | ((uint32_t)(rt2 & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rt1 & 31u));
+    }
+    __device__ __forceinline__ void ldp32(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
+        uint32_t imm7 = ((uint32_t)(simm_bytes >> 2)) & 0x7Fu;
+        emit32(0x29400000u | (imm7 << 15) | ((uint32_t)(rt2 & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rt1 & 31u));
     }
     __device__ __forceinline__ void stp_pre(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
         uint32_t imm7 = ((uint32_t)(simm_bytes >> 3)) & 0x7Fu;

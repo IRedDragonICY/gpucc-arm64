@@ -362,6 +362,11 @@ struct X64Asm {
     __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t disp = 0) {
         emit8(0x0F); emit8(0x80 + cc); uint32_t at = pos; emit32((uint32_t)disp); return at;
     }
+    __device__ __forceinline__ static constexpr bool supports_sw_jumptable() { return false; }
+    __device__ __forceinline__ void sw_jumptable(uint8_t, uint32_t, int64_t) {}
+    __device__ __forceinline__ void sw_jt_default(uint32_t) {}
+    __device__ __forceinline__ void sw_jt_entry(uint32_t, uint32_t) {}
+
     __device__ __forceinline__ void patch_branch(uint32_t disp_at, uint32_t target_pos) {
         int32_t rel = (int32_t)target_pos - (int32_t)(disp_at + 4);
         patch32(disp_at, (uint32_t)rel);

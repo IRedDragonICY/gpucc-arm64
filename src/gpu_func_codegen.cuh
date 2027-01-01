@@ -7612,6 +7612,33 @@ struct FuncCompilerT {
                         ca[j] = tmp;
                     }
                 }
+                int64_t min_v = ca[0].val;
+                int64_t max_v = ca[nc - 1u].val;
+                uint64_t diff_u = (uint64_t)max_v - (uint64_t)min_v;
+                if constexpr (AsmT::supports_sw_jumptable()) {
+                    if (diff_u < 1024ULL) {
+                        uint32_t span = (uint32_t)diff_u + 1u;
+                        if (nc * 4u >= span) {
+                            uint32_t fallback_tgt = (sf.default_pos >= 0) ? (uint32_t)sf.default_pos : (a.pos + 2u + span);
+                            a.sw_jumptable(RAX, span, min_v);
+                            a.sw_jt_default(fallback_tgt);
+                            uint32_t ci = 0u;
+                            for (uint32_t k = 0u; k < span; k++) {
+                                int64_t cur_v = (int64_t)((uint64_t)min_v + (uint64_t)k);
+                                while (ci < nc && ca[ci].val < cur_v) ci++;
+                                uint32_t ct = (ci < nc && ca[ci].val == cur_v) ? ca[ci].target_pos : fallback_tgt;
+                                a.sw_jt_entry(k, ct);
+                            }
+                            num_cases = sf.case_start;
+                            uint32_t exit_pos = a.pos;
+                            a.patch_branch(j_after_body, exit_pos);
+                            for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
+                            num_breaks = b_start;
+                            stmt_terminated = false;
+                            return;
+                        }
+                    }
+                }
                 struct SwBstNode { uint32_t lo, hi, patch_pos; };
                 SwBstNode stk[32];
                 int sp = 0;

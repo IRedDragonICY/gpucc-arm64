@@ -84,7 +84,10 @@ enum IrOpcode : uint8_t {
     IR_VAND_128, IR_VOR_128, IR_VXOR_128,
     IR_VADD_F32, IR_VSUB_F32, IR_VMUL_F32,
     IR_VADD_F64, IR_VSUB_F64, IR_VMUL_F64,
-    IR_VHADD_I32     // r1 = dst GPR32, r2 = src vreg(0..6) (clobbers v7)
+    IR_VHADD_I32,    // r1 = dst GPR32, r2 = src vreg(0..6) (clobbers v7)
+    IR_SW_JUMPTABLE, // r1 = expr GPR64 (RAX), aux = span (1..1024), imm = min_val (signed 64)
+    IR_SW_JT_DEFAULT,// imm = fallback target IR idx (emits bounds branch + PC-rel table dispatch)
+    IR_SW_JT_ENTRY   // aux = 0-based entry idx k (table base = ir_pos[i - k]), imm = case target IR idx
 };
 
 struct alignas(16) IrOp {
@@ -108,6 +111,16 @@ struct X64IrRec {
     uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp!)
 
     __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg; }
+    __device__ __forceinline__ static constexpr bool supports_sw_jumptable() { return true; }
+    __device__ __forceinline__ void sw_jumptable(uint8_t r, uint32_t span, int64_t min_v) {
+        emit_ir(IR_SW_JUMPTABLE, r, 0, (uint64_t)min_v, span);
+    }
+    __device__ __forceinline__ void sw_jt_default(uint32_t tgt) {
+        emit_ir(IR_SW_JT_DEFAULT, 0, 0, (uint64_t)tgt, 0);
+    }
+    __device__ __forceinline__ void sw_jt_entry(uint32_t idx, uint32_t tgt) {
+        emit_ir(IR_SW_JT_ENTRY, 0, 0, (uint64_t)tgt, idx);
+    }
 
     __device__ __forceinline__ uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
         uint32_t idx = pos;
@@ -420,7 +433,10 @@ __device__ inline void opt_regalloc_warp(
     // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
+        if (op == IR_SW_JT_DEFAULT || op == IR_SW_JT_ENTRY) {
+            uint32_t tgt = (uint32_t)ops[i].imm;
+            if (tgt < n) ops[tgt].flags |= 1u;
+        } else if (op == IR_JMP || op == IR_JCC) {
             uint32_t tgt = (uint32_t)ops[i].imm;
             if (tgt < n) ops[tgt].flags |= 1u;
             if (!has_asm && !has_setjmp && tgt < i && i - tgt <= 2048u) {
@@ -1147,6 +1163,36 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
                 a.movd_rx(o.r1, vs);
                 break;
             }
+            case IR_SW_JUMPTABLE: {
+                int64_t min_v = (int64_t)o.imm;
+                a.mov_rr64(RDX, o.r1 & 15u);
+                if (min_v != 0) {
+                    if (min_v >= -2147483648LL && min_v <= 2147483647LL) {
+                        a.sub_ri64(RDX, (int32_t)min_v);
+                    } else {
+                        a.mov_ri64(RCX, (uint64_t)min_v);
+                        a.sub_rr64(RDX, RCX);
+                    }
+                }
+                a.cmp_ri64(RDX, (int32_t)o.aux);
+                break;
+            }
+            case IR_SW_JT_DEFAULT: {
+                a.jcc_rel32(CC_AE); // 6 bytes, disp32 at ir_pos[i] + 2
+                // lea rcx, [rip + 9] (7 bytes) -> points to +16 = IR_SW_JT_ENTRY[0]
+                a.emit8(0x48); a.emit8(0x8D); a.emit8(0x0D); a.emit32(9u);
+                // movsxd rdx, dword ptr [rcx + rdx*4] (4 bytes)
+                a.emit8(0x48); a.emit8(0x63); a.emit8(0x14); a.emit8(0x91);
+                // add rcx, rdx (3 bytes)
+                a.emit8(0x48); a.emit8(0x01); a.emit8(0xD1);
+                // jmp rcx (2 bytes)
+                a.emit8(0xFF); a.emit8(0xE1);
+                break;
+            }
+            case IR_SW_JT_ENTRY: {
+                a.emit32(0u);
+                break;
+            }
     }
 }
 
@@ -1232,6 +1278,17 @@ __device__ inline void lower_x86_warp(
             uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
             uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
             pa.patch_branch(disp_at, tgt_byte);
+        } else if (op == IR_SW_JT_DEFAULT) {
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            pa.patch_branch(ir_pos[i] + 2u, tgt_byte);
+        } else if (op == IR_SW_JT_ENTRY) {
+            uint32_t p = ir_pos[i];
+            uint32_t tb_byte = ir_pos[i - ops[i].aux];
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            uint32_t rel = (uint32_t)((int32_t)tgt_byte - (int32_t)tb_byte);
+            pa.patch32(p, rel);
         }
     }
     __syncwarp();

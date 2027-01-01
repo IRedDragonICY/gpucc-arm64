@@ -3504,6 +3504,17 @@ __global__ void k_par_stitch(
                     uint32_t total_disp = (s_sw_ncases >= 6u && s_sw_ncases <= 512u)
                         ? (1u + disp_ops + s_sw_ncases + 4u)
                         : (1u + disp_ops + (def_pos >= 0 ? 1u : 0u));
+                    if (s_sw_ncases >= 6u && s_sw_ncases <= 512u) {
+                        int64_t mn = s_sw_val[0], mx = s_sw_val[0];
+                        for (uint32_t k = 1u; k < s_sw_ncases; k++) {
+                            if (s_sw_val[k] < mn) mn = s_sw_val[k];
+                            if (s_sw_val[k] > mx) mx = s_sw_val[k];
+                        }
+                        uint64_t du = (uint64_t)mx - (uint64_t)mn;
+                        if (du < 1024ULL && s_sw_ncases * 4u >= (uint32_t)du + 1u) {
+                            total_disp = 1u + 2u + ((uint32_t)du + 1u);
+                        }
+                    }
                     s_suffix_base  = s_disp_pos + total_disp;
                 } else {
                     s_j_after_body = UINT32_MAX;
@@ -3540,7 +3551,8 @@ __global__ void k_par_stitch(
     // 1. Copy PREFIX [0 .. hole_ir_pos) with suffix branch shifting
     for (uint32_t i = tid; i < pd.hole_ir_pos; i += blockDim.x) {
         IrOp o = skel_ops[i];
-        if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
+        if ((o.op == IR_JMP || o.op == IR_JCC || o.op == IR_SW_JT_DEFAULT || o.op == IR_SW_JT_ENTRY) &&
+            o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[i] = o;
@@ -3549,7 +3561,8 @@ __global__ void k_par_stitch(
     // 2. Copy SUFFIX [suffix_skel_pos .. skel_ir_len) with suffix branch shifting
     for (uint32_t i = tid; i < s_suffix_len; i += blockDim.x) {
         IrOp o = skel_ops[pd.suffix_skel_pos + i];
-        if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
+        if ((o.op == IR_JMP || o.op == IR_JCC || o.op == IR_SW_JT_DEFAULT || o.op == IR_SW_JT_ENTRY) &&
+            o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[s_suffix_base + i] = o;
@@ -3563,7 +3576,8 @@ __global__ void k_par_stitch(
         uint32_t cbase = s_chunk_base[c];
         for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x) {
             IrOp o = c_ops[i];
-            if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX) {
+            if ((o.op == IR_JMP || o.op == IR_JCC || o.op == IR_SW_JT_DEFAULT || o.op == IR_SW_JT_ENTRY) &&
+                o.imm != UINT32_MAX) {
                 o.imm += (uint64_t)cbase;
             }
             dst[cbase + i] = o;
@@ -3605,6 +3619,21 @@ __global__ void k_par_stitch(
                     }
                 }
                 uint32_t fallback_tgt = (s_final_default_pos >= 0) ? (uint32_t)s_final_default_pos : s_suffix_base;
+                int64_t min_v = s_sw_val[0], max_v = s_sw_val[nc - 1u];
+                uint64_t diff_u = (uint64_t)max_v - (uint64_t)min_v;
+                if (diff_u < 1024ULL && nc * 4u >= (uint32_t)diff_u + 1u) {
+                    uint32_t span = (uint32_t)diff_u + 1u;
+                    dst[wp++] = {IR_SW_JUMPTABLE, RAX, 0, 0, span, (uint64_t)min_v};
+                    dst[wp++] = {IR_SW_JT_DEFAULT, 0, 0, 0, 0, (uint64_t)fallback_tgt};
+                    uint32_t ci = 0u;
+                    for (uint32_t k = 0u; k < span; k++) {
+                        int64_t cur_v = (int64_t)((uint64_t)min_v + (uint64_t)k);
+                        while (ci < nc && s_sw_val[ci] < cur_v) ci++;
+                        uint32_t ct = (ci < nc && s_sw_val[ci] == cur_v) ? s_sw_tgt[ci] : fallback_tgt;
+                        dst[wp++] = {IR_SW_JT_ENTRY, 0, 0, 0, k, (uint64_t)ct};
+                    }
+                    while (wp < s_suffix_base) dst[wp++] = {IR_NOP, 0, 0, 0, 0, 0};
+                } else {
                 struct SwBstNode { uint32_t lo, hi, patch_pos; };
                 SwBstNode stk[32];
                 int sp = 0;
@@ -3643,6 +3672,7 @@ __global__ void k_par_stitch(
                     }
                 }
                 while (wp < s_suffix_base) dst[wp++] = {IR_NOP, 0, 0, 0, 0, 0};
+                }
             } else {
                 for (uint32_t c = 0; c < pd.num_chunks; c++) {
                     const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
