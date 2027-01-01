@@ -1,0 +1,478 @@
+#include "common.cuh"
+#include "gpu_x86_enc.cuh"
+#include "gpu_types.cuh"
+#define k_arch_d_opt_regalloc k_arch_d_opt_regalloc_arm64_unused
+#define k_arch_d_lower_x86    k_arch_d_lower_x86_arm64_unused
+#include "gpu_ir.cuh"
+#undef k_arch_d_opt_regalloc
+#undef k_arch_d_lower_x86
+#include "gpu_arm64_enc.cuh"
+
+// ============================================================
+// Kernel D3-ARM64: 32-Lane Warp-Cooperative AArch64 Lowering!
+// Translates gpucc Arch-D IrOp stream directly into native AAPCS64 machine code.
+// ============================================================
+
+__device__ __forceinline__ void emit_one_ir_op_arm64(
+    uint32_t ir_idx, const IrOp& o, const IrFuncMeta& fm, Arm64Asm& a)
+{
+    static const uint8_t CALLEE_A64[5] = {19, 20, 21, 22, 23}; // RBX, R12..R15
+    const uint8_t d = x64_to_a64_reg(o.r1);
+    const uint8_t s = x64_to_a64_reg(o.r2);
+    const int32_t disp = (int32_t)(int64_t)o.imm;
+
+    switch (o.op) {
+        case IR_NOP:
+        case IR_ASM_BARRIER:
+        case IR_INLINE_ASM:
+        case IR_CLABEL:
+        case IR_CQO:
+        case IR_CDQ:
+            break;
+
+        case IR_RAW_BYTES:
+            a.nop();
+            break;
+
+        case IR_UD2:
+            a.brk(0);
+            break;
+
+        case IR_RET:
+            // AAPCS64 returns integer values in X0; MIR holds return value in RAX (X9)
+            a.mov_rr(true, A64_X0, A64_X9);
+            a.ret(A64_LR);
+            break;
+
+        case IR_LEAVE:
+            if (fm.used_callee_mask) {
+                int slot = 0;
+                for (int r = 0; r < 5; r++) {
+                    if (fm.used_callee_mask & (1u << r)) {
+                        a.ldr64(CALLEE_A64[r], A64_FP, fm.callee_save_base - slot * 8);
+                        slot++;
+                    }
+                }
+            }
+            a.mov_rr(true, A64_SP, A64_FP);
+            a.ldp_post(A64_FP, A64_LR, A64_SP, 16);
+            break;
+
+        case IR_PROLOGUE_SUB_RSP: {
+            uint32_t fsz = (uint32_t)((o.imm + 15ULL) & ~15ULL);
+            if (fsz != 0) {
+                a.add_any_imm(true, A64_SP, A64_SP, -(int32_t)fsz);
+            }
+            if (fm.used_callee_mask) {
+                int slot = 0;
+                for (int r = 0; r < 5; r++) {
+                    if (fm.used_callee_mask & (1u << r)) {
+                        a.str64(CALLEE_A64[r], A64_FP, fm.callee_save_base - slot * 8);
+                        slot++;
+                    }
+                }
+            }
+            break;
+        }
+
+        case IR_PUSH:
+            if (ir_idx == 0u && o.r1 == RBP) {
+                a.stp_pre(A64_FP, A64_LR, A64_SP, -16);
+            } else {
+                a.str_pre64(d, A64_SP, -16);
+            }
+            break;
+
+        case IR_POP:
+            a.ldr_post64(d, A64_SP, 16);
+            break;
+
+        case IR_MOV_RR64: a.mov_rr(true, d, s); break;
+        case IR_MOV_RR32: a.mov_rr(false, d, s); break;
+        case IR_MOV_RI64: a.mov_imm64(d, o.imm); break;
+        case IR_MOV_RI32: a.mov_imm32(d, (uint32_t)o.imm); break;
+
+        case IR_MOV_RM64:
+            if (d == A64_SP) { a.ldr64(A64_IP0, s, disp); a.mov_rr(true, A64_SP, A64_IP0); }
+            else { a.ldr64(d, s, disp); }
+            break;
+        case IR_MOV_RM32:   a.ldr32(d, s, disp); break;
+        case IR_MOVSXD_RM:  a.ldrsw(d, s, disp); break;
+        case IR_MOVSX_RM8:  a.ldrsb64(d, s, disp); break;
+        case IR_MOVZX_RM8:  a.ldrb(d, s, disp); break;
+        case IR_MOVSX_RM16: a.ldrsh64(d, s, disp); break;
+        case IR_MOVZX_RM16: a.ldrh(d, s, disp); break;
+
+        case IR_MOV_MR64:
+            if (s == A64_SP) { a.mov_rr(true, A64_IP0, A64_SP); a.str64(A64_IP0, d, disp); }
+            else { a.str64(s, d, disp); }
+            break;
+        case IR_MOV_MR32:   a.str32(s, d, disp); break;
+        case IR_MOV_MR16:   a.strh(s, d, disp); break;
+        case IR_MOV_MR8:    a.strb(s, d, disp); break;
+
+        case IR_MOVSX_RR8:  a.sxtb64(d, s); break;
+        case IR_MOVZX_RR8:  a.uxtb32(d, s); break;
+        case IR_MOVSX_RR16: a.sxth64(d, s); break;
+        case IR_MOVZX_RR16: a.uxth32(d, s); break;
+        case IR_MOVSXD_RR:  a.sxtw64(d, s); break;
+
+        case IR_LEA:           a.add_any_imm(true, d, s, disp); break;
+        case IR_LEA_RIP_RELOC: a.adrp_add_reloc(d, (uint32_t)o.imm, (int32_t)o.aux, o.r2); break;
+        case IR_MOV_RIP_GOT:   a.adrp_got_load(d, (uint32_t)o.imm); break;
+        case IR_MOV_SYM_32S:   a.adrp_add_reloc(d, (uint32_t)o.imm, 0, REL_SYM); break;
+
+        // ---- 64-bit ALU reg-reg ----
+        case IR_ADD_RR64:  a.add_rr(true, d, d, s); break;
+        case IR_SUB_RR64:  a.sub_rr(true, d, d, s); break;
+        case IR_AND_RR64:  a.and_rr(true, d, d, s); break;
+        case IR_OR_RR64:   a.orr_rr(true, d, d, s); break;
+        case IR_XOR_RR64:  a.eor_rr(true, d, d, s); break;
+        case IR_CMP_RR64:  a.subs_rr(true, A64_ZR, d, s); break;
+        case IR_TEST_RR64: a.ands_rr(true, A64_ZR, d, s); break;
+
+        // ---- 32-bit ALU reg-reg ----
+        case IR_ADD_RR32:  a.add_rr(false, d, d, s); break;
+        case IR_SUB_RR32:  a.sub_rr(false, d, d, s); break;
+        case IR_AND_RR32:  a.and_rr(false, d, d, s); break;
+        case IR_OR_RR32:   a.orr_rr(false, d, d, s); break;
+        case IR_XOR_RR32:  a.eor_rr(false, d, d, s); break;
+        case IR_CMP_RR32:  a.subs_rr(false, A64_ZR, d, s); break;
+        case IR_TEST_RR32: a.ands_rr(false, A64_ZR, d, s); break;
+
+        // ---- 64-bit ALU reg-imm ----
+        case IR_ADD_RI64: {
+            int32_t adj = disp;
+            if (d == A64_SP && (adj & 15) != 0) {
+                int32_t mag = (adj < 0 ? -adj : adj);
+                mag = (mag + 15) & ~15;
+                adj = (adj < 0 ? -mag : mag);
+            }
+            a.add_any_imm(true, d, d, adj);
+            break;
+        }
+        case IR_SUB_RI64: {
+            int32_t adj = disp;
+            if (d == A64_SP && (adj & 15) != 0) {
+                int32_t mag = (adj < 0 ? -adj : adj);
+                mag = (mag + 15) & ~15;
+                adj = (adj < 0 ? -mag : mag);
+            }
+            a.add_any_imm(true, d, d, -adj);
+            break;
+        }
+        case IR_OR_RI64:  a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.orr_rr(true, d, d, A64_IP0); break;
+        case IR_AND_RI64:
+            if (d == A64_SP) {
+                a.mov_rr(true, A64_IP1, A64_SP);
+                a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp);
+                a.and_rr(true, A64_IP1, A64_IP1, A64_IP0);
+                a.mov_rr(true, A64_SP, A64_IP1);
+            } else {
+                a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp);
+                a.and_rr(true, d, d, A64_IP0);
+            }
+            break;
+        case IR_XOR_RI64: a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.eor_rr(true, d, d, A64_IP0); break;
+        case IR_CMP_RI64:
+            if (disp >= 0 && disp < 4096) a.subs_imm(true, A64_ZR, d, (uint32_t)disp);
+            else if (disp < 0 && disp > -4096) a.adds_imm(true, A64_ZR, d, (uint32_t)(-disp));
+            else { a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.subs_rr(true, A64_ZR, d, A64_IP0); }
+            break;
+
+        // ---- 32-bit ALU reg-imm ----
+        case IR_ADD_RI32: a.add_any_imm(false, d, d, disp); break;
+        case IR_SUB_RI32: a.add_any_imm(false, d, d, -disp); break;
+        case IR_OR_RI32:  a.mov_imm32(A64_IP0, (uint32_t)disp); a.orr_rr(false, d, d, A64_IP0); break;
+        case IR_AND_RI32: a.mov_imm32(A64_IP0, (uint32_t)disp); a.and_rr(false, d, d, A64_IP0); break;
+        case IR_XOR_RI32: a.mov_imm32(A64_IP0, (uint32_t)disp); a.eor_rr(false, d, d, A64_IP0); break;
+        case IR_CMP_RI32:
+            if (disp >= 0 && disp < 4096) a.subs_imm(false, A64_ZR, d, (uint32_t)disp);
+            else if (disp < 0 && disp > -4096) a.adds_imm(false, A64_ZR, d, (uint32_t)(-disp));
+            else { a.mov_imm32(A64_IP0, (uint32_t)disp); a.subs_rr(false, A64_ZR, d, A64_IP0); }
+            break;
+
+        // ---- Multiply & Divide (x86 implicit RAX=X9, RDX=X2) ----
+        case IR_IMUL_RR64:  a.mul(true, d, d, s); break;
+        case IR_IMUL_RR32:  a.mul(false, d, d, s); break;
+        case IR_IMUL_RRI64: a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.mul(true, d, s, A64_IP0); break;
+        case IR_IDIV64:
+            a.sdiv(true, A64_IP0, A64_X9, d);
+            a.msub(true, A64_X2, A64_IP0, d, A64_X9);
+            a.mov_rr(true, A64_X9, A64_IP0);
+            break;
+        case IR_DIV64:
+            a.udiv(true, A64_IP0, A64_X9, d);
+            a.msub(true, A64_X2, A64_IP0, d, A64_X9);
+            a.mov_rr(true, A64_X9, A64_IP0);
+            break;
+        case IR_MUL64:
+            a.umulh(A64_IP0, A64_X9, d);
+            a.mul(true, A64_X9, A64_X9, d);
+            a.mov_rr(true, A64_X2, A64_IP0);
+            break;
+        case IR_IDIV32:
+            a.sdiv(false, A64_IP0, A64_X9, d);
+            a.msub(false, A64_X2, A64_IP0, d, A64_X9);
+            a.mov_rr(false, A64_X9, A64_IP0);
+            break;
+        case IR_DIV32:
+            a.udiv(false, A64_IP0, A64_X9, d);
+            a.msub(false, A64_X2, A64_IP0, d, A64_X9);
+            a.mov_rr(false, A64_X9, A64_IP0);
+            break;
+
+        // ---- Unary & Shifts (CL = X3) ----
+        case IR_NEG64:    a.sub_rr(true, d, A64_ZR, d); break;
+        case IR_NOT64:    a.mvn_rr(true, d, d); break;
+        case IR_NEG32:    a.sub_rr(false, d, A64_ZR, d); break;
+        case IR_NOT32:    a.mvn_rr(false, d, d); break;
+        case IR_SHL_CL64: a.lslv(true, d, d, A64_X3); break;
+        case IR_SHR_CL64: a.lsrv(true, d, d, A64_X3); break;
+        case IR_SAR_CL64: a.asrv(true, d, d, A64_X3); break;
+        case IR_SHL_CL32: a.lslv(false, d, d, A64_X3); break;
+        case IR_SHR_CL32: a.lsrv(false, d, d, A64_X3); break;
+        case IR_SAR_CL32: a.asrv(false, d, d, A64_X3); break;
+        case IR_SHL_I64:  a.lsl_imm64(d, d, o.r2); break;
+        case IR_SHR_I64:  a.lsr_imm64(d, d, o.r2); break;
+        case IR_SAR_I64:  a.asr_imm64(d, d, o.r2); break;
+
+        // ---- Branches & Calls ----
+        case IR_SETCC:    a.cset(s, x64_cc_to_a64(o.r1)); break;
+        case IR_JMP:      a.b_imm26(0); break;
+        case IR_JCC:      a.b_cond(x64_cc_to_a64(o.r1), 0); break;
+        case IR_CALL_SYM:
+            a.bl_sym((uint32_t)o.imm);
+            a.mov_rr(true, A64_X9, A64_X0); // Sync AAPCS64 return X0 -> RAX (X9)
+            break;
+        case IR_CALL_R64:
+            a.blr(d);
+            a.mov_rr(true, A64_X9, A64_X0);
+            break;
+
+        // ---- String Copy/Set (RDI=X0, RSI=X1, RCX=X3, RAX=X9) ----
+        case IR_REP_MOVSB:
+            a.cbz(true, A64_X3, 20);                     // if X3 == 0 skip 5 insns
+            a.emit32(0x38401420u | A64_IP0);             // LDRB W16, [X1], #1
+            a.emit32(0x38001400u | A64_IP0);             // STRB W16, [X0], #1
+            a.subs_imm(true, A64_X3, A64_X3, 1);         // SUBS X3, X3, #1
+            a.b_cond(0x1 /* NE */, -12);                 // B.NE -12
+            break;
+        case IR_REP_STOSB:
+            a.cbz(true, A64_X3, 16);                     // if X3 == 0 skip 4 insns
+            a.emit32(0x38001400u | A64_X9);              // STRB W9, [X0], #1
+            a.subs_imm(true, A64_X3, A64_X3, 1);         // SUBS X3, X3, #1
+            a.b_cond(0x1 /* NE */, -8);                  // B.NE -8
+            break;
+
+        // ---- Bit Manipulation ----
+        case IR_BSWAP32: a.rev(false, d, d); break;
+        case IR_BSWAP64: a.rev(true, d, d); break;
+        case IR_BSR32:
+            a.clz(false, A64_IP0, s);
+            a.mov_imm32(d, 31);
+            a.sub_rr(false, d, d, A64_IP0);
+            break;
+        case IR_BSR64:
+            a.clz(true, A64_IP0, s);
+            a.mov_imm64(d, 63);
+            a.sub_rr(true, d, d, A64_IP0);
+            break;
+        case IR_BSF32:
+            a.rbit(false, A64_IP0, s);
+            a.clz(false, d, A64_IP0);
+            break;
+        case IR_BSF64:
+            a.rbit(true, A64_IP0, s);
+            a.clz(true, d, A64_IP0);
+            break;
+        case IR_POPCNT32:
+            a.mov_rr(false, A64_IP0, s);                 // zero-extend 32->64
+            a.fmov_dx(16, A64_IP0);                      // FMOV D16, X16
+            a.emit32(0x0E205800u | (16u << 5) | 16u);    // CNT V16.8B, V16.8B
+            a.emit32(0x0E31B800u | (16u << 5) | 16u);    // ADDV B16, V16.8B
+            a.emit32(0x0E013C00u | (16u << 5) | (d & 31u)); // UMOV Wd, V16.B[0]
+            break;
+        case IR_POPCNT64:
+            a.fmov_dx(16, s);                            // FMOV D16, Xs
+            a.emit32(0x0E205800u | (16u << 5) | 16u);    // CNT V16.8B, V16.8B
+            a.emit32(0x0E31B800u | (16u << 5) | 16u);    // ADDV B16, V16.8B
+            a.emit32(0x0E013C00u | (16u << 5) | (d & 31u)); // UMOV Wd, V16.B[0]
+            break;
+
+        // ---- Scalar FP (XMM0..15 -> V0..15) ----
+        case IR_MOVSD_RR:    a.fmov_dd(o.r1 & 15u, o.r2 & 15u); break;
+        case IR_MOVSS_RR:    a.fmov_ss(o.r1 & 15u, o.r2 & 15u); break;
+        case IR_MOVSD_XM:    a.ldr_d(o.r1 & 15u, s, disp); break;
+        case IR_MOVSD_MX:    a.str_d(o.r2 & 15u, d, disp); break;
+        case IR_MOVSS_XM:    a.ldr_s(o.r1 & 15u, s, disp); break;
+        case IR_MOVSS_MX:    a.str_s(o.r2 & 15u, d, disp); break;
+        case IR_MOVQ_XR:     a.fmov_dx(o.r1 & 15u, s); break;
+        case IR_MOVQ_RX:     a.fmov_xd(d, o.r2 & 15u); break;
+        case IR_MOVD_XR:     a.fmov_sw(o.r1 & 15u, s); break;
+        case IR_MOVD_RX:     a.fmov_ws(d, o.r2 & 15u); break;
+        case IR_ADDSD:       a.fadd_d(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_SUBSD:       a.fsub_d(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_MULSD:       a.fmul_d(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_DIVSD:       a.fdiv_d(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_ADDSS:       a.fadd_s(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_SUBSS:       a.fsub_s(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_MULSS:       a.fmul_s(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_DIVSS:       a.fdiv_s(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_UCOMISD:     a.fcmp_d(o.r1 & 15u, o.r2 & 15u); break;
+        case IR_UCOMISS:     a.fcmp_s(o.r1 & 15u, o.r2 & 15u); break;
+        case IR_PXOR_XX:     a.eor_v16b(o.r1 & 15u, o.r1 & 15u, o.r2 & 15u); break;
+        case IR_CVTSS2SD:    a.fcvt_ds(o.r1 & 15u, o.r2 & 15u); break;
+        case IR_CVTSD2SS:    a.fcvt_sd(o.r1 & 15u, o.r2 & 15u); break;
+        case IR_CVTSI2SD64:  a.scvtf_dx(o.r1 & 15u, s); break;
+        case IR_CVTSI2SS64:  a.scvtf_sx(o.r1 & 15u, s); break;
+        case IR_CVTTSD2SI64: a.fcvtzs_xd(d, o.r2 & 15u); break;
+        case IR_CVTTSS2SI64: a.fcvtzs_xs(d, o.r2 & 15u); break;
+    }
+}
+
+__device__ inline void lower_arm64_warp(
+    uint32_t jid,
+    uint32_t lane,
+    FuncJob* __restrict__ d_jobs,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_to_byte,
+    uint8_t* __restrict__ d_code_arena,
+    uint32_t* __restrict__ d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* __restrict__ d_reloc_arena,
+    uint32_t* __restrict__ d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    FuncJob& fj = d_jobs[jid];
+    if (fj.func_flags & 512u) return;
+    if (((fj.func_flags & 16u) && !(fj.func_flags & 1024u)) || (fj.func_flags & 64u)) {
+        if (lane == 0u) { fj.code_len = 0; fj.reloc_count = 0; }
+        return;
+    }
+    const IrFuncMeta fm = d_meta[jid];
+    uint32_t n = fm.ir_len;
+    const IrOp* ops = d_ir_arena + fm.ir_off;
+    uint32_t* ir_pos = d_ir_to_byte + fm.ir_off;
+
+    uint32_t c_s = 0u, c_e = 0u;
+    if (n < 128u) {
+        if (lane == 0u) { c_s = 0u; c_e = n; }
+    } else {
+        uint32_t chunk = (n + 31u) >> 5;
+        c_s = lane * chunk;
+        c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
+    }
+
+    // Pass 1A: Zero-write exact sizing
+    Arm64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
+    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op_arm64(i, ops[i], fm, sizer);
+    uint32_t my_cb = sizer.pos;
+    uint32_t my_rc = sizer.num_relocs;
+
+    uint32_t inc_cb = my_cb, inc_rc = my_rc;
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t ncb = __shfl_up_sync(0xFFFFFFFFu, inc_cb, off);
+        uint32_t nrc = __shfl_up_sync(0xFFFFFFFFu, inc_rc, off);
+        if (lane >= (uint32_t)off) { inc_cb += ncb; inc_rc += nrc; }
+    }
+    uint32_t my_code_off = inc_cb - my_cb;
+    uint32_t my_rel_off  = inc_rc - my_rc;
+    uint32_t tot_code    = __shfl_sync(0xFFFFFFFFu, inc_cb, 31);
+    uint32_t tot_rel     = __shfl_sync(0xFFFFFFFFu, inc_rc, 31);
+
+    uint32_t code_off = 0u, rel_off = 0u;
+    if (lane == 0u) {
+        code_off = atomicAdd(d_code_bump, (tot_code + 15u) & ~15u);
+        rel_off  = atomicAdd(d_reloc_bump, tot_rel);
+    }
+    code_off = __shfl_sync(0xFFFFFFFFu, code_off, 0);
+    rel_off  = __shfl_sync(0xFFFFFFFFu, rel_off, 0);
+    if (code_off + tot_code > code_arena_cap || rel_off + tot_rel > reloc_arena_cap) {
+        if (lane == 0u) fj.error_code = -99;
+        return;
+    }
+
+    // Pass 1B: Parallel emit into disjoint slices
+    Arm64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
+    for (uint32_t i = c_s; i < c_e; i++) {
+        ir_pos[i] = a.pos;
+        emit_one_ir_op_arm64(i, ops[i], fm, a);
+    }
+    __syncwarp();
+
+    // Pass 2: Parallel B / B.cond branch patching
+    Arm64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
+    for (uint32_t i = lane; i < n; i += 32u) {
+        uint8_t op = ops[i].op;
+        if (op == IR_JMP) {
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            pa.patch_b(ir_pos[i], tgt_byte);
+        } else if (op == IR_JCC) {
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            pa.patch_b_cond(ir_pos[i], x64_cc_to_a64(ops[i].r1), tgt_byte);
+        }
+    }
+    __syncwarp();
+
+    if (lane == 0u) {
+        fj.code_off    = code_off;
+        fj.code_len    = tot_code;
+        fj.reloc_off   = rel_off;
+        fj.reloc_count = tot_rel;
+        fj.error_code  = 0;
+    }
+}
+
+__global__ void k_arch_d_lower_arm64(
+    FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_sorted_job_idx,
+    uint32_t num_jobs,
+    uint32_t* __restrict__ d_next_job,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_to_byte,
+    uint8_t* __restrict__ d_code_arena,
+    uint32_t* __restrict__ d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* __restrict__ d_reloc_arena,
+    uint32_t* __restrict__ d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    uint32_t lane = threadIdx.x & 31u;
+    while (true) {
+        uint32_t slot = 0u;
+        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
+        if (slot >= num_jobs) break;
+        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+        lower_arm64_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
+                         d_code_arena, d_code_bump, code_arena_cap,
+                         d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+    }
+}
+
+void gpu_launch_lower_arm64(
+    uint32_t warp_blocks,
+    FuncJob* d_jobs,
+    const uint32_t* d_sorted_job_idx,
+    uint32_t num_jobs,
+    uint32_t* d_next_job,
+    const IrOp* d_ir_arena,
+    const IrFuncMeta* d_meta,
+    uint32_t* d_ir_to_byte,
+    uint8_t* d_code_arena,
+    uint32_t* d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* d_reloc_arena,
+    uint32_t* d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    k_arch_d_lower_arm64<<<warp_blocks, 128>>>(
+        d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_ir_arena, d_meta, d_ir_to_byte,
+        d_code_arena, d_code_bump, code_arena_cap,
+        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+}

@@ -6194,10 +6194,20 @@ void gpu_run_backend_arch_d(
     // ========================================================
     OptTraceRec* d_otr = tr ? P.opt_trace.ensure<OptTraceRec>(1) : nullptr;
     if (tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
+    extern void gpu_launch_opt_o3(
+        uint32_t warp_blocks, const FuncJob* d_jobs, const uint32_t* d_sorted_job_idx,
+        uint32_t num_jobs, IrOp* d_ir_arena, IrFuncMeta* d_meta,
+        uint32_t* d_ir_bump, uint32_t ir_arena_cap, uint32_t compile_flags);
+
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs > 0) {
         k_arch_d_opt_regalloc<<<warp_blocks, 128>>>(
             d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, d_otr);
+        if ((compile_flags & CF_OPT_MASK) != 0u) {
+            gpu_launch_opt_o3(
+                warp_blocks, d_jobs, d_vals_out, total_funcs, d_ir_arena, d_meta,
+                d_bumps + 1, IR_ARENA_CAP, compile_flags);
+        }
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
@@ -6225,13 +6235,27 @@ void gpu_run_backend_arch_d(
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
 
+    extern void gpu_launch_lower_arm64(
+        uint32_t warp_blocks, FuncJob* d_jobs, const uint32_t* d_sorted_job_idx,
+        uint32_t num_jobs, uint32_t* d_next_job, const IrOp* d_ir_arena,
+        const IrFuncMeta* d_meta, uint32_t* d_ir_to_byte,
+        uint8_t* d_code_arena, uint32_t* d_code_bump, uint32_t code_arena_cap,
+        RelocRec* d_reloc_arena, uint32_t* d_reloc_bump, uint32_t reloc_arena_cap);
+
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs > 0) {
-        k_arch_d_lower_x86<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
-            d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
-            d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
-        if (enable_icf) {
+        if (compile_flags & CF_TARGET_ARM64) {
+            gpu_launch_lower_arm64(
+                warp_blocks, d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
+                d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
+                d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
+        } else {
+            k_arch_d_lower_x86<<<warp_blocks, 128>>>(
+                d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
+                d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
+                d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
+        }
+        if (enable_icf && !(compile_flags & CF_TARGET_ARM64)) {
             const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
             uint32_t icf_blocks = (total_funcs + 255u) / 256u;
             k_icf_scatter_code<<<icf_blocks, 256>>>(

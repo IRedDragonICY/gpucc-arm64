@@ -1,6 +1,7 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
@@ -8,6 +9,7 @@
 #include <atomic>
 #include <mutex>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -56,6 +58,20 @@ struct CliOpts {
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
+    bool show_version = false;
+    bool dump_version = false;
+    bool emit_depfile = false;
+    bool dep_mmd = false;
+    bool dep_mp = false;
+    std::string dep_file;
+    std::vector<std::string> dep_targets;
+    // Per-TU overrides populated when dynamic daemon batching merges K single-TU requests
+    std::vector<std::string> per_tu_out_paths;
+    std::vector<uint8_t>     per_tu_emit_dep;
+    std::vector<uint8_t>     per_tu_dep_mmd;
+    std::vector<uint8_t>     per_tu_dep_mp;
+    std::vector<std::string> per_tu_dep_files;
+    std::vector<std::vector<std::string>> per_tu_dep_targets;
     uint32_t compile_flags = CF_NONE;
 };
 
@@ -129,48 +145,208 @@ static bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+static bool tokenize_response_file(const std::string& path, std::vector<std::string>& out, int depth) {
+    if (depth > 8) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    size_t n = content.size();
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && (content[i] == ' ' || content[i] == '\t' || content[i] == '\r' || content[i] == '\n')) i++;
+        if (i >= n) break;
+        std::string tok;
+        char quote = 0;
+        while (i < n) {
+            char c = content[i++];
+            if (quote) {
+                if (c == quote) {
+                    quote = 0;
+                } else if (c == '\\' && quote == '"' && i < n) {
+                    tok.push_back(content[i++]);
+                } else {
+                    tok.push_back(c);
+                }
+            } else {
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
+                if (c == '\'' || c == '"') {
+                    quote = c;
+                } else if (c == '\\' && i < n) {
+                    char nx = content[i++];
+                    if (nx == '\n') continue;
+                    if (nx == '\r' && i < n && content[i] == '\n') { i++; continue; }
+                    tok.push_back(nx);
+                } else {
+                    tok.push_back(c);
+                }
+            }
+        }
+        if (!tok.empty()) {
+            if (tok.size() > 1 && tok[0] == '@') {
+                if (!tokenize_response_file(tok.substr(1), out, depth + 1)) {
+                    out.push_back(std::move(tok));
+                }
+            } else {
+                out.push_back(std::move(tok));
+            }
+        }
+    }
+    return true;
+}
+
+static std::string escape_dep_path(const std::string& p, bool quote_make_special) {
+    std::string out;
+    out.reserve(p.size() + 8);
+    for (char c : p) {
+        if (c == ' ' || c == '\t') { out.push_back('\\'); out.push_back(c); }
+        else if (c == '$') { out.push_back('$'); out.push_back('$'); }
+        else if (quote_make_special && (c == '#' || c == ':')) { out.push_back('\\'); out.push_back(c); }
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static std::string default_depfile_path(const std::string& obj_path) {
+    size_t slash = obj_path.find_last_of('/');
+    size_t dot = obj_path.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        return obj_path.substr(0, dot) + ".d";
+    }
+    return obj_path + ".d";
+}
+
+static bool write_one_depfile(
+    const std::string& dep_path,
+    const std::string& default_target,
+    const std::vector<std::string>& targets,
+    const std::vector<std::string>& deps,
+    bool mmd,
+    bool mp,
+    const std::string& builtin_inc)
+{
+    if (dep_path.empty()) return true;
+    size_t slash = dep_path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        std::error_code ec;
+        std::filesystem::create_directories(dep_path.substr(0, slash), ec);
+    }
+    std::string buf;
+    buf.reserve(deps.size() * 48 + 128);
+    if (targets.empty()) {
+        buf += escape_dep_path(default_target, false);
+    } else {
+        for (size_t i = 0; i < targets.size(); i++) {
+            if (i > 0) buf.push_back(' ');
+            buf += targets[i];
+        }
+    }
+    buf += ":";
+    std::vector<std::string> filtered;
+    filtered.reserve(deps.size());
+    for (size_t i = 0; i < deps.size(); i++) {
+        const std::string& d = deps[i];
+        if (mmd && i > 0) {
+            if (d.rfind("/usr/include/", 0) == 0 || d.rfind("/usr/local/include/", 0) == 0) continue;
+            if (!builtin_inc.empty() && d.rfind(builtin_inc, 0) == 0) continue;
+        }
+        filtered.push_back(d);
+        buf += " \\\n  ";
+        buf += escape_dep_path(d, false);
+    }
+    buf.push_back('\n');
+    if (mp) {
+        for (size_t i = 1; i < filtered.size(); i++) {
+            buf += escape_dep_path(filtered[i], false);
+            buf += ":\n";
+        }
+    }
+    int fd = ::open(dep_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "gpucc: failed to write depfile %s\n", dep_path.c_str());
+        return false;
+    }
+    size_t done = 0;
+    while (done < buf.size()) {
+        ssize_t w = ::write(fd, buf.data() + done, buf.size() - done);
+        if (w <= 0) { ::close(fd); return false; }
+        done += (size_t)w;
+    }
+    ::close(fd);
+    return true;
+}
+
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+    std::vector<std::string> exp_args;
+    exp_args.reserve((size_t)argc);
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        if (a.size() > 1 && a[0] == '@') {
+            if (!tokenize_response_file(a.substr(1), exp_args, 0)) {
+                exp_args.push_back(std::move(a));
+            }
+        } else {
+            exp_args.push_back(std::move(a));
+        }
+    }
+
+    for (size_t i = 0; i < exp_args.size(); i++) {
+        const std::string& a = exp_args[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
+        if (a == "--version") { opt.show_version = true; continue; }
+        if (a == "-dumpversion") { opt.dump_version = true; continue; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
-        if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
+        if (a == "--daemon-sock" && i + 1 < exp_args.size()) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
-        else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
-        else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
-        else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
-        else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
+        else if (a == "-o" && i + 1 < exp_args.size()) { opt.out_file = exp_args[++i]; }
+        else if (a.size() > 2 && a.rfind("-o", 0) == 0) { opt.out_file = a.substr(2); }
+        else if (a == "--outdir" && i + 1 < exp_args.size()) { opt.out_dir = exp_args[++i]; }
+        else if (a == "--emit-archive" && i + 1 < exp_args.size()) { opt.emit_archive = exp_args[++i]; }
+        else if (a == "--batch-size" && i + 1 < exp_args.size()) { opt.batch_size = (uint32_t)atoi(exp_args[++i].c_str()); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
         else if (a == "--arch=A" || a == "--arch=a") { opt.arch = ARCH_A_TU_THREAD; }
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
         else if (a == "--arch=C" || a == "--arch=c") { opt.arch = ARCH_C_FUNC_DIRECT; }
         else if (a == "--arch=D" || a == "--arch=d") { opt.arch = ARCH_D_IR_PIPELINE; }
-        else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
-        else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
-        else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
-        else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
-        else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
-        else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
+        else if (a == "-I" && i + 1 < exp_args.size()) { opt.inc_dirs.push_back(exp_args[++i]); }
+        else if (a.size() > 2 && a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
+        else if (a == "-isystem" && i + 1 < exp_args.size()) { opt.inc_dirs.push_back(exp_args[++i]); }
+        else if (a == "-D" && i + 1 < exp_args.size()) { opt.defines.push_back(exp_args[++i]); }
+        else if (a.size() > 2 && a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
+        else if ((a == "-include" || a == "-imacros") && i + 1 < exp_args.size()) { opt.force_includes.push_back(exp_args[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
+        else if (a == "--arm64" || a.rfind("--target=aarch64", 0) == 0 || a.rfind("--target=arm64", 0) == 0 ||
+                 a.rfind("-march=arm64", 0) == 0 || a.rfind("-march=armv8", 0) == 0 || a.rfind("-march=armv9", 0) == 0) {
+            opt.compile_flags |= CF_TARGET_ARM64;
+        }
+        else if ((a == "-target" || a == "--target") && i + 1 < exp_args.size()) {
+            std::string tgt = exp_args[++i];
+            if (tgt.rfind("aarch64", 0) == 0 || tgt.rfind("arm64", 0) == 0) opt.compile_flags |= CF_TARGET_ARM64;
+        }
+        else if (a == "-O0") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (0u << CF_OPT_SHIFT); }
+        else if (a == "-O1" || a == "-O") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (1u << CF_OPT_SHIFT); }
+        else if (a == "-O2" || a == "-Os" || a == "-Oz") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (2u << CF_OPT_SHIFT); }
+        else if (a == "-O3" || a == "-Ofast") { opt.compile_flags = (opt.compile_flags & ~CF_OPT_MASK) | (3u << CF_OPT_SHIFT); }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
-        else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
+        else if (a == "-MD") { opt.emit_depfile = true; opt.dep_mmd = false; }
+        else if (a == "-MMD") { opt.emit_depfile = true; opt.dep_mmd = true; }
+        else if (a == "-MP") { opt.dep_mp = true; }
+        else if (a == "-MF" && i + 1 < exp_args.size()) { opt.dep_file = exp_args[++i]; opt.emit_depfile = true; }
+        else if (a.size() > 3 && a.rfind("-MF", 0) == 0) { opt.dep_file = a.substr(3); opt.emit_depfile = true; }
+        else if (a == "-MT" && i + 1 < exp_args.size()) { opt.dep_targets.push_back(exp_args[++i]); }
+        else if (a.size() > 3 && a.rfind("-MT", 0) == 0) { opt.dep_targets.push_back(a.substr(3)); }
+        else if (a == "-MQ" && i + 1 < exp_args.size()) { opt.dep_targets.push_back(escape_dep_path(exp_args[++i], true)); }
+        else if (a.size() > 3 && a.rfind("-MQ", 0) == 0) { opt.dep_targets.push_back(escape_dep_path(a.substr(3), true)); }
+        else if ((a == "-l" || a == "-L") && i + 1 < exp_args.size()) { opt.link_flags.push_back(a + exp_args[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
             opt.link_flags.push_back(a);
         }
-        else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }
-        else if (a.size() > 1 && a[0] == '@') {
-            std::ifstream ifs(a.substr(1));
-            std::string line;
-            while (std::getline(ifs, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) opt.inputs.push_back(line);
-            }
-        } else if (a[0] == '-') {
+        else if (a == "-x" && i + 1 < exp_args.size()) { i++; }
+        else if (a[0] == '-') {
             // Accept standard GCC/Clang flags cleanly
         } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
             opt.link_inputs.push_back(a);
@@ -178,6 +354,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.inputs.push_back(a);
         }
     }
+    if (opt.show_version || opt.dump_version) return false;
     return !opt.inputs.empty();
 }
 
@@ -434,6 +611,13 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     std::vector<int32_t> all_tu_fids;
     std::vector<uint64_t> tu_tail_weights;
+    std::vector<std::vector<std::string>> all_tu_deps;
+    bool need_any_depfile = opt.emit_depfile;
+    if (!need_any_depfile) {
+        for (uint8_t f : opt.per_tu_emit_dep) {
+            if (f) { need_any_depfile = true; break; }
+        }
+    }
     bool vfs_tier1_hit = false;
     uint64_t cur_pch_sig_lo = 0, cur_pch_sig_hi = 0;
     bool have_tracking = false;
@@ -441,6 +625,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     std::vector<VfsTrackedDir>  tracked_dirs;
 
     if (daemon && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
+        (!need_any_depfile || daemon->vfs_snap.cached_tu_deps.size() == daemon->vfs_snap.cached_tu_fids.size()) &&
         daemon->vfs_snap.validate_disk_unchanged())
     {
         vfs_tier1_hit   = true;
@@ -448,6 +633,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         all_tu_fids     = daemon->vfs_snap.cached_tu_fids;
         tu_tail_weights = daemon->vfs_snap.cached_tu_weights;
         pch_plan        = daemon->vfs_snap.cached_pch_plan;
+        if (need_any_depfile) all_tu_deps = daemon->vfs_snap.cached_tu_deps;
         cur_pch_sig_lo  = daemon->vfs_snap.pch_sig_lo;
         cur_pch_sig_hi  = daemon->vfs_snap.pch_sig_hi;
         if (getenv("GPUCC_TRACE")) {
@@ -469,6 +655,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
         if (all_tu_fids.size() > opt.batch_size) {
             vfs_b.compute_tu_tail_weights(all_tu_fids, tu_tail_weights);
+        }
+        if (need_any_depfile) {
+            vfs_b.collect_tu_deps(all_tu_fids, all_tu_deps);
         }
 
         // Join background CUDA init thread right before H2D upload!
@@ -494,6 +683,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             daemon->vfs_snap.cached_tu_fids    = all_tu_fids;
             daemon->vfs_snap.cached_tu_weights = tu_tail_weights;
             daemon->vfs_snap.cached_pch_plan   = pch_plan;
+            daemon->vfs_snap.cached_tu_deps    = all_tu_deps;
             daemon->vfs_snap.pch_sig_lo        = cur_pch_sig_lo;
             daemon->vfs_snap.pch_sig_hi        = cur_pch_sig_hi;
             daemon->vfs_snap.valid             = true;
@@ -539,12 +729,26 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     // Precompute wave-ordered output paths & basenames (using original `orig_idx` for duplicate stems!)
     std::vector<std::string> all_out_paths(total_tus);
     std::vector<std::string> all_rel_names(total_tus);
+    bool has_per_tu_outs = (opt.per_tu_out_paths.size() == total_tus);
     for (uint32_t pos = 0; pos < total_tus; pos++) {
         uint32_t orig_idx = wave_order[pos];
         bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
-        if (total_tus == 1 && !opt.out_file.empty()) {
+        if (has_per_tu_outs && !opt.per_tu_out_paths[orig_idx].empty()) {
+            all_out_paths[pos] = opt.per_tu_out_paths[orig_idx];
+            all_rel_names[pos] = fast_stem(all_out_paths[pos]) + ".o";
+            size_t sl = all_out_paths[pos].find_last_of('/');
+            if (sl != std::string::npos && sl > 0) {
+                std::error_code ec;
+                std::filesystem::create_directories(all_out_paths[pos].substr(0, sl), ec);
+            }
+        } else if (total_tus == 1 && !opt.out_file.empty()) {
             all_out_paths[pos] = opt.out_file;
             all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
+            size_t sl = opt.out_file.find_last_of('/');
+            if (sl != std::string::npos && sl > 0) {
+                std::error_code ec;
+                std::filesystem::create_directories(opt.out_file.substr(0, sl), ec);
+            }
         } else {
             make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup,
                            all_out_paths[pos], all_rel_names[pos]);
@@ -906,6 +1110,43 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         return 1;
     }
 
+    if (need_any_depfile && all_tu_deps.size() == total_tus) {
+        std::atomic<bool> dep_ok{true};
+        bool has_per_tu_dep = (opt.per_tu_emit_dep.size() == total_tus);
+        auto emit_dep_pos = [&](size_t pos) {
+            uint32_t orig_idx = wave_order[pos];
+            bool do_emit = has_per_tu_dep ? (opt.per_tu_emit_dep[orig_idx] != 0) : opt.emit_depfile;
+            if (!do_emit) return;
+            bool mmd = has_per_tu_dep ? (opt.per_tu_dep_mmd[orig_idx] != 0) : opt.dep_mmd;
+            bool mp  = has_per_tu_dep ? (opt.per_tu_dep_mp[orig_idx] != 0)  : opt.dep_mp;
+            const std::string& obj_path = all_out_paths[pos];
+            std::string dpath;
+            if (has_per_tu_dep && orig_idx < opt.per_tu_dep_files.size() && !opt.per_tu_dep_files[orig_idx].empty()) {
+                dpath = opt.per_tu_dep_files[orig_idx];
+            } else if (!has_per_tu_dep && total_tus == 1 && !opt.dep_file.empty()) {
+                dpath = opt.dep_file;
+            } else {
+                dpath = default_depfile_path(obj_path);
+            }
+            const std::vector<std::string>& tgts =
+                (has_per_tu_dep && orig_idx < opt.per_tu_dep_targets.size())
+                    ? opt.per_tu_dep_targets[orig_idx]
+                    : opt.dep_targets;
+            if (!write_one_depfile(dpath, obj_path, tgts, all_tu_deps[orig_idx], mmd, mp, opt.builtin_inc)) {
+                dep_ok.store(false, std::memory_order_relaxed);
+            }
+        };
+        if (total_tus <= 2) {
+            for (size_t pos = 0; pos < total_tus; pos++) emit_dep_pos(pos);
+        } else {
+            global_vfs_pool().parallel_for(total_tus, emit_dep_pos, 4);
+        }
+        if (!dep_ok.load()) {
+            join_bg_pin();
+            return 1;
+        }
+    }
+
     auto wall_t1 = std::chrono::high_resolution_clock::now();
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
 
@@ -1101,7 +1342,8 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
 
         static const char* ENV_KEYS[] = {
             "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
+            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS",
+            "GPUCC_BATCH_WINDOW_MS", "GPUCC_BATCH_MAX"
         };
         std::vector<std::pair<std::string, std::string>> envs;
         for (const char* k : ENV_KEYS) {
@@ -1133,6 +1375,105 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 
+struct PendingClientReq {
+    int cfd = -1;
+    uint32_t cmd = 0;
+    std::string cwd;
+    std::vector<std::pair<std::string, std::string>> envs;
+    std::vector<std::string> args;
+    CliOpts opt;
+    bool parsed_ok = false;
+    bool batchable = false;
+    std::string batch_key;
+    std::string resolved_out;
+};
+
+static std::string make_batch_key(const PendingClientReq& r) {
+    std::string k;
+    k.reserve(512);
+    k.append(r.cwd); k.push_back('\0');
+    k.append(std::to_string((int)r.opt.arch)); k.push_back('\0');
+    k.append(std::to_string(r.opt.compile_flags)); k.push_back('\0');
+    k.push_back(r.opt.is_c11 ? '1' : '0');
+    k.push_back(r.opt.nostdinc ? '1' : '0');
+    k.push_back('\0');
+    k.append(r.opt.builtin_inc); k.push_back('\0');
+    for (const auto& s : r.opt.inc_dirs) { k.append("I:"); k.append(s); k.push_back('\0'); }
+    for (const auto& s : r.opt.defines) { k.append("D:"); k.append(s); k.push_back('\0'); }
+    for (const auto& s : r.opt.force_includes) { k.append("F:"); k.append(s); k.push_back('\0'); }
+    for (const auto& kv : r.envs) {
+        if (kv.first == "GPUCC_BATCH_WINDOW_MS" || kv.first == "GPUCC_BATCH_MAX") continue;
+        k.append("E:"); k.append(kv.first); k.push_back('='); k.append(kv.second); k.push_back('\0');
+    }
+    return k;
+}
+
+static bool read_client_req(int cfd, PendingClientReq& req) {
+    req = PendingClientReq{};
+    req.cfd = cfd;
+    uint32_t magic = 0, cmd = 0;
+    if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
+        ::close(cfd);
+        return false;
+    }
+    req.cmd = cmd;
+    if (cmd == DCMD_STOP) return true;
+    if (cmd != DCMD_COMPILE) {
+        ::close(cfd);
+        return false;
+    }
+    uint32_t nenv = 0, rargc = 0;
+    if (!read_str_fd(cfd, req.cwd) || !read_u32_fd(cfd, nenv)) {
+        ::close(cfd);
+        return false;
+    }
+    req.envs.resize(nenv);
+    for (uint32_t i = 0; i < nenv; i++) {
+        if (!read_str_fd(cfd, req.envs[i].first) || !read_str_fd(cfd, req.envs[i].second)) {
+            ::close(cfd);
+            return false;
+        }
+    }
+    if (!read_u32_fd(cfd, rargc)) {
+        ::close(cfd);
+        return false;
+    }
+    req.args.resize(rargc);
+    for (uint32_t i = 0; i < rargc; i++) {
+        if (!read_str_fd(cfd, req.args[i])) {
+            ::close(cfd);
+            return false;
+        }
+    }
+    if (!req.cwd.empty()) { int cr = ::chdir(req.cwd.c_str()); (void)cr; }
+    std::vector<char*> cargv(rargc);
+    for (uint32_t i = 0; i < rargc; i++) cargv[i] = &req.args[i][0];
+    req.parsed_ok = parse_cli_opts((int)rargc, cargv.data(), req.opt);
+    if (req.parsed_ok && req.opt.compile_only && req.opt.inputs.size() == 1 &&
+        req.opt.out_dir.empty() && req.opt.emit_archive.empty())
+    {
+        req.batchable = true;
+        req.batch_key = make_batch_key(req);
+        if (!req.opt.out_file.empty()) {
+            req.resolved_out = req.opt.out_file;
+        } else {
+            std::string dummy_rel;
+            make_obj_names(req.opt.inputs[0], "", 0, false, req.resolved_out, dummy_rel);
+        }
+    }
+    return true;
+}
+
+static void send_client_resp(int cfd, int rc, const std::string& out_s, const std::string& err_s) {
+    std::vector<uint8_t> resp;
+    resp.reserve(16 + out_s.size() + err_s.size());
+    write_u32(resp, (uint32_t)(int32_t)rc);
+    write_str(resp, out_s);
+    write_str(resp, err_s);
+    write_all_fd(cfd, resp.data(), resp.size());
+    ::close(cfd);
+}
+
 static int run_daemon_server(const std::string& sock_path) {
     signal(SIGPIPE, SIG_IGN);
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
@@ -1156,7 +1497,7 @@ static int run_daemon_server(const std::string& sock_path) {
         ::close(srv);
         return 1;
     }
-    if (::listen(srv, 64) != 0) {
+    if (::listen(srv, 256) != 0) {
         perror("gpucc --daemon listen");
         ::close(srv);
         return 1;
@@ -1169,48 +1510,132 @@ static int run_daemon_server(const std::string& sock_path) {
 
     static const char* ENV_KEYS[] = {
         "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
+        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS",
+        "GPUCC_BATCH_WINDOW_MS", "GPUCC_BATCH_MAX"
     };
 
-    while (true) {
-        int cfd = ::accept(srv, nullptr, nullptr);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
+    auto read_memfd = [](int mfd) -> std::string {
+        off_t sz = ::lseek(mfd, 0, SEEK_END);
+        std::string s;
+        if (sz > 0) {
+            s.resize((size_t)sz);
+            ::lseek(mfd, 0, SEEK_SET);
+            read_all_fd(mfd, &s[0], (size_t)sz);
+        }
+        return s;
+    };
+
+    auto get_batch_params = [](const PendingClientReq& r, int& win_ms, size_t& max_b) {
+        win_ms = 4;
+        max_b = 64;
+        if (const char* e = getenv("GPUCC_BATCH_WINDOW_MS")) win_ms = atoi(e);
+        if (const char* e = getenv("GPUCC_BATCH_MAX")) max_b = (size_t)atoi(e);
+        for (const auto& kv : r.envs) {
+            if (kv.first == "GPUCC_BATCH_WINDOW_MS") win_ms = atoi(kv.second.c_str());
+            else if (kv.first == "GPUCC_BATCH_MAX") max_b = (size_t)atoi(kv.second.c_str());
+        }
+        if (win_ms < 0) win_ms = 0;
+        if (win_ms > 50) win_ms = 50;
+        if (max_b < 1) max_b = 1;
+        if (max_b > 256) max_b = 256;
+    };
+
+    std::deque<PendingClientReq> queue;
+    bool running = true;
+
+    while (running) {
+        if (queue.empty()) {
+            int cfd = ::accept(srv, nullptr, nullptr);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            PendingClientReq req;
+            if (read_client_req(cfd, req)) {
+                queue.push_back(std::move(req));
+            }
+            if (queue.empty()) continue;
+        }
+
+        // Dynamic request batching: if head request is batchable, coalesce concurrent Ninja/client
+        // requests arriving within the micro-batching window into a single GPU wave!
+        if (queue.front().batchable) {
+            int win_ms = 4;
+            size_t max_b = 64;
+            get_batch_params(queue.front(), win_ms, max_b);
+            if (win_ms > 0 && max_b > 1) {
+                auto t_start = std::chrono::steady_clock::now();
+                auto t_last  = t_start;
+                int max_total_ms = std::min(win_ms * 4, 25);
+                while (queue.size() < max_b) {
+                    auto now = std::chrono::steady_clock::now();
+                    int since_start = (int)std::chrono::duration_cast<std::chrono::milliseconds>(now - t_start).count();
+                    int since_last  = (int)std::chrono::duration_cast<std::chrono::milliseconds>(now - t_last).count();
+                    if (since_start >= max_total_ms || since_last >= win_ms) break;
+                    int wait_ms = std::min(win_ms - since_last, max_total_ms - since_start);
+                    if (wait_ms <= 0) break;
+                    struct pollfd pfd{};
+                    pfd.fd = srv;
+                    pfd.events = POLLIN;
+                    int pr = ::poll(&pfd, 1, wait_ms);
+                    if (pr <= 0) break;
+                    if (pfd.revents & POLLIN) {
+                        int cfd = ::accept(srv, nullptr, nullptr);
+                        if (cfd >= 0) {
+                            PendingClientReq r2;
+                            if (read_client_req(cfd, r2)) {
+                                bool is_stop = (r2.cmd == DCMD_STOP);
+                                queue.push_back(std::move(r2));
+                                t_last = std::chrono::steady_clock::now();
+                                if (is_stop) break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        PendingClientReq head = std::move(queue.front());
+        queue.pop_front();
+
+        if (head.cmd == DCMD_STOP) {
+            send_client_resp(head.cfd, 0, "", "");
+            running = false;
             break;
         }
-        uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
-            ::close(cfd);
-            continue;
-        }
-        if (cmd == DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            write_all_fd(cfd, resp.data(), resp.size());
-            ::close(cfd);
-            break;
-        }
-        if (cmd != DCMD_COMPILE) { ::close(cfd); continue; }
 
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
-        if (!ok) { ::close(cfd); continue; }
+        // Collect all queued requests matching head's batch_key (and distinct output paths)
+        std::vector<PendingClientReq> group;
+        group.push_back(std::move(head));
+        if (group[0].batchable && !queue.empty()) {
+            int win_ms = 4;
+            size_t max_b = 64;
+            get_batch_params(group[0], win_ms, max_b);
+            std::unordered_set<std::string> seen_outs;
+            seen_outs.insert(group[0].resolved_out);
+            std::deque<PendingClientReq> remain;
+            while (!queue.empty()) {
+                PendingClientReq cand = std::move(queue.front());
+                queue.pop_front();
+                if (cand.batchable && group.size() < max_b &&
+                    cand.batch_key == group[0].batch_key &&
+                    seen_outs.find(cand.resolved_out) == seen_outs.end())
+                {
+                    seen_outs.insert(cand.resolved_out);
+                    group.push_back(std::move(cand));
+                } else {
+                    remain.push_back(std::move(cand));
+                }
+            }
+            queue = std::move(remain);
+        }
 
-        // Apply client env & cwd
+        // Apply client env & cwd from group[0]
         for (const char* k : ENV_KEYS) ::unsetenv(k);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
+        for (const auto& kv : group[0].envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        if (!group[0].cwd.empty()) { int cr = ::chdir(group[0].cwd.c_str()); (void)cr; }
 
-        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
+        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds
         if (::ftruncate(mf_out, 0) != 0) {}
         ::lseek(mf_out, 0, SEEK_SET);
         if (::ftruncate(mf_err, 0) != 0) {}
@@ -1219,43 +1644,74 @@ static int run_daemon_server(const std::string& sock_path) {
         ::dup2(mf_out, STDOUT_FILENO);
         if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
 
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
-        CliOpts opt;
         int rc = 1;
-        if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-            print_usage(opt.show_help ? stdout : stderr);
-            rc = opt.show_help ? 0 : 1;
+        if (group.size() >= 2) {
+            CliOpts merged = group[0].opt;
+            size_t k = group.size();
+            merged.inputs.clear();
+            merged.out_file.clear();
+            merged.per_tu_out_paths.clear();
+            merged.per_tu_emit_dep.clear();
+            merged.per_tu_dep_mmd.clear();
+            merged.per_tu_dep_mp.clear();
+            merged.per_tu_dep_files.clear();
+            merged.per_tu_dep_targets.clear();
+            merged.inputs.reserve(k);
+            merged.per_tu_out_paths.reserve(k);
+            merged.per_tu_emit_dep.reserve(k);
+            merged.per_tu_dep_mmd.reserve(k);
+            merged.per_tu_dep_mp.reserve(k);
+            merged.per_tu_dep_files.reserve(k);
+            merged.per_tu_dep_targets.reserve(k);
+            for (const auto& r : group) {
+                merged.inputs.push_back(r.opt.inputs[0]);
+                merged.per_tu_out_paths.push_back(r.resolved_out);
+                merged.per_tu_emit_dep.push_back(r.opt.emit_depfile ? 1 : 0);
+                merged.per_tu_dep_mmd.push_back(r.opt.dep_mmd ? 1 : 0);
+                merged.per_tu_dep_mp.push_back(r.opt.dep_mp ? 1 : 0);
+                merged.per_tu_dep_files.push_back(r.opt.dep_file);
+                merged.per_tu_dep_targets.push_back(r.opt.dep_targets);
+                if (r.opt.profile) merged.profile = true;
+            }
+            if (getenv("GPUCC_TRACE")) {
+                fprintf(stderr, "[TRACE-BATCH] Coalesced %zu concurrent requests into 1 GPU batch\n", k);
+                fflush(stderr);
+            }
+            rc = run_compile(merged, &daemon);
         } else {
-            rc = run_compile_and_link(opt, &daemon);
+            const CliOpts& opt = group[0].opt;
+            if (!group[0].parsed_ok) {
+                if (opt.dump_version) {
+                    printf("0.1.0\n");
+                    rc = 0;
+                } else if (opt.show_version) {
+                    printf("gpucc (GCC-compatible CUDA C compiler) 0.1.0\n");
+                    rc = 0;
+                } else {
+                    print_usage(opt.show_help ? stdout : stderr);
+                    rc = opt.show_help ? 0 : 1;
+                }
+            } else {
+                rc = run_compile_and_link(opt, &daemon);
+            }
         }
 
         fflush(stdout); fflush(stderr);
         ::dup2(orig_out, STDOUT_FILENO);
         ::dup2(orig_err, STDERR_FILENO);
 
-        auto read_memfd = [](int mfd) -> std::string {
-            off_t sz = ::lseek(mfd, 0, SEEK_END);
-            std::string s;
-            if (sz > 0) {
-                s.resize((size_t)sz);
-                ::lseek(mfd, 0, SEEK_SET);
-                read_all_fd(mfd, &s[0], (size_t)sz);
-            }
-            return s;
-        };
         std::string out_s = read_memfd(mf_out);
         std::string err_s = read_memfd(mf_err);
 
-        std::vector<uint8_t> resp;
-        resp.reserve(16 + out_s.size() + err_s.size());
-        write_u32(resp, (uint32_t)(int32_t)rc);
-        write_str(resp, out_s);
-        write_str(resp, err_s);
-        write_all_fd(cfd, resp.data(), resp.size());
-        ::close(cfd);
+        for (const auto& r : group) {
+            send_client_resp(r.cfd, rc, out_s, err_s);
+        }
     }
 
+    while (!queue.empty()) {
+        send_client_resp(queue.front().cfd, 1, "", "gpucc: daemon shutting down\n");
+        queue.pop_front();
+    }
     ::close(srv);
     ::unlink(sock_path.c_str());
     _exit(0);
@@ -1294,7 +1750,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
 
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
-        std::vector<std::string> args = { "cc" };
+        const char* linker = (opt.compile_flags & CF_TARGET_ARM64) ? "aarch64-linux-gnu-gcc" : "cc";
+        std::vector<std::string> args = { linker };
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
@@ -1308,8 +1765,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 
         pid_t pid = ::fork();
         if (pid == 0) {
-            ::execvp("cc", argv_c.data());
-            perror("gpucc: failed to invoke linker (cc)");
+            ::execvp(linker, argv_c.data());
+            perror("gpucc: failed to invoke linker");
             _exit(127);
         } else if (pid > 0) {
             int status = 0;
@@ -1352,6 +1809,8 @@ int main(int argc, char** argv) {
 
     CliOpts opt;
     if (!parse_cli_opts(argc, argv, opt)) {
+        if (opt.dump_version) { printf("0.1.0\n"); return 0; }
+        if (opt.show_version) { printf("gpucc (GCC-compatible CUDA C compiler) 0.1.0\n"); return 0; }
         print_usage(opt.show_help ? stdout : stderr);
         return opt.show_help ? 0 : 1;
     }

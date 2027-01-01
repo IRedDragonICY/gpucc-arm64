@@ -302,6 +302,7 @@ struct DaemonVfsSnapshot {
     std::vector<int32_t> cached_tu_fids;
     std::vector<uint64_t> cached_tu_weights;
     MultiPchPlan cached_pch_plan;
+    std::vector<std::vector<std::string>> cached_tu_deps;
     uint64_t pch_sig_lo = 0;
     uint64_t pch_sig_hi = 0;
 
@@ -312,6 +313,7 @@ struct DaemonVfsSnapshot {
         tracked_dirs.clear();
         cached_tu_fids.clear();
         cached_tu_weights.clear();
+        cached_tu_deps.clear();
         cached_pch_plan = {};
         memset(&cached_vfs, 0, sizeof(cached_vfs));
         pch_sig_lo = 0;
@@ -1705,8 +1707,13 @@ struct HostVfsBuilder {
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
+        bool is_arm64 = (compile_flags & CF_TARGET_ARM64) != 0;
         if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+            if (is_arm64) {
+                inc_dirs.push_back("/usr/aarch64-linux-gnu/include");
+            } else {
+                inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+            }
             inc_dirs.push_back("/usr/include");
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
@@ -1724,12 +1731,24 @@ struct HostVfsBuilder {
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
+        pd += "#define __GPUCC__ 1\n";
+        if (is_arm64) {
+            pd +=
+                "#define __aarch64__ 1\n"
+                "#define __ARM_64BIT_STATE 1\n"
+                "#define __ARM_ARCH 8\n"
+                "#define __ARM_ARCH_8A 1\n"
+                "#define __ARM_ARCH_ISA_A64 1\n"
+                "#define __ARM_FP 14\n"
+                "#define __ARM_NEON 1\n";
+        } else {
+            pd +=
+                "#define __x86_64__ 1\n"
+                "#define __x86_64 1\n"
+                "#define __amd64__ 1\n"
+                "#define __amd64 1\n";
+        }
         pd +=
-            "#define __GPUCC__ 1\n"
-            "#define __x86_64__ 1\n"
-            "#define __x86_64 1\n"
-            "#define __amd64__ 1\n"
-            "#define __amd64 1\n"
             "#define __LP64__ 1\n"
             "#define _LP64 1\n"
             "#define __linux__ 1\n"
@@ -1979,6 +1998,68 @@ struct HostVfsBuilder {
     static void free_gpu(GpuVfs& v) {
         if (v.d_data) cudaFree(v.d_data);
         memset(&v, 0, sizeof(v));
+    }
+
+    // Collect full transitive source + header dependency list per TU for -MD/-MMD/-MF depfiles.
+    void collect_tu_deps(
+        const std::vector<int32_t>& tu_fids,
+        std::vector<std::vector<std::string>>& out_deps) const
+    {
+        const size_t nt = tu_fids.size();
+        const uint32_t nf = (uint32_t)files.size();
+        out_deps.assign(nt, {});
+        if (nt == 0 || nf == 0) return;
+
+        auto is_virtual_path = [](const char* p, uint32_t len) -> bool {
+            if (len == 0) return true;
+            if (p[0] == '<') return true;
+            if (len >= 9 && memcmp(p, "/__gpucc_", 9) == 0) return true;
+            return false;
+        };
+
+        auto collect_one = [&](size_t t) {
+            int32_t root = tu_fids[t];
+            if (root < 0 || (uint32_t)root >= nf) return;
+            std::vector<uint8_t> vis(nf, 0);
+            std::vector<int32_t> stk;
+            stk.reserve(64);
+            std::vector<std::string> deps;
+            deps.reserve(32);
+
+            auto push_fid = [&](int32_t fid) {
+                if (fid < 0 || (uint32_t)fid >= nf) return;
+                if (vis[(uint32_t)fid]) return;
+                vis[(uint32_t)fid] = 1;
+                stk.push_back(fid);
+                const VfsFileEntry& fe = files[(uint32_t)fid];
+                if (fe.path_off + fe.path_len <= paths_buf.size()) {
+                    const char* p = paths_buf.c_str() + fe.path_off;
+                    if (!is_virtual_path(p, fe.path_len)) {
+                        deps.emplace_back(p, fe.path_len);
+                    }
+                }
+            };
+
+            push_fid(root);
+            for (int32_t ff : built_force_fids) push_fid(ff);
+
+            size_t head = 0;
+            while (head < stk.size()) {
+                int32_t u = stk[head++];
+                if ((size_t)u < file_direct_incs.size()) {
+                    for (int32_t v : file_direct_incs[(size_t)u]) {
+                        push_fid(v);
+                    }
+                }
+            }
+            out_deps[t] = std::move(deps);
+        };
+
+        if (nt <= 2) {
+            for (size_t t = 0; t < nt; t++) collect_one(t);
+        } else {
+            global_vfs_pool().parallel_for(nt, collect_one, 4);
+        }
     }
 
     // Fast parallel CPU-tail weight estimation for multi-wave Tail-Wave Scheduling (<1ms over 1,648 TUs!)

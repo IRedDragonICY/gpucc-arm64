@@ -166,6 +166,23 @@ __device__ __forceinline__ void elf_write_rela_64(
     dst64[2] = (uint64_t)r_addend;
 }
 
+__device__ __forceinline__ uint32_t elf_map_reloc_type(uint8_t raw_type, bool is_arm64) {
+    if (!is_arm64) return (uint32_t)raw_type;
+    switch (raw_type) {
+        case 101: return 283u; // R_AARCH64_CALL26
+        case 102: return 275u; // R_AARCH64_ADR_PREL_PG_HI21
+        case 103: return 277u; // R_AARCH64_ADD_ABS_LO12_NC
+        case 104: return 311u; // R_AARCH64_ADR_GOT_PAGE
+        case 105: return 312u; // R_AARCH64_LD64_GOT_LO12_NC
+        case 106: return 257u; // R_AARCH64_ABS64
+        case 1:   return 257u; // R_X86_64_64 (.data ptr init) -> R_AARCH64_ABS64
+        case 2:   return 261u; // R_X86_64_PC32 -> R_AARCH64_PREL32
+        case 10:
+        case 11:  return 258u; // R_X86_64_32/32S -> R_AARCH64_ABS32
+        default:  return (uint32_t)raw_type;
+    }
+}
+
 __device__ __forceinline__ void elf_resolve_reloc(
     const RelocRec& rr, const uint32_t* __restrict__ sym_map,
     uint32_t& elf_sym, int64_t& addend)
@@ -757,7 +774,7 @@ static __global__ void k_elf_emit_tus(
         eh->e_ident[0] = 0x7F; eh->e_ident[1] = 'E'; eh->e_ident[2] = 'L'; eh->e_ident[3] = 'F';
         eh->e_ident[4] = 2; eh->e_ident[5] = 1; eh->e_ident[6] = 1;
         eh->e_type      = 1;  // ET_REL
-        eh->e_machine   = 62; // EM_X86_64
+        eh->e_machine   = (env.compile_flags & CF_TARGET_ARM64) ? 183 : 62; // EM_AARCH64 / EM_X86_64
         eh->e_version   = 1;
         eh->e_shoff     = s_shdr_off;
         eh->e_ehsize    = sizeof(Elf64_Ehdr_Dev);
@@ -907,7 +924,7 @@ static __global__ void k_elf_emit_tus(
                     uint32_t esym = 0u; int64_t add = 0;
                     elf_resolve_reloc(rr, sym_map, esym, add);
                     elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
-                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                      ((uint64_t)esym << 32) | (uint64_t)elf_map_reloc_type(rr.type, (env.compile_flags & CF_TARGET_ARM64) != 0), add);
                 }
                 if (is_cust && tid == 0u) {
                     uint32_t cidx = fsec - SEC_FIRST_CUSTOM;
@@ -929,7 +946,7 @@ static __global__ void k_elf_emit_tus(
             uint32_t esym = 0u; int64_t add = 0;
             elf_resolve_reloc(rr, sym_map, esym, add);
             elf_write_rela_64(rdata, k, (uint64_t)rr.offset,
-                              ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                              ((uint64_t)esym << 32) | (uint64_t)elf_map_reloc_type(rr.type, (env.compile_flags & CF_TARGET_ARM64) != 0), add);
         }
     } else if (ndr > 0u) {
         uint32_t rdpos = 0u;
@@ -967,11 +984,11 @@ static __global__ void k_elf_emit_tus(
                 elf_resolve_reloc(rr, sym_map, esym, add);
                 if (is_std) {
                     elf_write_rela_64(rdata, rdpos + std_ex, (uint64_t)rr.offset,
-                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                      ((uint64_t)esym << 32) | (uint64_t)elf_map_reloc_type(rr.type, (env.compile_flags & CF_TARGET_ARM64) != 0), add);
                 } else {
                     Elf64_Rela_Dev* rcd = (Elf64_Rela_Dev*)(out + s_crela_off[cidx]);
                     elf_write_rela_64(rcd, s_dr_pos[tid], (uint64_t)rr.offset,
-                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                      ((uint64_t)esym << 32) | (uint64_t)elf_map_reloc_type(rr.type, (env.compile_flags & CF_TARGET_ARM64) != 0), add);
                 }
             }
             rdpos += std_tot;
@@ -1034,7 +1051,7 @@ static __global__ void k_elf_emit_funcs(
                 uint32_t esym = 0u; int64_t add = 0;
                 elf_resolve_reloc(rr, sym_map, esym, add);
                 elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
-                                  ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                  ((uint64_t)esym << 32) | (uint64_t)elf_map_reloc_type(rr.type, (env.compile_flags & CF_TARGET_ARM64) != 0), add);
             }
         }
     }

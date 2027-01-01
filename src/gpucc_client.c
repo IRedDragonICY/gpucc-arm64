@@ -22,6 +22,8 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_NO_INPROC_ASM",
     "GPUCC_NO_TAIL_SCHED",
     "GPUCC_DISK_THREADS",
+    "GPUCC_BATCH_WINDOW_MS",
+    "GPUCC_BATCH_MAX",
 };
 
 typedef struct {

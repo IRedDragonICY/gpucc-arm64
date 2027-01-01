@@ -62,6 +62,9 @@ enum CompileFlags : uint32_t {
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_TARGET_ARM64  = 1u << 3, // --target=aarch64* / --arm64: emit AArch64 (EM_AARCH64) ELF64
+    CF_OPT_SHIFT     = 4,       // bits [5:4]: optimization level 0..3 (-O0, -O1, -O2, -O3)
+    CF_OPT_MASK      = 3u << 4,
 };
 
 // ============================================================
