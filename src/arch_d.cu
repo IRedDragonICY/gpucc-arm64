@@ -5847,7 +5847,8 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemset(d_par_sched, 0, sizeof(uint32_t) * (32u + PAR_MAX_FUNCS * 2u)));
     uint32_t* d_skel_order = d_par_sched + 32u + PAR_MAX_FUNCS;
 
-    const bool enable_icf = (getenv("GPUCC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u);
+    const bool enable_icf = (getenv("GPUCC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u) &&
+                            (((compile_flags & CF_OPT_MASK) >> CF_OPT_SHIFT) < 2u);
     IcfHtEntry* d_icf_ht      = nullptr;
     uint64_t*   d_icf_keys    = nullptr;
     uint32_t*   d_icf_canon   = nullptr;

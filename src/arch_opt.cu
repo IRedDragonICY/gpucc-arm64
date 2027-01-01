@@ -1872,23 +1872,27 @@ __global__ void k_arch_d_cleanup_ir(
     auto is_tgt = [&](uint32_t t) -> bool { return (t < n) && ((ops[t].flags & 1u) != 0u); };
 
     // Pass A0: Whole-function dead `rsp` alignment wrapper elimination for pure leaf functions
-    // (0 calls, 0 inline asm/raw bytes, 0 push/pop in body, and RSP only touched by alignment wrappers)
+    // (0 calls, 0 inline asm/raw bytes, RSP only touched by balanced push/pop or alignment wrappers)
     bool leaf_rsp_clean = true;
+    int32_t wrap_push_depth = 0;
     for (uint32_t i = 3u; i < n; i++) {
         const IrOp& o = ops[i];
         uint8_t op = o.op;
         if (op == IR_NOP || op == IR_LEAVE || op == IR_RET) continue;
         if (op == IR_CALL_SYM || op == IR_CALL_R64 || op == IR_INLINE_ASM || op == IR_RAW_BYTES ||
-            op == IR_PUSH || op == IR_POP || op == IR_PROLOGUE_SUB_RSP) {
+            op == IR_PROLOGUE_SUB_RSP) {
             leaf_rsp_clean = false; break;
         }
+        if (is_tgt(i)) wrap_push_depth = 0;
+        if (op == IR_PUSH) { wrap_push_depth++; continue; }
+        if (op == IR_POP)  { wrap_push_depth--; if (wrap_push_depth < 0) { leaf_rsp_clean = false; break; } continue; }
         if ((op_touched_gprs(o) & (1u << RSP)) != 0u) {
             bool is_wrap =
                 (op == IR_MOV_RR64 && (o.r1 & 15u) == R11 && (o.r2 & 15u) == RSP) ||
                 (op == IR_SUB_RI64 && (o.r1 & 15u) == RSP && o.imm == 16ULL) ||
                 (op == IR_AND_RI64 && (o.r1 & 15u) == RSP && o.imm == 0xFFFFFFFFFFFFFFF0ULL) ||
                 (op == IR_MOV_MR64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == R11 && o.imm == 0ULL) ||
-                (op == IR_MOV_RM64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == RSP && o.imm == 0ULL);
+                (op == IR_MOV_RM64 && (o.r1 & 15u) == RSP && (o.r2 & 15u) == RSP && o.imm == 0ULL && wrap_push_depth == 0);
             if (!is_wrap) { leaf_rsp_clean = false; break; }
         }
     }
@@ -1976,10 +1980,16 @@ __global__ void k_arch_d_cleanup_ir(
                 flags_live = true;
                 continue;
             }
+            bool is_pure_local_load =
+                (op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                 op == IR_MOVZX_RM16 || op == IR_MOVSX_RM16 ||
+                 op == IR_MOVZX_RM8 || op == IR_MOVSX_RM8) &&
+                (o.r2 & 15u) == RBP && (int32_t)(int64_t)o.imm < 0;
             bool is_pure_def = (op == IR_MOV_RR64 || op == IR_MOV_RR32 ||
                                 op == IR_MOV_RI64 || op == IR_MOV_RI32 ||
                                 op == IR_LEA || op == IR_MOVZX_RR8 || op == IR_MOVSX_RR8 ||
-                                op == IR_MOVZX_RR16 || op == IR_MOVSX_RR16 || op == IR_MOVSXD_RR);
+                                op == IR_MOVZX_RR16 || op == IR_MOVSX_RR16 || op == IR_MOVSXD_RR ||
+                                is_pure_local_load);
             if (is_pure_def) {
                 uint8_t dst = o.r1 & 15u;
                 bool clobbers_fl = ((op == IR_MOV_RI32 || op == IR_MOV_RI64) && o.imm == 0ULL);
@@ -2004,24 +2014,39 @@ __global__ void k_arch_d_cleanup_ir(
         return changed;
     };
 
-    for (int c_iter = 0; c_iter < 2; c_iter++) {
+    for (int c_iter = 0; c_iter < 3; c_iter++) {
         // Pass B: Forward intra-block IR_LEA RBP folding + copy-prop + [RBP,-off] store-to-load forwarding
         uint8_t copy_of[16];
         uint8_t lea_ok[16];
         int32_t lea_disp[16];
+        uint8_t k_ok[16];
+        uint64_t k_val[16];
         int32_t stk_disp[8];
         uint8_t stk_sz[8];
         uint8_t stk_reg[8];
         int     nstk = 0;
+        uint16_t zext32_mask = 0u;
+        bool     cmp_k_valid = false;
+        bool     cmp_is32    = false;
+        bool     cmp_is_test = false;
+        uint64_t cmp_lhs     = 0ULL;
+        uint64_t cmp_rhs     = 0ULL;
 
         auto reset_fwd = [&]() {
-            for (int r = 0; r < 16; r++) { copy_of[r] = 0xFFu; lea_ok[r] = 0u; lea_disp[r] = 0; }
+            for (int r = 0; r < 16; r++) {
+                copy_of[r] = 0xFFu; lea_ok[r] = 0u; lea_disp[r] = 0;
+                k_ok[r] = 0u; k_val[r] = 0ULL;
+            }
             nstk = 0;
+            zext32_mask = 0u;
+            cmp_k_valid = false;
         };
         auto kill_reg = [&](uint8_t r) {
             r &= 15u;
             copy_of[r] = 0xFFu;
             lea_ok[r] = 0u;
+            k_ok[r] = 0u;
+            zext32_mask &= (uint16_t)~(1u << r);
             for (int j = 0; j < 16; j++) if (copy_of[j] == r) copy_of[j] = 0xFFu;
             for (int s = 0; s < nstk; s++) if (stk_reg[s] == r) stk_sz[s] = 0u;
         };
@@ -2032,10 +2057,118 @@ __global__ void k_arch_d_cleanup_ir(
             IrOp& o = ops[i];
             uint8_t op = o.op;
             if (op == IR_NOP) continue;
+
+            // Constant-branch folding on IR_JCC when preceding CMP/TEST had known constants
+            if (op == IR_JCC && cmp_k_valid) {
+                uint8_t cc = o.r1;
+                int8_t taken = -1;
+                if (cmp_is_test) {
+                    if (cc == CC_E)  taken = (cmp_lhs == 0ULL) ? 1 : 0;
+                    else if (cc == CC_NE) taken = (cmp_lhs != 0ULL) ? 1 : 0;
+                } else if (cmp_is32) {
+                    uint32_t a = (uint32_t)cmp_lhs, b = (uint32_t)cmp_rhs;
+                    int32_t sa = (int32_t)a, sb = (int32_t)b;
+                    switch (cc) {
+                        case CC_E:  taken = (a == b); break;
+                        case CC_NE: taken = (a != b); break;
+                        case CC_B:  taken = (a <  b); break;
+                        case CC_AE: taken = (a >= b); break;
+                        case CC_BE: taken = (a <= b); break;
+                        case CC_A:  taken = (a >  b); break;
+                        case CC_L:  taken = (sa <  sb); break;
+                        case CC_GE: taken = (sa >= sb); break;
+                        case CC_LE: taken = (sa <= sb); break;
+                        case CC_G:  taken = (sa >  sb); break;
+                        default: break;
+                    }
+                } else {
+                    uint64_t a = cmp_lhs, b = cmp_rhs;
+                    int64_t sa = (int64_t)a, sb = (int64_t)b;
+                    switch (cc) {
+                        case CC_E:  taken = (a == b); break;
+                        case CC_NE: taken = (a != b); break;
+                        case CC_B:  taken = (a <  b); break;
+                        case CC_AE: taken = (a >= b); break;
+                        case CC_BE: taken = (a <= b); break;
+                        case CC_A:  taken = (a >  b); break;
+                        case CC_L:  taken = (sa <  sb); break;
+                        case CC_GE: taken = (sa >= sb); break;
+                        case CC_LE: taken = (sa <= sb); break;
+                        case CC_G:  taken = (sa >  sb); break;
+                        default: break;
+                    }
+                }
+                if (taken == 0) {
+                    o.op = IR_NOP;
+                    continue;
+                } else if (taken == 1) {
+                    o.op = IR_JMP;
+                    o.r1 = 0; o.r2 = 0;
+                    reset_fwd();
+                    continue;
+                }
+            }
+
             if (is_barrier_or_cf(op) || (o.flags & 0x30u) != 0u) { reset_fwd(); continue; }
 
             uint8_t r1 = o.r1 & 15u, r2 = o.r2 & 15u;
             int32_t disp = (int32_t)(int64_t)o.imm;
+
+            // Track constant loads & comparisons
+            if (op == IR_MOV_RI64 || op == IR_MOV_RI32) {
+                kill_reg(r1);
+                if (r1 != RSP && r1 != RBP) {
+                    k_ok[r1] = 1u;
+                    k_val[r1] = (op == IR_MOV_RI32) ? (uint64_t)(uint32_t)o.imm : o.imm;
+                }
+                if (op == IR_MOV_RI32) zext32_mask |= (uint16_t)(1u << r1);
+                if (o.imm == 0ULL) cmp_k_valid = false; // lowered to xor on x86-64
+                continue;
+            }
+            if ((op == IR_XOR_RR32 || op == IR_XOR_RR64) && r1 == r2) {
+                kill_reg(r1);
+                if (r1 != RSP && r1 != RBP) { k_ok[r1] = 1u; k_val[r1] = 0ULL; }
+                if (op == IR_XOR_RR32) zext32_mask |= (uint16_t)(1u << r1);
+                cmp_k_valid = false;
+                continue;
+            }
+            if (op == IR_CMP_RI64 || op == IR_CMP_RI32) {
+                if (k_ok[r1]) {
+                    cmp_k_valid = true;
+                    cmp_is_test = false;
+                    cmp_is32    = (op == IR_CMP_RI32);
+                    cmp_lhs     = cmp_is32 ? (uint64_t)(uint32_t)k_val[r1] : k_val[r1];
+                    cmp_rhs     = cmp_is32 ? (uint64_t)(uint32_t)o.imm : (uint64_t)(int64_t)(int32_t)o.imm;
+                } else {
+                    cmp_k_valid = false;
+                }
+                continue;
+            }
+            if (op == IR_CMP_RR64 || op == IR_CMP_RR32) {
+                if (k_ok[r1] && k_ok[r2]) {
+                    cmp_k_valid = true;
+                    cmp_is_test = false;
+                    cmp_is32    = (op == IR_CMP_RR32);
+                    cmp_lhs     = cmp_is32 ? (uint64_t)(uint32_t)k_val[r1] : k_val[r1];
+                    cmp_rhs     = cmp_is32 ? (uint64_t)(uint32_t)k_val[r2] : k_val[r2];
+                } else {
+                    cmp_k_valid = false;
+                }
+                continue;
+            }
+            if (op == IR_TEST_RR64 || op == IR_TEST_RR32) {
+                if (k_ok[r1] && k_ok[r2]) {
+                    cmp_k_valid = true;
+                    cmp_is_test = true;
+                    cmp_is32    = (op == IR_TEST_RR32);
+                    cmp_lhs     = cmp_is32 ? (uint64_t)((uint32_t)k_val[r1] & (uint32_t)k_val[r2])
+                                           : (k_val[r1] & k_val[r2]);
+                    cmp_rhs     = 0ULL;
+                } else {
+                    cmp_k_valid = false;
+                }
+                continue;
+            }
 
             // Fold indirect load/store via copied IR_LEA [RBP, neg_disp]
             if (is_rbp_mem_store(op) && r1 != RBP && disp == 0 && lea_ok[r1]) {
@@ -2052,15 +2185,32 @@ __global__ void k_arch_d_cleanup_ir(
                 disp = ld;
             }
 
+            // Redundant 32-bit self-move elimination
+            if (op == IR_MOV_RR32) {
+                if (copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
+                if (r1 == r2 && (zext32_mask & (1u << r1)) != 0u) { o.op = IR_NOP; continue; }
+                bool src_k = (k_ok[r2] != 0u);
+                uint64_t src_kv = (uint64_t)(uint32_t)k_val[r2];
+                kill_reg(r1);
+                zext32_mask |= (uint16_t)(1u << r1);
+                if (src_k && r1 != RSP && r1 != RBP) { k_ok[r1] = 1u; k_val[r1] = src_kv; }
+                continue;
+            }
+
             // Copy-propagate source registers on loads/stores/moves
             if (op == IR_MOV_RR64) {
                 if (copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
                 if (r1 == r2) { o.op = IR_NOP; continue; }
                 bool src_lea = (lea_ok[r2] != 0u);
                 int32_t src_ld = lea_disp[r2];
+                bool src_z32 = ((zext32_mask & (1u << r2)) != 0u);
+                bool src_k = (k_ok[r2] != 0u);
+                uint64_t src_kv = k_val[r2];
                 kill_reg(r1);
                 if (r1 != RSP && r1 != RBP && r2 != RSP && r2 != RBP) copy_of[r1] = r2;
                 if (src_lea) { lea_ok[r1] = 1u; lea_disp[r1] = src_ld; }
+                if (src_z32) zext32_mask |= (uint16_t)(1u << r1);
+                if (src_k && r1 != RSP && r1 != RBP) { k_ok[r1] = 1u; k_val[r1] = src_kv; }
                 continue;
             }
             if (op == IR_LEA) {
@@ -2123,7 +2273,11 @@ __global__ void k_arch_d_cleanup_ir(
                     }
                     continue;
                 }
-                if (op != IR_MOVSD_XM && op != IR_MOVSS_XM) kill_reg(r1);
+                if (op != IR_MOVSD_XM && op != IR_MOVSS_XM) {
+                    kill_reg(r1);
+                    if (op == IR_MOV_RM32 || op == IR_MOVZX_RM16 || op == IR_MOVZX_RM8)
+                        zext32_mask |= (uint16_t)(1u << r1);
+                }
                 continue;
             }
             if (op == IR_VLD128) {
@@ -2138,14 +2292,15 @@ __global__ void k_arch_d_cleanup_ir(
 
             uint16_t wg = op_written_gprs(o);
             for (int r = 0; r < 16; r++) if (wg & (1u << r)) kill_reg((uint8_t)r);
+            cmp_k_valid = false;
         }
 
         bool dce_hit = run_local_dce();
 
         // Pass D: Dead non-escaped [RBP, -off] store elimination (only if ZERO `IR_LEA RBP` remains!)
         bool has_rbp_lea = false;
-        int32_t r_disp[64];
-        uint8_t r_sz[64];
+        int32_t r_disp[128];
+        uint8_t r_sz[128];
         int nr_slots = 0;
         bool too_many_r = false;
         for (uint32_t i = 3u; i < n; i++) {
@@ -2164,7 +2319,7 @@ __global__ void k_arch_d_cleanup_ir(
                         if (r_disp[k] == d && r_sz[k] >= sz) { found = true; break; }
                     }
                     if (!found) {
-                        if (nr_slots < 64) { r_disp[nr_slots] = d; r_sz[nr_slots] = sz; nr_slots++; }
+                        if (nr_slots < 128) { r_disp[nr_slots] = d; r_sz[nr_slots] = sz; nr_slots++; }
                         else { too_many_r = true; break; }
                     }
                 }
@@ -2191,6 +2346,61 @@ __global__ void k_arch_d_cleanup_ir(
             if (killed_any) run_local_dce();
         }
         if (!dce_hit && !killed_any) break;
+    }
+
+    // Pass F: Unreachable basic-block pruning (eliminates dead switch/if branches after constant-branch folding)
+    if (n <= 3584u) {
+        bool has_clabel_or_asm = false;
+        for (uint32_t i = 0u; i < n; i++) {
+            uint8_t op = ops[i].op;
+            if (op == IR_CLABEL || op == IR_INLINE_ASM || op == IR_RAW_BYTES) {
+                has_clabel_or_asm = true; break;
+            }
+        }
+        if (!has_clabel_or_asm) {
+            uint32_t reach[112];
+            for (int i = 0; i < 112; i++) reach[i] = 0u;
+            auto set_r = [&](uint32_t idx) -> bool {
+                if (idx >= n) return false;
+                uint32_t mask = 1u << (idx & 31u);
+                if (reach[idx >> 5] & mask) return false;
+                reach[idx >> 5] |= mask;
+                return true;
+            };
+            auto is_r = [&](uint32_t idx) -> bool {
+                return (idx < n) && ((reach[idx >> 5] & (1u << (idx & 31u))) != 0u);
+            };
+            set_r(0u);
+            bool converged = false;
+            for (int iter = 0; iter < 64; iter++) {
+                bool chg = false;
+                for (uint32_t i = 0u; i < n; i++) {
+                    if (!is_r(i)) continue;
+                    uint8_t op = ops[i].op;
+                    if (op == IR_JMP) {
+                        if (set_r((uint32_t)ops[i].imm)) chg = true;
+                    } else if (op == IR_JCC) {
+                        if (set_r((uint32_t)ops[i].imm)) chg = true;
+                        if (set_r(i + 1u)) chg = true;
+                    } else if (op == IR_RET || op == IR_UD2) {
+                        // no fallthrough
+                    } else {
+                        if (set_r(i + 1u)) chg = true;
+                    }
+                }
+                if (!chg) { converged = true; break; }
+            }
+            bool pruned = false;
+            if (converged) {
+                for (uint32_t i = 3u; i < n; i++) {
+                    if (!is_r(i) && ops[i].op != IR_NOP) {
+                        ops[i].op = IR_NOP;
+                        pruned = true;
+                    }
+                }
+            }
+            if (pruned) run_local_dce();
+        }
     }
 
     // Pass E: Prune unused callee-saved regs from fm.used_callee_mask + compact IR_NOPs in-place
@@ -2257,13 +2467,13 @@ __device__ __forceinline__ bool can_inline_callee(
 {
     const IrFuncMeta cm = d_meta_snap[callee_jid];
     const uint32_t clen = cm.ir_len;
-    if (clen < 5u || clen > 240u) return false;
+    if (clen < 5u || clen > 300u) return false;
     const IrOp* cops = d_ir_arena + cm.ir_off;
     if (cops[0].op != IR_PUSH || (cops[0].r1 & 15u) != RBP) return false;
     if (cops[1].op != IR_MOV_RR64 || (cops[1].r1 & 15u) != RBP || (cops[1].r2 & 15u) != RSP) return false;
     if (cops[2].op != IR_PROLOGUE_SUB_RSP) return false;
     uint32_t fsz = (uint32_t)((cops[2].imm + 15ULL) & ~15ULL);
-    if (fsz > 512u) return false;
+    if (fsz > 2048u) return false;
     if (cops[clen - 2u].op != IR_LEAVE || cops[clen - 1u].op != IR_RET) return false;
 
     for (uint32_t i = 3u; i < clen; i++) {
@@ -2275,6 +2485,8 @@ __device__ __forceinline__ bool can_inline_callee(
             op == IR_REP_MOVSB || op == IR_REP_STOSB || op == IR_PROLOGUE_SUB_RSP)
             return false;
         if (op == IR_CALL_SYM && (uint32_t)o.imm == callee_sym_id) return false; // no self-recursion
+        // Reject dynamic RSP adjustments (VLA / alloca) — inlining strips IR_LEAVE so RSP would not be restored
+        if ((op == IR_SUB_RR64 || op == IR_ADD_RR64) && (o.r1 & 15u) == RSP) return false;
         if (op == IR_RET) {
             if (i < 4u || cops[i - 1u].op != IR_LEAVE) return false;
             continue;
@@ -2291,13 +2503,13 @@ __device__ __forceinline__ bool can_inline_callee(
         if (is_rbp_mem_load_or_lea(op)) {
             if ((o.r2 & 15u) == RBP) {
                 int32_t disp = (int32_t)(int64_t)o.imm;
-                if (disp >= 0 || disp < -512) return false; // reject incoming stack args / positive FP
+                if (disp >= 0 || disp < -(int32_t)fsz) return false; // reject incoming stack args / out-of-frame FP
             }
             if ((o.r1 & 15u) == RBP && op != IR_MOVSD_XM && op != IR_MOVSS_XM) return false;
         } else if (is_rbp_mem_store(op)) {
             if ((o.r1 & 15u) == RBP) {
                 int32_t disp = (int32_t)(int64_t)o.imm;
-                if (disp >= 0 || disp < -512) return false;
+                if (disp >= 0 || disp < -(int32_t)fsz) return false;
             }
             if ((o.r2 & 15u) == RBP && op != IR_MOVSD_MX && op != IR_MOVSS_MX) return false;
         } else {
@@ -2409,7 +2621,7 @@ __global__ void k_arch_d_inline(
 
     static constexpr uint8_t CALLEE_GPRS[5] = {RBX, R12, R13, R14, R15};
     uint16_t old_to_new[2561];
-    uint16_t c_old_to_new[242];
+    uint16_t c_old_to_new[302];
     uint32_t w = 0u;
     uint32_t cur_est = n;
     uint32_t cur_add_stk = 0u;
