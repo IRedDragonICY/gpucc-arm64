@@ -1249,6 +1249,9 @@ __device__ void opt_o3_single_func(
                         s.r_gpr = b2; s.w_gpr = b1; s.latency = 1; break;
 
                     case IR_MOV_RI64: case IR_MOV_RI32:
+                        s.w_gpr = b1;
+                        if (o.imm == 0ULL) s.flags_rw = 2; // x86-64 lowers imm==0 to `xor r32, r32` (clobbers EFLAGS)
+                        s.latency = 1; break;
                     case IR_LEA_RIP_RELOC: case IR_MOV_SYM_32S:
                         s.w_gpr = b1; s.latency = 1; break;
 
