@@ -76,8 +76,10 @@ enum IrOpcode : uint8_t {
     // 128-bit Packed SIMD (Auto-Vectorizer: x86-64 XMM0..7 / ARM64 V16..V23 caller-saved)
     IR_VLD128,       // r1 = vreg(0..7), r2 = base GPR, imm = disp
     IR_VST128,       // r1 = base GPR, r2 = vreg(0..7), imm = disp
+    IR_VDUP8,        // r1 = vreg(0..7), r2 = src GPR8 (low byte broadcast x16)
     IR_VDUP32,       // r1 = vreg(0..7), r2 = src GPR32
     IR_VZERO,        // r1 = vreg(0..7)
+    IR_VADD_I8, IR_VSUB_I8,
     IR_VADD_I32, IR_VSUB_I32, IR_VMUL_I32,
     IR_VAND_128, IR_VOR_128, IR_VXOR_128,
     IR_VADD_F32, IR_VSUB_F32, IR_VMUL_F32,
@@ -1114,8 +1116,18 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             // 128-bit Packed SIMD (SSE2 / SSE4.1)
             case IR_VLD128:   a.movdqu_xm(o.r1 & 7u, o.r2, (int32_t)(int64_t)o.imm); break;
             case IR_VST128:   a.movdqu_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2 & 7u); break;
+            case IR_VDUP8: {
+                uint8_t vd = o.r1 & 7u;
+                a.movd_xr(vd, o.r2);
+                a.punpcklbw(vd, vd);
+                a.punpcklwd(vd, vd);
+                a.pshufd(vd, vd, 0x00);
+                break;
+            }
             case IR_VDUP32:   a.movd_xr(o.r1 & 7u, o.r2); a.pshufd(o.r1 & 7u, o.r1 & 7u, 0x00); break;
             case IR_VZERO:    a.pxor_xx(o.r1 & 7u, o.r1 & 7u); break;
+            case IR_VADD_I8:  a.paddb(o.r1 & 7u, o.r2 & 7u); break;
+            case IR_VSUB_I8:  a.psubb(o.r1 & 7u, o.r2 & 7u); break;
             case IR_VADD_I32: a.paddd(o.r1 & 7u, o.r2 & 7u); break;
             case IR_VSUB_I32: a.psubd(o.r1 & 7u, o.r2 & 7u); break;
             case IR_VMUL_I32: a.pmulld(o.r1 & 7u, o.r2 & 7u); break;

@@ -456,6 +456,10 @@ struct X64Asm {
     __device__ __forceinline__ void movdqu_mx(uint8_t base, int32_t disp, uint8_t s) {
         emit8(0xF3); rex(false, s, 0, base); emit8(0x0F); emit8(0x7F); emit_mem_disp(s, base, disp);
     }
+    __device__ __forceinline__ void paddb(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xFC, d, s); }
+    __device__ __forceinline__ void psubb(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xF8, d, s); }
+    __device__ __forceinline__ void punpcklbw(uint8_t d, uint8_t s) { sse_rr(0x66, 0x60, d, s); }
+    __device__ __forceinline__ void punpcklwd(uint8_t d, uint8_t s) { sse_rr(0x66, 0x61, d, s); }
     __device__ __forceinline__ void paddd(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xFE, d, s); }
     __device__ __forceinline__ void psubd(uint8_t d, uint8_t s)  { sse_rr(0x66, 0xFA, d, s); }
     __device__ __forceinline__ void pmulld(uint8_t d, uint8_t s) {

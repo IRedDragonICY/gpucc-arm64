@@ -361,7 +361,15 @@ struct Arm64Asm {
         emit32(0x1A9F07E0u | ((uint32_t)inv << 12) | (rd & 31u));
     }
 
-    // ---- Pair Load/Store (Prologue/Epilogue) ----
+    // ---- Pair Load/Store (Prologue/Epilogue & General LDP/STP Fusion) ----
+    __device__ __forceinline__ void stp64(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
+        uint32_t imm7 = ((uint32_t)(simm_bytes >> 3)) & 0x7Fu;
+        emit32(0xA9000000u | (imm7 << 15) | ((uint32_t)(rt2 & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rt1 & 31u));
+    }
+    __device__ __forceinline__ void ldp64(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
+        uint32_t imm7 = ((uint32_t)(simm_bytes >> 3)) & 0x7Fu;
+        emit32(0xA9400000u | (imm7 << 15) | ((uint32_t)(rt2 & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rt1 & 31u));
+    }
     __device__ __forceinline__ void stp_pre(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t simm_bytes) {
         uint32_t imm7 = ((uint32_t)(simm_bytes >> 3)) & 0x7Fu;
         emit32(0xA9800000u | (imm7 << 15) | ((uint32_t)(rt2 & 31u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rt1 & 31u));
@@ -454,8 +462,11 @@ struct Arm64Asm {
     // ---- 128-bit NEON SIMD (Q16..Q23 caller-saved scratch for Auto-Vectorizer) ----
     __device__ __forceinline__ void ldr_q(uint8_t vt, uint8_t rn, int32_t disp) { emit_mem_op(0x3DC00000u, 0x3CC00000u, 4, vt, rn, disp); }
     __device__ __forceinline__ void str_q(uint8_t vt, uint8_t rn, int32_t disp) { emit_mem_op(0x3D800000u, 0x3C800000u, 4, vt, rn, disp); }
-    __device__ __forceinline__ void dup_v4s(uint8_t vd, uint8_t rn) { emit32(0x4E040C00u | ((uint32_t)(rn & 31u) << 5) | (vd & 31u)); }
-    __device__ __forceinline__ void add_v4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x4EA08400u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
+    __device__ __forceinline__ void dup_v16b(uint8_t vd, uint8_t rn) { emit32(0x4E010C00u | ((uint32_t)(rn & 31u) << 5) | (vd & 31u)); }
+    __device__ __forceinline__ void dup_v4s(uint8_t vd, uint8_t rn)  { emit32(0x4E040C00u | ((uint32_t)(rn & 31u) << 5) | (vd & 31u)); }
+    __device__ __forceinline__ void add_v16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x4E208400u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
+    __device__ __forceinline__ void sub_v16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x6E208400u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
+    __device__ __forceinline__ void add_v4s(uint8_t vd, uint8_t vn, uint8_t vm)  { emit32(0x4EA08400u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
     __device__ __forceinline__ void sub_v4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x6EA08400u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
     __device__ __forceinline__ void mul_v4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x4EA09C00u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
     __device__ __forceinline__ void and_v16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x4E201C00u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }

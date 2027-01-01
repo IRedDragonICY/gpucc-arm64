@@ -42,13 +42,14 @@ __device__ __forceinline__ uint16_t op_touched_gprs(const IrOp& o) {
         op == IR_MULSD || op == IR_DIVSD || op == IR_ADDSS || op == IR_SUBSS ||
         op == IR_MULSS || op == IR_DIVSS || op == IR_UCOMISD || op == IR_UCOMISS ||
         op == IR_PXOR_XX || op == IR_CVTSS2SD || op == IR_CVTSD2SS ||
-        op == IR_VZERO || op == IR_VADD_I32 || op == IR_VSUB_I32 || op == IR_VMUL_I32 ||
+        op == IR_VZERO || op == IR_VADD_I8 || op == IR_VSUB_I8 ||
+        op == IR_VADD_I32 || op == IR_VSUB_I32 || op == IR_VMUL_I32 ||
         op == IR_VAND_128 || op == IR_VOR_128 || op == IR_VXOR_128 ||
         op == IR_VADD_F32 || op == IR_VSUB_F32 || op == IR_VMUL_F32 ||
         op == IR_VADD_F64 || op == IR_VSUB_F64 || op == IR_VMUL_F64)
         return 0u;
     if (op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_MOVQ_XR || op == IR_MOVD_XR ||
-        op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64 || op == IR_VLD128 || op == IR_VDUP32)
+        op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64 || op == IR_VLD128 || op == IR_VDUP8 || op == IR_VDUP32)
         return (1u << (o.r2 & 15u));
     if (op == IR_MOVSD_MX || op == IR_MOVSS_MX || op == IR_MOVQ_RX || op == IR_MOVD_RX ||
         op == IR_CVTTSD2SI64 || op == IR_CVTTSS2SI64 || op == IR_VST128 || op == IR_VHADD_I32)
@@ -81,7 +82,8 @@ __device__ __forceinline__ uint16_t op_written_gprs(const IrOp& o) {
         op == IR_PXOR_XX || op == IR_CVTSS2SD || op == IR_CVTSD2SS ||
         op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_MOVQ_XR || op == IR_MOVD_XR ||
         op == IR_CVTSI2SD64 || op == IR_CVTSI2SS64 ||
-        op == IR_VLD128 || op == IR_VST128 || op == IR_VDUP32 || op == IR_VZERO ||
+        op == IR_VLD128 || op == IR_VST128 || op == IR_VDUP8 || op == IR_VDUP32 || op == IR_VZERO ||
+        op == IR_VADD_I8 || op == IR_VSUB_I8 ||
         op == IR_VADD_I32 || op == IR_VSUB_I32 || op == IR_VMUL_I32 ||
         op == IR_VAND_128 || op == IR_VOR_128 || op == IR_VXOR_128 ||
         op == IR_VADD_F32 || op == IR_VSUB_F32 || op == IR_VMUL_F32 ||
@@ -558,7 +560,6 @@ __device__ void opt_o3_single_func(
     if (opt_level >= 3u && n <= 512u) {
         // Find a canonical inner loop to unroll (up to 1 innermost loop per function in prototype)
         int unroll_head = -1, unroll_jcc = -1, unroll_inc = -1, unroll_jmp = -1;
-        uint32_t unroll_exit = 0u;
         uint8_t p_i = 0, p_n = 0;
         uint32_t body_count = 0u;
 
@@ -609,7 +610,6 @@ __device__ void opt_o3_single_func(
             unroll_jcc  = h1;
             unroll_inc  = inc;
             unroll_jmp  = (int)i;
-            unroll_exit = exit_tgt;
             p_i = cand_i;
             p_n = cand_n;
             body_count = bcnt;
@@ -619,44 +619,47 @@ __device__ void opt_o3_single_func(
         if (unroll_head >= 0) {
             // ========================================================
             // STAGE 3V (-O3): GPU-Parallel Symbolic 128-bit Auto-Vectorizer!
-            // Recognizes unit-stride affine elementwise ops (i32/f32 VF=4, f64 VF=2)
-            // and integer sum reductions (i32 VF=4) with:
+            // Recognizes unit-stride affine elementwise ops, memcpy/memset loops
+            // (u8/i8 VF=16, i32/f32 VF=4, f64 VF=2) and integer sum reductions (i32 VF=4):
             //   - Zero-overflow 64-bit trip-count guard (sext(n) - sext(i) >= VF)
             //   - Exact runtime alias-overlap versioning (fallback to scalar loop!)
             //   - Scalar epilogue tail for remaining 0..(VF-1) elements
             // ========================================================
             bool vectorized = false;
             bool has_outer_xmm = false;
+            bool has_rbp_lea = false;
             for (uint32_t k = 0; k < n; k++) {
+                if (ops[k].op == IR_LEA && (ops[k].r2 & 15u) == RBP) has_rbp_lea = true;
                 if (k > (uint32_t)unroll_jcc && k < (uint32_t)unroll_inc) continue;
                 uint8_t op = ops[k].op;
-                if (op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) { has_outer_xmm = true; break; }
+                if (op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) { has_outer_xmm = true; }
             }
             if (!has_outer_xmm) {
-                enum : uint8_t { SK_UNK = 0, SK_INV, SK_IDX, SK_SCALED, SK_ADDR, SK_LOAD, SK_BIN, SK_BIN_SCALAR, SK_RED_ADD };
-                enum : uint8_t { EK_NONE = 0, EK_I32 = 1, EK_F32 = 2, EK_F64 = 3 };
+                enum : uint8_t { SK_UNK = 0, SK_INV, SK_CONST, SK_STACK_INV, SK_IDX, SK_SCALED, SK_ADDR, SK_LOAD, SK_BIN, SK_BIN_SCALAR, SK_BIN_CONST, SK_BIN_STACK, SK_RED_ADD };
+                enum : uint8_t { EK_NONE = 0, EK_I8 = 1, EK_I32 = 2, EK_F32 = 3, EK_F64 = 4 };
                 struct SymVal {
-                    uint8_t kind;
-                    uint8_t shift;
-                    uint8_t r1;     // base/inv/lhs_base/acc
-                    uint8_t ek;     // EK_*
-                    uint8_t r2;     // rhs_base/inv/load_base
-                    uint8_t vop;    // IR_V*
+                    uint8_t  kind;
+                    uint8_t  shift;
+                    uint8_t  r1;     // base/inv/lhs_base/acc
+                    uint8_t  ek;     // EK_*
+                    uint8_t  r2;     // rhs_base/inv/load_base
+                    uint8_t  vop;    // IR_V*
+                    uint32_t cval;   // constant for SK_CONST / SK_BIN_CONST
                 };
                 SymVal sgpr[16], sxmm[16], gstk[8], fstk[4];
                 for (int r = 0; r < 16; r++) {
-                    sgpr[r] = {SK_UNK, 0, 0, 0, 0, 0};
-                    sxmm[r] = {SK_UNK, 0, 0, 0, 0, 0};
+                    sgpr[r] = {SK_UNK, 0, 0, 0, 0, 0, 0};
+                    sxmm[r] = {SK_UNK, 0, 0, 0, 0, 0, 0};
                     if (is_prom_or_leaf_reg((uint8_t)r, leaf_prom_mask) && r != p_i && r != p_n) {
-                        sgpr[r] = {SK_INV, 0, (uint8_t)r, 0, 0, 0};
+                        sgpr[r] = {SK_INV, 0, (uint8_t)r, 0, 0, 0, 0};
                     }
                 }
-                sgpr[p_i] = {SK_IDX, 0, p_i, 0, 0, 0};
+                sgpr[p_i] = {SK_IDX, 0, p_i, 0, 0, 0, 0};
                 int gsp = 0, fsp = 0;
                 bool sym_ok = true;
                 int store_cnt = 0;
                 uint8_t st_dst_base = 0, st_ek = 0, st_shift = 0;
-                SymVal  st_val = {SK_UNK, 0, 0, 0, 0, 0};
+                SymVal  st_val = {SK_UNK, 0, 0, 0, 0, 0, 0};
                 uint16_t prom_written_mask = 0u;
 
                 for (uint32_t k = (uint32_t)unroll_jcc + 1u; k < (uint32_t)unroll_inc && sym_ok; k++) {
@@ -674,19 +677,30 @@ __device__ void opt_o3_single_func(
                     switch (op) {
                         case IR_MOV_RR64: case IR_MOV_RR32: case IR_MOVSXD_RR:
                             sgpr[r1] = sgpr[r2]; break;
+                        case IR_MOVZX_RR8: case IR_MOVSX_RR8:
+                            if (sgpr[r2].kind == SK_INV || sgpr[r2].kind == SK_CONST || sgpr[r2].ek == EK_I8)
+                                sgpr[r1] = sgpr[r2];
+                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0, 0};
+                            break;
+                        case IR_MOV_RI32: case IR_MOV_RI64:
+                            sgpr[r1] = {SK_CONST, 0, 0, 0, 0, 0, (uint32_t)o.imm}; break;
                         case IR_MOVSS_RR: case IR_MOVSD_RR:
                             sxmm[r1] = sxmm[r2]; break;
                         case IR_SHL_I64:
                             if (sgpr[r1].kind == SK_IDX && (o.r2 == 2u || o.r2 == 3u))
-                                sgpr[r1] = {SK_SCALED, o.r2, 0, 0, 0, 0};
-                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0};
+                                sgpr[r1] = {SK_SCALED, o.r2, 0, 0, 0, 0, 0};
+                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0, 0};
                             break;
                         case IR_ADD_RR64:
                             if (sgpr[r1].kind == SK_SCALED && sgpr[r2].kind == SK_INV)
-                                sgpr[r1] = {SK_ADDR, sgpr[r1].shift, sgpr[r2].r1, 0, 0, 0};
+                                sgpr[r1] = {SK_ADDR, sgpr[r1].shift, sgpr[r2].r1, 0, 0, 0, 0};
                             else if (sgpr[r2].kind == SK_SCALED && sgpr[r1].kind == SK_INV)
-                                sgpr[r1] = {SK_ADDR, sgpr[r2].shift, sgpr[r1].r1, 0, 0, 0};
-                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0};
+                                sgpr[r1] = {SK_ADDR, sgpr[r2].shift, sgpr[r1].r1, 0, 0, 0, 0};
+                            else if (sgpr[r1].kind == SK_IDX && sgpr[r2].kind == SK_INV)
+                                sgpr[r1] = {SK_ADDR, 0u, sgpr[r2].r1, 0, 0, 0, 0};
+                            else if (sgpr[r2].kind == SK_IDX && sgpr[r1].kind == SK_INV)
+                                sgpr[r1] = {SK_ADDR, 0u, sgpr[r1].r1, 0, 0, 0, 0};
+                            else sgpr[r1] = {SK_UNK, 0, 0, 0, 0, 0, 0};
                             break;
                         case IR_PUSH:
                             if (gsp < 8) gstk[gsp++] = sgpr[r1]; else sym_ok = false;
@@ -695,44 +709,64 @@ __device__ void opt_o3_single_func(
                             if (gsp > 0) sgpr[r1] = gstk[--gsp]; else sym_ok = false;
                             break;
                         case IR_SUB_RI64:
-                            if (r1 == RSP && (disp == 8 || disp == 16) && fsp < 4) fstk[fsp++] = {SK_UNK, 0, 0, 0, 0, 0};
+                            if (r1 == RSP && (disp == 8 || disp == 16) && fsp < 4) fstk[fsp++] = {SK_UNK, 0, 0, 0, 0, 0, 0};
                             else sym_ok = false;
                             break;
                         case IR_ADD_RI64:
                             if (r1 == RSP && (disp == 8 || disp == 16) && fsp > 0) fsp--;
                             else sym_ok = false;
                             break;
+                        case IR_MOVZX_RM8: case IR_MOVSX_RM8:
+                            if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 0u)
+                                sgpr[r1] = {SK_LOAD, 0u, sgpr[r2].r1, EK_I8, 0, 0, 0};
+                            else if (!has_rbp_lea && r2 == RBP && disp < 0)
+                                sgpr[r1] = {SK_STACK_INV, 0u, 0, EK_I8, 0, 0, (uint32_t)disp};
+                            else sym_ok = false;
+                            break;
                         case IR_MOVSXD_RM: case IR_MOV_RM32:
                             if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 2u)
-                                sgpr[r1] = {SK_LOAD, 2u, sgpr[r2].r1, EK_I32, 0, 0};
+                                sgpr[r1] = {SK_LOAD, 2u, sgpr[r2].r1, EK_I32, 0, 0, 0};
                             else sym_ok = false;
                             break;
                         case IR_MOVSS_XM:
                             if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 2u)
-                                sxmm[r1] = {SK_LOAD, 2u, sgpr[r2].r1, EK_F32, 0, 0};
+                                sxmm[r1] = {SK_LOAD, 2u, sgpr[r2].r1, EK_F32, 0, 0, 0};
                             else sym_ok = false;
                             break;
                         case IR_MOVSD_XM:
                             if (r2 == RSP && disp == 0 && fsp > 0)
                                 sxmm[r1] = fstk[fsp - 1];
                             else if (disp == 0 && sgpr[r2].kind == SK_ADDR && sgpr[r2].shift == 3u)
-                                sxmm[r1] = {SK_LOAD, 3u, sgpr[r2].r1, EK_F64, 0, 0};
+                                sxmm[r1] = {SK_LOAD, 3u, sgpr[r2].r1, EK_F64, 0, 0, 0};
                             else sym_ok = false;
+                            break;
+                        case IR_MOV_MR8:
+                            if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 0u &&
+                                ((sgpr[r2].kind == SK_LOAD && sgpr[r2].ek == EK_I8) ||
+                                 sgpr[r2].kind == SK_INV || sgpr[r2].kind == SK_CONST || sgpr[r2].kind == SK_STACK_INV ||
+                                 ((sgpr[r2].kind == SK_BIN || sgpr[r2].kind == SK_BIN_SCALAR ||
+                                   sgpr[r2].kind == SK_BIN_CONST || sgpr[r2].kind == SK_BIN_STACK) &&
+                                  sgpr[r2].ek == EK_I8))) {
+                                store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_I8; st_shift = 0u;
+                                st_val = sgpr[r2];
+                            } else sym_ok = false;
                             break;
                         case IR_MOV_MR32:
                             if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 2u &&
-                                (sgpr[r2].kind == SK_BIN || sgpr[r2].kind == SK_BIN_SCALAR || sgpr[r2].kind == SK_RED_ADD) &&
-                                sgpr[r2].ek == EK_I32) {
+                                (((sgpr[r2].kind == SK_LOAD || sgpr[r2].kind == SK_BIN ||
+                                   sgpr[r2].kind == SK_BIN_SCALAR || sgpr[r2].kind == SK_BIN_CONST ||
+                                   sgpr[r2].kind == SK_RED_ADD) && sgpr[r2].ek == EK_I32) ||
+                                 sgpr[r2].kind == SK_INV || sgpr[r2].kind == SK_CONST)) {
                                 store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_I32; st_shift = 2u;
                                 if (sgpr[r2].kind == SK_RED_ADD)
-                                    st_val = {SK_BIN_SCALAR, 2u, sgpr[r2].r2, EK_I32, sgpr[r2].r1, IR_VADD_I32};
+                                    st_val = {SK_BIN_SCALAR, 2u, sgpr[r2].r2, EK_I32, sgpr[r2].r1, IR_VADD_I32, 0};
                                 else
                                     st_val = sgpr[r2];
                             } else sym_ok = false;
                             break;
                         case IR_MOVSS_MX:
                             if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 2u &&
-                                sxmm[r2].kind == SK_BIN && sxmm[r2].ek == EK_F32) {
+                                (sxmm[r2].kind == SK_BIN || sxmm[r2].kind == SK_LOAD) && sxmm[r2].ek == EK_F32) {
                                 store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_F32; st_shift = 2u; st_val = sxmm[r2];
                             } else sym_ok = false;
                             break;
@@ -740,31 +774,74 @@ __device__ void opt_o3_single_func(
                             if (r1 == RSP && disp == 0 && fsp > 0) {
                                 fstk[fsp - 1] = sxmm[r2];
                             } else if (disp == 0 && sgpr[r1].kind == SK_ADDR && sgpr[r1].shift == 3u &&
-                                       sxmm[r2].kind == SK_BIN && sxmm[r2].ek == EK_F64) {
+                                       (sxmm[r2].kind == SK_BIN || sxmm[r2].kind == SK_LOAD) && sxmm[r2].ek == EK_F64) {
                                 store_cnt++; st_dst_base = sgpr[r1].r1; st_ek = EK_F64; st_shift = 3u; st_val = sxmm[r2];
                             } else sym_ok = false;
                             break;
+                        case IR_ADD_RI32: case IR_SUB_RI32: case IR_AND_RI32: case IR_OR_RI32: case IR_XOR_RI32: {
+                            SymVal L = sgpr[r1];
+                            if (L.kind == SK_LOAD && (L.ek == EK_I8 || L.ek == EK_I32)) {
+                                uint8_t vop = (L.ek == EK_I8)
+                                    ? ((op == IR_ADD_RI32) ? IR_VADD_I8 : (op == IR_SUB_RI32) ? IR_VSUB_I8 :
+                                       (op == IR_AND_RI32) ? IR_VAND_128 : (op == IR_OR_RI32) ? IR_VOR_128 : IR_VXOR_128)
+                                    : ((op == IR_ADD_RI32) ? IR_VADD_I32 : (op == IR_SUB_RI32) ? IR_VSUB_I32 :
+                                       (op == IR_AND_RI32) ? IR_VAND_128 : (op == IR_OR_RI32) ? IR_VOR_128 : IR_VXOR_128);
+                                sgpr[r1] = {SK_BIN_CONST, L.shift, L.r1, L.ek, 0, vop, (uint32_t)o.imm};
+                            } else {
+                                sym_ok = false;
+                            }
+                            break;
+                        }
                         case IR_ADD_RR32: case IR_SUB_RR32: case IR_IMUL_RR32:
                         case IR_AND_RR32: case IR_OR_RR32: case IR_XOR_RR32: {
-                            uint8_t vop = (op == IR_ADD_RR32) ? IR_VADD_I32 :
-                                          (op == IR_SUB_RR32) ? IR_VSUB_I32 :
-                                          (op == IR_IMUL_RR32) ? IR_VMUL_I32 :
-                                          (op == IR_AND_RR32) ? IR_VAND_128 :
-                                          (op == IR_OR_RR32)  ? IR_VOR_128  : IR_VXOR_128;
                             bool comm = (op != IR_SUB_RR32);
                             SymVal L = sgpr[r1], R = sgpr[r2];
-                            if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_LOAD && R.ek == EK_I32) {
-                                sgpr[r1] = {SK_BIN, 2u, L.r1, EK_I32, R.r1, vop};
-                            } else if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_INV) {
-                                if (op == IR_ADD_RR32)
-                                    sgpr[r1] = {SK_RED_ADD, 2u, R.r1, EK_I32, L.r1, IR_VADD_I32};
-                                else
-                                    sgpr[r1] = {SK_BIN_SCALAR, 2u, L.r1, EK_I32, R.r1, vop};
-                            } else if (comm && R.kind == SK_LOAD && R.ek == EK_I32 && L.kind == SK_INV) {
-                                if (op == IR_ADD_RR32)
-                                    sgpr[r1] = {SK_RED_ADD, 2u, L.r1, EK_I32, R.r1, IR_VADD_I32};
-                                else
-                                    sgpr[r1] = {SK_BIN_SCALAR, 2u, R.r1, EK_I32, L.r1, vop};
+                            uint8_t ek = (L.kind == SK_LOAD) ? L.ek : (R.kind == SK_LOAD) ? R.ek : EK_NONE;
+                            if (ek == EK_I8 && op != IR_IMUL_RR32) {
+                                uint8_t vop8 = (op == IR_ADD_RR32) ? IR_VADD_I8 :
+                                               (op == IR_SUB_RR32) ? IR_VSUB_I8 :
+                                               (op == IR_AND_RR32) ? IR_VAND_128 :
+                                               (op == IR_OR_RR32)  ? IR_VOR_128  : IR_VXOR_128;
+                                if (L.kind == SK_LOAD && L.ek == EK_I8 && R.kind == SK_LOAD && R.ek == EK_I8)
+                                    sgpr[r1] = {SK_BIN, 0u, L.r1, EK_I8, R.r1, vop8, 0};
+                                else if (L.kind == SK_LOAD && L.ek == EK_I8 && R.kind == SK_INV)
+                                    sgpr[r1] = {SK_BIN_SCALAR, 0u, L.r1, EK_I8, R.r1, vop8, 0};
+                                else if (L.kind == SK_LOAD && L.ek == EK_I8 && R.kind == SK_CONST)
+                                    sgpr[r1] = {SK_BIN_CONST, 0u, L.r1, EK_I8, 0, vop8, R.cval};
+                                else if (L.kind == SK_LOAD && L.ek == EK_I8 && R.kind == SK_STACK_INV)
+                                    sgpr[r1] = {SK_BIN_STACK, 0u, L.r1, EK_I8, 0, vop8, R.cval};
+                                else if (comm && R.kind == SK_LOAD && R.ek == EK_I8 && L.kind == SK_INV)
+                                    sgpr[r1] = {SK_BIN_SCALAR, 0u, R.r1, EK_I8, L.r1, vop8, 0};
+                                else if (comm && R.kind == SK_LOAD && R.ek == EK_I8 && L.kind == SK_CONST)
+                                    sgpr[r1] = {SK_BIN_CONST, 0u, R.r1, EK_I8, 0, vop8, L.cval};
+                                else if (comm && R.kind == SK_LOAD && R.ek == EK_I8 && L.kind == SK_STACK_INV)
+                                    sgpr[r1] = {SK_BIN_STACK, 0u, R.r1, EK_I8, 0, vop8, L.cval};
+                                else sym_ok = false;
+                            } else if (ek == EK_I32) {
+                                uint8_t vop = (op == IR_ADD_RR32) ? IR_VADD_I32 :
+                                              (op == IR_SUB_RR32) ? IR_VSUB_I32 :
+                                              (op == IR_IMUL_RR32) ? IR_VMUL_I32 :
+                                              (op == IR_AND_RR32) ? IR_VAND_128 :
+                                              (op == IR_OR_RR32)  ? IR_VOR_128  : IR_VXOR_128;
+                                if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_LOAD && R.ek == EK_I32) {
+                                    sgpr[r1] = {SK_BIN, 2u, L.r1, EK_I32, R.r1, vop, 0};
+                                } else if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_INV) {
+                                    if (op == IR_ADD_RR32)
+                                        sgpr[r1] = {SK_RED_ADD, 2u, R.r1, EK_I32, L.r1, IR_VADD_I32, 0};
+                                    else
+                                        sgpr[r1] = {SK_BIN_SCALAR, 2u, L.r1, EK_I32, R.r1, vop, 0};
+                                } else if (L.kind == SK_LOAD && L.ek == EK_I32 && R.kind == SK_CONST) {
+                                    sgpr[r1] = {SK_BIN_CONST, 2u, L.r1, EK_I32, 0, vop, R.cval};
+                                } else if (comm && R.kind == SK_LOAD && R.ek == EK_I32 && L.kind == SK_INV) {
+                                    if (op == IR_ADD_RR32)
+                                        sgpr[r1] = {SK_RED_ADD, 2u, L.r1, EK_I32, R.r1, IR_VADD_I32, 0};
+                                    else
+                                        sgpr[r1] = {SK_BIN_SCALAR, 2u, R.r1, EK_I32, L.r1, vop, 0};
+                                } else if (comm && R.kind == SK_LOAD && R.ek == EK_I32 && L.kind == SK_CONST) {
+                                    sgpr[r1] = {SK_BIN_CONST, 2u, R.r1, EK_I32, 0, vop, L.cval};
+                                } else {
+                                    sym_ok = false;
+                                }
                             } else {
                                 sym_ok = false;
                             }
@@ -774,7 +851,7 @@ __device__ void opt_o3_single_func(
                             uint8_t vop = (op == IR_ADDSS) ? IR_VADD_F32 : (op == IR_SUBSS) ? IR_VSUB_F32 : IR_VMUL_F32;
                             SymVal L = sxmm[r1], R = sxmm[r2];
                             if (L.kind == SK_LOAD && L.ek == EK_F32 && R.kind == SK_LOAD && R.ek == EK_F32)
-                                sxmm[r1] = {SK_BIN, 2u, L.r1, EK_F32, R.r1, vop};
+                                sxmm[r1] = {SK_BIN, 2u, L.r1, EK_F32, R.r1, vop, 0};
                             else sym_ok = false;
                             break;
                         }
@@ -782,7 +859,7 @@ __device__ void opt_o3_single_func(
                             uint8_t vop = (op == IR_ADDSD) ? IR_VADD_F64 : (op == IR_SUBSD) ? IR_VSUB_F64 : IR_VMUL_F64;
                             SymVal L = sxmm[r1], R = sxmm[r2];
                             if (L.kind == SK_LOAD && L.ek == EK_F64 && R.kind == SK_LOAD && R.ek == EK_F64)
-                                sxmm[r1] = {SK_BIN, 3u, L.r1, EK_F64, R.r1, vop};
+                                sxmm[r1] = {SK_BIN, 3u, L.r1, EK_F64, R.r1, vop, 0};
                             else sym_ok = false;
                             break;
                         }
@@ -792,18 +869,24 @@ __device__ void opt_o3_single_func(
                     }
                 }
 
-                // Case A: Elementwise vector store (`dst[i] = a[i] OP b[i]` or `a[i] OP scalar`)
-                // Note: if `st_val.kind == SK_RED_ADD` was stored into memory, it's actually `a[i] + scalar`!
+                // Case A: Elementwise vector store (`dst[i] = a[i] OP b[i]`, `a[i] OP scalar/const`, `memcpy`, `memset`)
                 if (sym_ok && gsp == 0 && fsp == 0 && store_cnt == 1 && prom_written_mask == 0u) {
-                    uint8_t lhs_b = st_val.r1, rhs_b = st_val.r2;
-                    bool rhs_scalar = (st_val.kind == SK_BIN_SCALAR);
-                    uint8_t vop = st_val.vop;
-                    uint32_t vf = (st_ek == EK_F64) ? 2u : 4u;
-                    bool regs_ok = (st_dst_base != RAX && st_dst_base != RCX && st_dst_base != R11 &&
-                                    lhs_b != RAX && lhs_b != RCX && lhs_b != R11 &&
-                                    rhs_b != RAX && rhs_b != RCX && rhs_b != R11);
+                    bool is_fill   = (st_val.kind == SK_INV || st_val.kind == SK_CONST || st_val.kind == SK_STACK_INV);
+                    bool is_copy   = (st_val.kind == SK_LOAD);
+                    bool is_bin2   = (st_val.kind == SK_BIN);
+                    bool is_bins   = (st_val.kind == SK_BIN_SCALAR);
+                    bool is_binc   = (st_val.kind == SK_BIN_CONST);
+                    bool is_binstk = (st_val.kind == SK_BIN_STACK);
+                    uint8_t lhs_b  = st_val.r1;
+                    uint8_t rhs_b  = st_val.r2;
+                    uint8_t vop    = st_val.vop;
+                    uint32_t vf    = (st_ek == EK_I8) ? 16u : (st_ek == EK_F64) ? 2u : 4u;
+                    bool regs_ok   = (st_dst_base != RAX && st_dst_base != RCX && st_dst_base != R11);
+                    if (!is_fill) regs_ok = regs_ok && (lhs_b != RAX && lhs_b != RCX && lhs_b != R11);
+                    if (st_val.kind == SK_INV) regs_ok = regs_ok && (lhs_b != RAX && lhs_b != RCX && lhs_b != R11);
+                    if (is_bin2 || is_bins) regs_ok = regs_ok && (rhs_b != RAX && rhs_b != RCX && rhs_b != R11);
                     if (regs_ok) {
-                        uint32_t extra = 64u;
+                        uint32_t extra = 72u;
                         uint32_t new_n = n + extra;
                         uint32_t new_off = atomicAdd(d_ir_bump, new_n);
                         if (new_off + new_n <= ir_arena_cap) {
@@ -831,34 +914,51 @@ __device__ void opt_o3_single_func(
                             j_to_scalar[nj_sc++] = w;
                             nops[w++] = {IR_JCC, CC_L, 0, 0, 0, 0};
 
-                            // Runtime alias check: R11 = remaining_bytes = (n - i) << shift
-                            nops[w++] = {IR_SHL_I64, R11, st_shift, 0, 0, 0};
-                            auto emit_alias_check = [&](uint8_t src_b) {
-                                if (src_b == st_dst_base) return; // in-place (dst == src) is 100% safe!
-                                // If dst != src && ((uint64_t)(dst - src) < R11 || (uint64_t)(src - dst) < R11) -> L_scalar
-                                nops[w++] = {IR_MOV_RR64, RAX, st_dst_base, 0, 0, 0};
-                                nops[w++] = {IR_SUB_RR64, RAX, src_b, 0, 0, 0};
-                                nops[w++] = {IR_CMP_RI64, RAX, 0, 0, 0, 0ULL};
-                                uint32_t j_eq = w;
-                                nops[w++] = {IR_JCC, CC_E, 0, 0, 0, 0}; // equal pointers -> safe!
-                                nops[w++] = {IR_CMP_RR64, RAX, R11, 0, 0, 0};
-                                j_to_scalar[nj_sc++] = w;
-                                nops[w++] = {IR_JCC, CC_B, 0, 0, 0, 0}; // unsigned < rem_bytes -> overlap!
-                                nops[w++] = {IR_MOV_RR64, RCX, src_b, 0, 0, 0};
-                                nops[w++] = {IR_SUB_RR64, RCX, st_dst_base, 0, 0, 0};
-                                nops[w++] = {IR_CMP_RR64, RCX, R11, 0, 0, 0};
-                                j_to_scalar[nj_sc++] = w;
-                                nops[w++] = {IR_JCC, CC_B, 0, 0, 0, 0}; // unsigned < rem_bytes -> overlap!
-                                nops[j_eq].imm = (uint64_t)w;
-                            };
-                            emit_alias_check(lhs_b);
-                            if (!rhs_scalar && rhs_b != lhs_b) emit_alias_check(rhs_b);
-
-                            if (rhs_scalar) {
-                                nops[w++] = {IR_VDUP32, 2u, rhs_b, 0, 0, 0};
+                            // Runtime alias check (skipped for pure fill/memset with no source ptrs!)
+                            if (!is_fill) {
+                                if (st_shift > 0u) nops[w++] = {IR_SHL_I64, R11, st_shift, 0, 0, 0};
+                                auto emit_alias_check = [&](uint8_t src_b) {
+                                    if (src_b == st_dst_base) return; // in-place (dst == src) is 100% safe!
+                                    nops[w++] = {IR_MOV_RR64, RAX, st_dst_base, 0, 0, 0};
+                                    nops[w++] = {IR_SUB_RR64, RAX, src_b, 0, 0, 0};
+                                    nops[w++] = {IR_CMP_RI64, RAX, 0, 0, 0, 0ULL};
+                                    uint32_t j_eq = w;
+                                    nops[w++] = {IR_JCC, CC_E, 0, 0, 0, 0};
+                                    nops[w++] = {IR_CMP_RR64, RAX, R11, 0, 0, 0};
+                                    j_to_scalar[nj_sc++] = w;
+                                    nops[w++] = {IR_JCC, CC_B, 0, 0, 0, 0};
+                                    nops[w++] = {IR_MOV_RR64, RCX, src_b, 0, 0, 0};
+                                    nops[w++] = {IR_SUB_RR64, RCX, st_dst_base, 0, 0, 0};
+                                    nops[w++] = {IR_CMP_RR64, RCX, R11, 0, 0, 0};
+                                    j_to_scalar[nj_sc++] = w;
+                                    nops[w++] = {IR_JCC, CC_B, 0, 0, 0, 0};
+                                    nops[j_eq].imm = (uint64_t)w;
+                                };
+                                emit_alias_check(lhs_b);
+                                if (is_bin2 && rhs_b != lhs_b) emit_alias_check(rhs_b);
                             }
 
-                            // Vectorized 128-bit SIMD loop (VF = 4 for i32/f32, 2 for f64)
+                            uint8_t dup_op = (st_ek == EK_I8) ? IR_VDUP8 : IR_VDUP32;
+                            if (st_val.kind == SK_INV) {
+                                nops[w++] = {dup_op, 2u, lhs_b, 0, 0, 0};
+                            } else if (st_val.kind == SK_CONST) {
+                                if (st_val.cval == 0u) {
+                                    nops[w++] = {IR_VZERO, 2u, 0, 0, 0, 0};
+                                } else {
+                                    nops[w++] = {IR_MOV_RI32, RAX, 0, 0, 0, (uint64_t)st_val.cval};
+                                    nops[w++] = {dup_op, 2u, RAX, 0, 0, 0};
+                                }
+                            } else if (st_val.kind == SK_STACK_INV || is_binstk) {
+                                nops[w++] = {IR_MOVZX_RM8, RAX, RBP, 0, 0, (uint64_t)(int64_t)(int32_t)st_val.cval};
+                                nops[w++] = {dup_op, 2u, RAX, 0, 0, 0};
+                            } else if (is_bins) {
+                                nops[w++] = {dup_op, 2u, rhs_b, 0, 0, 0};
+                            } else if (is_binc) {
+                                nops[w++] = {IR_MOV_RI32, RAX, 0, 0, 0, (uint64_t)st_val.cval};
+                                nops[w++] = {dup_op, 2u, RAX, 0, 0, 0};
+                            }
+
+                            // Vectorized 128-bit SIMD loop (VF = 16 for i8, 4 for i32/f32, 2 for f64)
                             uint32_t l_vec = w;
                             nops[w++] = {IR_MOVSXD_RR, R11, p_n, 1u, 0, 0};
                             nops[w++] = {IR_MOVSXD_RR, RAX, p_i, 0, 0, 0};
@@ -866,21 +966,34 @@ __device__ void opt_o3_single_func(
                             nops[w++] = {IR_CMP_RI64, R11, 0, 0, 0, (uint64_t)vf};
                             j_to_scalar[nj_sc++] = w;
                             nops[w++] = {IR_JCC, CC_L, 0, 0, 0, 0};
-                            nops[w++] = {IR_SHL_I64, RAX, st_shift, 0, 0, 0};
-                            nops[w++] = {IR_MOV_RR64, RCX, lhs_b, 0, 0, 0};
-                            nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
-                            nops[w++] = {IR_VLD128, 0u, RCX, 0, 0, 0};
-                            if (!rhs_scalar) {
-                                nops[w++] = {IR_MOV_RR64, R11, rhs_b, 0, 0, 0};
-                                nops[w++] = {IR_ADD_RR64, R11, RAX, 0, 0, 0};
-                                nops[w++] = {IR_VLD128, 1u, R11, 0, 0, 0};
-                                nops[w++] = {vop, 0u, 1u, 0, 0, 0};
+                            if (st_shift > 0u) nops[w++] = {IR_SHL_I64, RAX, st_shift, 0, 0, 0};
+                            if (is_fill) {
+                                nops[w++] = {IR_MOV_RR64, RCX, st_dst_base, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VST128, RCX, 2u, 0, 0, 0};
+                            } else if (is_copy) {
+                                nops[w++] = {IR_MOV_RR64, RCX, lhs_b, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VLD128, 0u, RCX, 0, 0, 0};
+                                nops[w++] = {IR_MOV_RR64, RCX, st_dst_base, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VST128, RCX, 0u, 0, 0, 0};
                             } else {
-                                nops[w++] = {vop, 0u, 2u, 0, 0, 0};
+                                nops[w++] = {IR_MOV_RR64, RCX, lhs_b, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VLD128, 0u, RCX, 0, 0, 0};
+                                if (is_bin2) {
+                                    nops[w++] = {IR_MOV_RR64, R11, rhs_b, 0, 0, 0};
+                                    nops[w++] = {IR_ADD_RR64, R11, RAX, 0, 0, 0};
+                                    nops[w++] = {IR_VLD128, 1u, R11, 0, 0, 0};
+                                    nops[w++] = {vop, 0u, 1u, 0, 0, 0};
+                                } else {
+                                    nops[w++] = {vop, 0u, 2u, 0, 0, 0};
+                                }
+                                nops[w++] = {IR_MOV_RR64, RCX, st_dst_base, 0, 0, 0};
+                                nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
+                                nops[w++] = {IR_VST128, RCX, 0u, 0, 0, 0};
                             }
-                            nops[w++] = {IR_MOV_RR64, RCX, st_dst_base, 0, 0, 0};
-                            nops[w++] = {IR_ADD_RR64, RCX, RAX, 0, 0, 0};
-                            nops[w++] = {IR_VST128, RCX, 0u, 0, 0, 0};
                             nops[w++] = {IR_ADD_RI32, p_i, 0, 0, 0, (uint64_t)vf};
                             uint32_t vec_jmp_idx = w;
                             nops[w++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)l_vec};
@@ -1053,8 +1166,6 @@ __device__ void opt_o3_single_func(
                         nops[k].imm = (uint64_t)old_to_new[old_t];
                     }
                 }
-                (void)unroll_exit;
-
                 fm.ir_off = new_off;
                 fm.ir_len = w;
             }
@@ -1234,10 +1345,11 @@ __device__ void opt_o3_single_func(
                     case IR_VST128:
                         s.r_gpr = b1; s.r_xmm = (uint16_t)(1u << (o.r2 & 7u));
                         s.mem_kind = 2; s.mem_base = o.r1 & 15u; s.mem_size = 16; s.latency = 1; break;
-                    case IR_VDUP32:
+                    case IR_VDUP8: case IR_VDUP32:
                         s.r_gpr = b2; s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 2; break;
                     case IR_VZERO:
                         s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 1; break;
+                    case IR_VADD_I8: case IR_VSUB_I8:
                     case IR_VADD_I32: case IR_VSUB_I32: case IR_VAND_128: case IR_VOR_128: case IR_VXOR_128:
                         s.r_xmm = (uint16_t)((1u << (o.r1 & 7u)) | (1u << (o.r2 & 7u)));
                         s.w_xmm = (uint16_t)(1u << (o.r1 & 7u)); s.latency = 2; break;

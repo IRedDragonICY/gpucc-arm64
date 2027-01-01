@@ -47,11 +47,23 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
 
         case IR_LEAVE:
             if (fm.used_callee_mask) {
-                int slot = 0;
+                uint8_t cregs[5];
+                int32_t coffs[5];
+                int cnt = 0;
                 for (int r = 0; r < 5; r++) {
                     if (fm.used_callee_mask & (1u << r)) {
-                        a.ldr64(CALLEE_A64[r], A64_FP, fm.callee_save_base - slot * 8);
-                        slot++;
+                        cregs[cnt] = CALLEE_A64[r];
+                        coffs[cnt] = fm.callee_save_base - cnt * 8;
+                        cnt++;
+                    }
+                }
+                for (int k = 0; k < cnt; ) {
+                    if (k + 1 < cnt && (coffs[k + 1] & 7) == 0 && coffs[k + 1] >= -512 && coffs[k + 1] <= 504) {
+                        a.ldp64(cregs[k + 1], cregs[k], A64_FP, coffs[k + 1]);
+                        k += 2;
+                    } else {
+                        a.ldr64(cregs[k], A64_FP, coffs[k]);
+                        k++;
                     }
                 }
             }
@@ -65,11 +77,23 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
                 a.add_any_imm(true, A64_SP, A64_SP, -(int32_t)fsz);
             }
             if (fm.used_callee_mask) {
-                int slot = 0;
+                uint8_t cregs[5];
+                int32_t coffs[5];
+                int cnt = 0;
                 for (int r = 0; r < 5; r++) {
                     if (fm.used_callee_mask & (1u << r)) {
-                        a.str64(CALLEE_A64[r], A64_FP, fm.callee_save_base - slot * 8);
-                        slot++;
+                        cregs[cnt] = CALLEE_A64[r];
+                        coffs[cnt] = fm.callee_save_base - cnt * 8;
+                        cnt++;
+                    }
+                }
+                for (int k = 0; k < cnt; ) {
+                    if (k + 1 < cnt && (coffs[k + 1] & 7) == 0 && coffs[k + 1] >= -512 && coffs[k + 1] <= 504) {
+                        a.stp64(cregs[k + 1], cregs[k], A64_FP, coffs[k + 1]);
+                        k += 2;
+                    } else {
+                        a.str64(cregs[k], A64_FP, coffs[k]);
+                        k++;
                     }
                 }
             }
@@ -442,6 +466,9 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
         case IR_VST128:   a.str_q(16u + (o.r2 & 7u), d, disp); break;
         case IR_VDUP32:   a.dup_v4s(16u + (o.r1 & 7u), s); break;
         case IR_VZERO:    { uint8_t v = 16u + (o.r1 & 7u); a.eor_v16b(v, v, v); break; }
+        case IR_VDUP8:    a.dup_v16b(16u + (o.r1 & 7u), s); break;
+        case IR_VADD_I8:  { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.add_v16b(vd, vd, vs); break; }
+        case IR_VSUB_I8:  { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.sub_v16b(vd, vd, vs); break; }
         case IR_VADD_I32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.add_v4s(vd, vd, vs); break; }
         case IR_VSUB_I32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.sub_v4s(vd, vd, vs); break; }
         case IR_VMUL_I32: { uint8_t vd = 16u + (o.r1 & 7u), vs = 16u + (o.r2 & 7u); a.mul_v4s(vd, vd, vs); break; }
@@ -461,6 +488,47 @@ __device__ __forceinline__ void emit_one_ir_op_arm64(
             break;
         }
     }
+}
+
+__device__ __forceinline__ bool try_emit_pair_arm64(
+    uint32_t i, uint32_t c_e, const IrOp* ops, Arm64Asm& a)
+{
+    if (i + 1u >= c_e) return false;
+    const IrOp& o0 = ops[i];
+    const IrOp& o1 = ops[i + 1u];
+    if ((o1.flags & 1u) != 0u) return false; // o1 is a branch target
+    if ((o0.flags & 0x30u) != 0u || (o1.flags & 0x30u) != 0u) return false;
+    if (o0.op == IR_MOV_RM64 && o1.op == IR_MOV_RM64) {
+        uint8_t d0 = x64_to_a64_reg(o0.r1), s0 = x64_to_a64_reg(o0.r2);
+        uint8_t d1 = x64_to_a64_reg(o1.r1), s1 = x64_to_a64_reg(o1.r2);
+        int32_t disp0 = (int32_t)(int64_t)o0.imm;
+        int32_t disp1 = (int32_t)(int64_t)o1.imm;
+        if (s0 != s1 || d0 == d1 || d0 == s0 || d0 == A64_SP || d1 == A64_SP) return false;
+        if (s0 == A64_FP && (disp0 >= 16 || disp1 >= 16)) return false;
+        if (disp1 == disp0 + 8 && (disp0 & 7) == 0 && disp0 >= -512 && disp0 <= 504) {
+            a.ldp64(d0, d1, s0, disp0);
+            return true;
+        }
+        if (disp0 == disp1 + 8 && (disp1 & 7) == 0 && disp1 >= -512 && disp1 <= 504) {
+            a.ldp64(d1, d0, s0, disp1);
+            return true;
+        }
+    } else if (o0.op == IR_MOV_MR64 && o1.op == IR_MOV_MR64) {
+        uint8_t b0 = x64_to_a64_reg(o0.r1), v0 = x64_to_a64_reg(o0.r2);
+        uint8_t b1 = x64_to_a64_reg(o1.r1), v1 = x64_to_a64_reg(o1.r2);
+        int32_t disp0 = (int32_t)(int64_t)o0.imm;
+        int32_t disp1 = (int32_t)(int64_t)o1.imm;
+        if (b0 != b1 || v0 == A64_SP || v1 == A64_SP) return false;
+        if (disp1 == disp0 + 8 && (disp0 & 7) == 0 && disp0 >= -512 && disp0 <= 504) {
+            a.stp64(v0, v1, b0, disp0);
+            return true;
+        }
+        if (disp0 == disp1 + 8 && (disp1 & 7) == 0 && disp1 >= -512 && disp1 <= 504) {
+            a.stp64(v1, v0, b0, disp1);
+            return true;
+        }
+    }
+    return false;
 }
 
 __device__ inline void lower_arm64_warp(
@@ -497,9 +565,12 @@ __device__ inline void lower_arm64_warp(
         c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
     }
 
-    // Pass 1A: Zero-write exact sizing
+    // Pass 1A: Zero-write exact sizing (with LDP/STP pair fusion)
     Arm64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
-    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op_arm64(i, ops, n, fm, sizer);
+    for (uint32_t i = c_s; i < c_e; i++) {
+        if (try_emit_pair_arm64(i, c_e, ops, sizer)) { i++; continue; }
+        emit_one_ir_op_arm64(i, ops, n, fm, sizer);
+    }
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
 
@@ -526,10 +597,15 @@ __device__ inline void lower_arm64_warp(
         return;
     }
 
-    // Pass 1B: Parallel emit into disjoint slices
+    // Pass 1B: Parallel emit into disjoint slices (with LDP/STP pair fusion)
     Arm64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
     for (uint32_t i = c_s; i < c_e; i++) {
         ir_pos[i] = a.pos;
+        if (try_emit_pair_arm64(i, c_e, ops, a)) {
+            ir_pos[i + 1u] = a.pos;
+            i++;
+            continue;
+        }
         emit_one_ir_op_arm64(i, ops, n, fm, a);
     }
     __syncwarp();

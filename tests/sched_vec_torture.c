@@ -116,6 +116,61 @@ static void check_eq_i32(const char *name, int n, const int32_t *got, const int3
     }
 }
 
+__attribute__((noinline))
+void vadd_u8(uint8_t *dst, const uint8_t *a, const uint8_t *b, int n) {
+    for (int i = 0; i < n; i++) dst[i] = (uint8_t)(a[i] + b[i]);
+}
+
+__attribute__((noinline))
+void vsub_u8(uint8_t *dst, const uint8_t *a, const uint8_t *b, int n) {
+    for (int i = 0; i < n; i++) dst[i] = (uint8_t)(a[i] - b[i]);
+}
+
+__attribute__((noinline))
+void vxor_u8(uint8_t *dst, const uint8_t *a, const uint8_t *b, int n) {
+    for (int i = 0; i < n; i++) dst[i] = (uint8_t)(a[i] ^ b[i]);
+}
+
+__attribute__((noinline))
+void vxor_const_u8(uint8_t *dst, const uint8_t *src, int n) {
+    for (int i = 0; i < n; i++) dst[i] = (uint8_t)(src[i] ^ 0x5Au);
+}
+
+__attribute__((noinline))
+void vcopy_u8(uint8_t *dst, const uint8_t *src, int n) {
+    for (int i = 0; i < n; i++) dst[i] = src[i];
+}
+
+__attribute__((noinline))
+void vfill_u8(uint8_t *dst, uint8_t val, int n) {
+    for (int i = 0; i < n; i++) dst[i] = val;
+}
+
+__attribute__((noinline))
+void vzero_u8(uint8_t *dst, int n) {
+    for (int i = 0; i < n; i++) dst[i] = 0;
+}
+
+__attribute__((noinline))
+uint64_t pair_sum_copy_u64(uint64_t *dst, const uint64_t *src) {
+    uint64_t a0 = src[0], a1 = src[1], a2 = src[2], a3 = src[3];
+    dst[0] = a0 + 1ULL;
+    dst[1] = a1 + 2ULL;
+    dst[2] = a2 + 3ULL;
+    dst[3] = a3 + 4ULL;
+    return a0 ^ a1 ^ a2 ^ a3;
+}
+
+static void check_eq_u8(const char *name, int n, const uint8_t *got, const uint8_t *exp) {
+    for (int i = 0; i < n; i++) {
+        if (got[i] != exp[i]) {
+            printf("FAIL %s (n=%d) at i=%d: got=0x%02x exp=0x%02x\n", name, n, i, got[i], exp[i]);
+            failures++;
+            return;
+        }
+    }
+}
+
 static void check_eq_f32(const char *name, int n, const float *got, const float *exp) {
     for (int i = 0; i < n; i++) {
         uint32_t ug = 0, ue = 0;
@@ -289,6 +344,93 @@ int main(void) {
         printf("FAIL sched_stack_alias_trap got=%d exp=496\n", sa);
         failures++;
     }
+
+    // 5. 16-lane u8 NEON/SSE vectorization (add/sub/xor/xor_const/copy/fill/zero + alias + guard page)
+    uint8_t *ba = (uint8_t *)malloc(1024);
+    uint8_t *bb = (uint8_t *)malloc(1024);
+    uint8_t *bdst = (uint8_t *)malloc(1024);
+    uint8_t *bref = (uint8_t *)malloc(1024);
+    for (int i = 0; i < 1024; i++) {
+        ba[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        bb[i] = (uint8_t)((i * 53 + 211) & 0xFF);
+    }
+    for (int t = 0; t < num_ns; t++) {
+        int n = ns[t];
+        vadd_u8(bdst, ba, bb, n);
+        for (int i = 0; i < n; i++) bref[i] = (uint8_t)(ba[i] + bb[i]);
+        check_eq_u8("vadd_u8", n, bdst, bref);
+
+        vsub_u8(bdst, ba, bb, n);
+        for (int i = 0; i < n; i++) bref[i] = (uint8_t)(ba[i] - bb[i]);
+        check_eq_u8("vsub_u8", n, bdst, bref);
+
+        vxor_u8(bdst, ba, bb, n);
+        for (int i = 0; i < n; i++) bref[i] = (uint8_t)(ba[i] ^ bb[i]);
+        check_eq_u8("vxor_u8", n, bdst, bref);
+
+        vxor_const_u8(bdst, ba, n);
+        for (int i = 0; i < n; i++) bref[i] = (uint8_t)(ba[i] ^ 0x5Au);
+        check_eq_u8("vxor_const_u8", n, bdst, bref);
+
+        vcopy_u8(bdst, ba, n);
+        for (int i = 0; i < n; i++) bref[i] = ba[i];
+        check_eq_u8("vcopy_u8", n, bdst, bref);
+
+        vfill_u8(bdst, 0xA7u, n);
+        for (int i = 0; i < n; i++) bref[i] = 0xA7u;
+        check_eq_u8("vfill_u8", n, bdst, bref);
+
+        vzero_u8(bdst, n);
+        for (int i = 0; i < n; i++) bref[i] = 0u;
+        check_eq_u8("vzero_u8", n, bdst, bref);
+    }
+    // u8 overlapping memmove-style alias trap (dst = buf + 1, src = buf -> must fall back to scalar!)
+    {
+        uint8_t og[96], orf[96];
+        for (int i = 0; i < 96; i++) og[i] = orf[i] = (uint8_t)(i * 19 + 5);
+        vcopy_u8(og + 5, og + 4, 73);
+        for (int i = 0; i < 73; i++) orf[5 + i] = orf[4 + i];
+        check_eq_u8("alias_overlap_copy_u8", 96, og, orf);
+
+        for (int i = 0; i < 96; i++) og[i] = orf[i] = (uint8_t)(i * 23 + 9);
+        vadd_u8(og + 7, og + 4, bb, 73);
+        for (int i = 0; i < 73; i++) orf[7 + i] = (uint8_t)(orf[4 + i] + bb[i]);
+        check_eq_u8("alias_overlap_add_u8", 96, og, orf);
+    }
+    // u8 page-boundary PROT_NONE guard-page test
+    if (pgsz > 0) {
+        uint8_t *ma = (uint8_t *)mmap(NULL, (size_t)pgsz * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *md = (uint8_t *)mmap(NULL, (size_t)pgsz * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ma != MAP_FAILED && md != MAP_FAILED) {
+            mprotect(ma + pgsz, (size_t)pgsz, PROT_NONE);
+            mprotect(md + pgsz, (size_t)pgsz, PROT_NONE);
+            static const int bns[] = {1, 7, 15, 16, 17, 31, 32, 33, 63};
+            for (int k = 0; k < 9; k++) {
+                int n = bns[k];
+                uint8_t *ga = ma + pgsz - n;
+                uint8_t *gd = md + pgsz - n;
+                for (int i = 0; i < n; i++) ga[i] = (uint8_t)(i * 11 + 3);
+                vxor_const_u8(gd, ga, n);
+                for (int i = 0; i < n; i++) {
+                    if (gd[i] != (uint8_t)(ga[i] ^ 0x5Au)) { printf("FAIL guard_u8 n=%d i=%d\n", n, i); failures++; break; }
+                }
+            }
+            munmap(ma, (size_t)pgsz * 2);
+            munmap(md, (size_t)pgsz * 2);
+        }
+    }
+    // 6. AArch64 LDP/STP pair fusion verification
+    {
+        uint64_t ps[4] = {0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL, 0x0F1E2D3C4B5A6978ULL, 0x8796A5B4C3D2E1F0ULL};
+        uint64_t pd[4] = {0, 0, 0, 0};
+        uint64_t pr = pair_sum_copy_u64(pd, ps);
+        uint64_t er = ps[0] ^ ps[1] ^ ps[2] ^ ps[3];
+        if (pr != er || pd[0] != ps[0] + 1ULL || pd[1] != ps[1] + 2ULL || pd[2] != ps[2] + 3ULL || pd[3] != ps[3] + 4ULL) {
+            printf("FAIL pair_sum_copy_u64\n");
+            failures++;
+        }
+    }
+    free(ba); free(bb); free(bdst); free(bref);
 
     free(a); free(b); free(dst); free(ref);
     free(fa); free(fb); free(fdst); free(fref);
