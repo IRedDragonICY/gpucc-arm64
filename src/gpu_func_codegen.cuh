@@ -7597,20 +7597,81 @@ struct FuncCompilerT {
         if (switch_depth > 0) {
             SwitchFrame sf = sc->switches[--switch_depth];
             a.mov_rm64(RAX, RBP, sf.expr_slot);
-            for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
-                const SwitchCaseRec& cr = sc->cases[i];
-                if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
-                    a.cmp_ri64(RAX, (int32_t)cr.val);
-                } else {
-                    a.mov_ri64(RCX, (uint64_t)cr.val);
-                    a.cmp_rr64(RAX, RCX);
+            uint32_t nc = sf.case_count;
+            if (nc >= 6u && nc <= 512u) {
+                // O(log N) balanced binary-search switch dispatch (signed 64-bit total order == exact 64-bit bit-pattern order!)
+                SwitchCaseRec* ca = sc->cases + sf.case_start;
+                for (uint32_t gap = nc >> 1; gap > 0u; gap >>= 1) {
+                    for (uint32_t i = gap; i < nc; i++) {
+                        SwitchCaseRec tmp = ca[i];
+                        uint32_t j = i;
+                        while (j >= gap && ca[j - gap].val > tmp.val) {
+                            ca[j] = ca[j - gap];
+                            j -= gap;
+                        }
+                        ca[j] = tmp;
+                    }
                 }
-                uint32_t jm = a.jcc_rel32(CC_E);
-                a.patch_branch(jm, cr.target_pos);
-            }
-            if (sf.default_pos >= 0) {
-                uint32_t jd = a.jmp_rel32();
-                a.patch_branch(jd, (uint32_t)sf.default_pos);
+                struct SwBstNode { uint32_t lo, hi, patch_pos; };
+                SwBstNode stk[32];
+                int sp = 0;
+                stk[sp++] = {0u, nc - 1u, UINT32_MAX};
+                while (sp > 0) {
+                    SwBstNode nd = stk[--sp];
+                    if (nd.patch_pos != UINT32_MAX) a.patch_branch(nd.patch_pos, a.pos);
+                    if (nd.hi - nd.lo <= 3u) {
+                        for (uint32_t k = nd.lo; k <= nd.hi; k++) {
+                            const SwitchCaseRec& cr = ca[k];
+                            if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
+                                a.cmp_ri64(RAX, (int32_t)cr.val);
+                            } else {
+                                a.mov_ri64(RCX, (uint64_t)cr.val);
+                                a.cmp_rr64(RAX, RCX);
+                            }
+                            uint32_t jm = a.jcc_rel32(CC_E);
+                            a.patch_branch(jm, cr.target_pos);
+                        }
+                        if (sf.default_pos >= 0) {
+                            uint32_t jd = a.jmp_rel32();
+                            a.patch_branch(jd, (uint32_t)sf.default_pos);
+                        } else if (sp > 0) {
+                            uint32_t je = a.jmp_rel32();
+                            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = je;
+                        }
+                    } else {
+                        uint32_t mid = nd.lo + ((nd.hi - nd.lo) >> 1);
+                        const SwitchCaseRec& cr = ca[mid];
+                        if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
+                            a.cmp_ri64(RAX, (int32_t)cr.val);
+                        } else {
+                            a.mov_ri64(RCX, (uint64_t)cr.val);
+                            a.cmp_rr64(RAX, RCX);
+                        }
+                        uint32_t jm = a.jcc_rel32(CC_E);
+                        a.patch_branch(jm, cr.target_pos);
+                        uint32_t j_gt = a.jcc_rel32(CC_G);
+                        if (sp + 2 <= 32) {
+                            stk[sp++] = {mid + 1u, nd.hi, j_gt};
+                            stk[sp++] = {nd.lo, mid - 1u, UINT32_MAX};
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = sf.case_start; i < sf.case_start + nc; i++) {
+                    const SwitchCaseRec& cr = sc->cases[i];
+                    if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
+                        a.cmp_ri64(RAX, (int32_t)cr.val);
+                    } else {
+                        a.mov_ri64(RCX, (uint64_t)cr.val);
+                        a.cmp_rr64(RAX, RCX);
+                    }
+                    uint32_t jm = a.jcc_rel32(CC_E);
+                    a.patch_branch(jm, cr.target_pos);
+                }
+                if (sf.default_pos >= 0) {
+                    uint32_t jd = a.jmp_rel32();
+                    a.patch_branch(jd, (uint32_t)sf.default_pos);
+                }
             }
             num_cases = sf.case_start;
         }

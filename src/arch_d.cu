@@ -3446,9 +3446,13 @@ __global__ void k_par_stitch(
     __shared__ int32_t  s_max_frame;
     __shared__ uint32_t s_final_ir_off;
     __shared__ int32_t  s_final_default_pos;
+    __shared__ uint32_t s_sw_ncases;
+    __shared__ int64_t  s_sw_val[512];
+    __shared__ uint32_t s_sw_tgt[512];
 
     if (tid == 0) {
         s_ok = 0u;
+        s_sw_ncases = 0u;
         if (!pd.skel_ok) {
             // Skeleton never hit split point (e.g. constant switch or dead branch):
             // If skeleton compiled cleanly, d_meta[jid] already holds the complete valid IR!
@@ -3480,6 +3484,11 @@ __global__ void k_par_stitch(
                     for (uint32_t i = 0; i < cr.num_cases; i++) {
                         int64_t v = cr.cases[i].val;
                         disp_ops += (v >= -2147483648LL && v <= 2147483647LL) ? 2u : 3u;
+                        if (s_sw_ncases < 512u) {
+                            s_sw_val[s_sw_ncases] = v;
+                            s_sw_tgt[s_sw_ncases] = cur_pos + cr.cases[i].target_pos;
+                        }
+                        s_sw_ncases++;
                     }
                 }
                 cur_pos += cr.ir_len;
@@ -3492,7 +3501,9 @@ __global__ void k_par_stitch(
                 if (pd.mode == PAR_SWITCH) {
                     s_j_after_body = after_chunks;
                     s_disp_pos     = after_chunks + 1u;
-                    uint32_t total_disp = 1u + disp_ops + (def_pos >= 0 ? 1u : 0u);
+                    uint32_t total_disp = (s_sw_ncases >= 6u && s_sw_ncases <= 512u)
+                        ? (1u + disp_ops + s_sw_ncases + 4u)
+                        : (1u + disp_ops + (def_pos >= 0 ? 1u : 0u));
                     s_suffix_base  = s_disp_pos + total_disp;
                 } else {
                     s_j_after_body = UINT32_MAX;
@@ -3571,29 +3582,86 @@ __global__ void k_par_stitch(
         uint32_t aligned_fr = ((uint32_t)s_max_frame + 15u) & ~15u;
         dst[pd.frame_imm_at].imm = aligned_fr;
 
-        // Emit switch dispatch chain (if PAR_SWITCH)
+        // Emit switch dispatch (O(log N) balanced BST for 6..512 cases, linear otherwise)
         if (pd.mode == PAR_SWITCH) {
             dst[s_j_after_body] = {IR_JMP, 0, 0, 0, 0, s_suffix_base};
             dst[pd.sw_j_disp].imm = s_disp_pos;
             uint32_t wp = s_disp_pos;
             dst[wp++] = {IR_MOV_RM64, RAX, RBP, 0, 0, (uint64_t)(int64_t)pd.sw_expr_slot};
-            for (uint32_t c = 0; c < pd.num_chunks; c++) {
-                const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-                uint32_t cbase = s_chunk_base[c];
-                for (uint32_t i = 0; i < cr.num_cases; i++) {
-                    int64_t val = cr.cases[i].val;
-                    uint32_t tgt = cbase + cr.cases[i].target_pos;
-                    if (val >= -2147483648LL && val <= 2147483647LL) {
-                        dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
-                    } else {
-                        dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
-                        dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
+            uint32_t nc = s_sw_ncases;
+            if (nc >= 6u && nc <= 512u) {
+                for (uint32_t gap = nc >> 1; gap > 0u; gap >>= 1) {
+                    for (uint32_t i = gap; i < nc; i++) {
+                        int64_t tv = s_sw_val[i];
+                        uint32_t tt = s_sw_tgt[i];
+                        uint32_t j = i;
+                        while (j >= gap && s_sw_val[j - gap] > tv) {
+                            s_sw_val[j] = s_sw_val[j - gap];
+                            s_sw_tgt[j] = s_sw_tgt[j - gap];
+                            j -= gap;
+                        }
+                        s_sw_val[j] = tv;
+                        s_sw_tgt[j] = tt;
                     }
-                    dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, tgt};
                 }
-            }
-            if (s_final_default_pos >= 0) {
-                dst[wp++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)(uint32_t)s_final_default_pos};
+                uint32_t fallback_tgt = (s_final_default_pos >= 0) ? (uint32_t)s_final_default_pos : s_suffix_base;
+                struct SwBstNode { uint32_t lo, hi, patch_pos; };
+                SwBstNode stk[32];
+                int sp = 0;
+                stk[sp++] = {0u, nc - 1u, UINT32_MAX};
+                while (sp > 0) {
+                    SwBstNode nd = stk[--sp];
+                    if (nd.patch_pos != UINT32_MAX) dst[nd.patch_pos].imm = wp;
+                    if (nd.hi - nd.lo <= 3u) {
+                        for (uint32_t k = nd.lo; k <= nd.hi; k++) {
+                            int64_t val = s_sw_val[k];
+                            if (val >= -2147483648LL && val <= 2147483647LL) {
+                                dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
+                            } else {
+                                dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
+                                dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
+                            }
+                            dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, s_sw_tgt[k]};
+                        }
+                        dst[wp++] = {IR_JMP, 0, 0, 0, 0, fallback_tgt};
+                    } else {
+                        uint32_t mid = nd.lo + ((nd.hi - nd.lo) >> 1);
+                        int64_t val = s_sw_val[mid];
+                        if (val >= -2147483648LL && val <= 2147483647LL) {
+                            dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
+                        } else {
+                            dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
+                            dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
+                        }
+                        dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, s_sw_tgt[mid]};
+                        uint32_t j_gt = wp++;
+                        dst[j_gt] = {IR_JCC, CC_G, 0, 0, 0, 0};
+                        if (sp + 2 <= 32) {
+                            stk[sp++] = {mid + 1u, nd.hi, j_gt};
+                            stk[sp++] = {nd.lo, mid - 1u, UINT32_MAX};
+                        }
+                    }
+                }
+                while (wp < s_suffix_base) dst[wp++] = {IR_NOP, 0, 0, 0, 0, 0};
+            } else {
+                for (uint32_t c = 0; c < pd.num_chunks; c++) {
+                    const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
+                    uint32_t cbase = s_chunk_base[c];
+                    for (uint32_t i = 0; i < cr.num_cases; i++) {
+                        int64_t val = cr.cases[i].val;
+                        uint32_t tgt = cbase + cr.cases[i].target_pos;
+                        if (val >= -2147483648LL && val <= 2147483647LL) {
+                            dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
+                        } else {
+                            dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
+                            dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
+                        }
+                        dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, tgt};
+                    }
+                }
+                if (s_final_default_pos >= 0) {
+                    dst[wp++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)(uint32_t)s_final_default_pos};
+                }
             }
         }
 
