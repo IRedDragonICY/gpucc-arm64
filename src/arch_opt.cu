@@ -2625,7 +2625,7 @@ __global__ void k_arch_d_cleanup_ir(
                     ops[2].imm = (ops[2].imm + 15ULL) & ~15ULL;
                 }
             }
-            for (uint32_t i = 0u; i < n; i++) ops[i].flags &= 0x31u;
+            for (uint32_t i = 0u; i < n; i++) ops[i].flags &= 0x35u;
         }
     }
 
@@ -4378,85 +4378,155 @@ __global__ void k_arch_d_cleanup_ir(
         }
     }
 
-    // Wave 10D: Final-stage lowering of remaining long-span/cross-call balanced IR_PUSH/IR_POP pairs
-    // to unique 8-byte [RBP, -slot] slots (score == 2, so never steals A64ExtRegs from hot vars!).
-    // Unlocks SP==FP-fsz invariance (sp_fsz) on AArch64, eliminating `sub x17, x29, #imm`!
+    // Wave 11B: Final-stage lowering of remaining balanced IR_PUSH/IR_POP pairs
+    // to unique 8-byte [RBP, -slot] slots (SESE multi-pred + nested + all-or-nothing gate
+    // when cur_fsz >= 256 so SP==FP-fsz invariance unlocks cleanly with ZERO sub17 regressions!)
     if (lower_push_pop) {
         uint32_t cur_fsz = (uint32_t)((ops[2].imm + 15ULL) & ~15ULL);
-        uint32_t next_slot = cur_fsz;
-        bool grew_frame = false;
+        bool has_other_rsp_write = false;
+        uint32_t total_pushes = 0u, total_pops = 0u;
         for (uint32_t i = 3u; i < n; i++) {
-            if (ops[i].op != IR_PUSH) continue;
-            uint8_t src = ops[i].r1 & 15u;
-            if (src == RSP || src == RBP) continue;
-            int32_t depth = 1;
-            int32_t pop_j = -1;
-            uint32_t max_br = 0u;
-            bool ok = true;
-            bool in_align_wrap = false;
-            uint32_t lim = (i + 512u < n) ? (i + 512u) : n;
-            for (uint32_t j = i + 1u; j < lim; j++) {
-                uint8_t jop = ops[j].op;
-                if (is_tgt(j) && j > max_br) { ok = false; break; }
-                if (jop == IR_NOP) continue;
-                if (jop == IR_PUSH) { depth++; continue; }
-                if (jop == IR_POP) {
-                    depth--;
-                    if (depth == 0) { pop_j = (int32_t)j; break; }
-                    continue;
-                }
-                if (jop == IR_RET || jop == IR_LEAVE || jop == IR_UD2 ||
-                    jop == IR_INLINE_ASM || jop == IR_RAW_BYTES || jop == IR_CLABEL ||
-                    is_sw_jt_op(jop) || (ops[j].flags & 0x30u) != 0u) {
-                    ok = false; break;
-                }
-                if (jop == IR_JMP || jop == IR_JCC) {
-                    if (in_align_wrap) { ok = false; break; }
-                    uint32_t bt = (uint32_t)ops[j].imm;
-                    if (bt <= j || bt >= lim) { ok = false; break; }
-                    if (bt > max_br) max_br = bt;
-                    continue;
-                }
-                if (!in_align_wrap && j + 3u < lim &&
-                    ops[j].op == IR_MOV_RR64 && (ops[j].r1 & 15u) == R11 && (ops[j].r2 & 15u) == RSP &&
-                    ops[j + 1u].op == IR_SUB_RI64 && (ops[j + 1u].r1 & 15u) == RSP && ops[j + 1u].imm == 16ULL &&
-                    ops[j + 2u].op == IR_AND_RI64 && (ops[j + 2u].r1 & 15u) == RSP && ops[j + 2u].imm == 0xFFFFFFFFFFFFFFF0ULL &&
-                    ops[j + 3u].op == IR_MOV_MR64 && (ops[j + 3u].r1 & 15u) == RSP && (ops[j + 3u].r2 & 15u) == R11 && ops[j + 3u].imm == 0ULL) {
-                    in_align_wrap = true;
-                    j += 3u;
-                    continue;
-                }
-                if (in_align_wrap && jop == IR_MOV_RM64 &&
-                    (ops[j].r1 & 15u) == RSP && (ops[j].r2 & 15u) == RSP && ops[j].imm == 0ULL) {
-                    in_align_wrap = false;
-                    continue;
-                }
-                if (jop == IR_CALL_SYM || jop == IR_CALL_R64) {
-                    if (!in_align_wrap) { ok = false; break; }
-                    continue;
-                }
-                if (!in_align_wrap && (op_touched_gprs(ops[j]) & (1u << RSP)) != 0u) {
-                    ok = false; break;
-                }
-            }
-            if (ok && !in_align_wrap && pop_j > 0 && max_br <= (uint32_t)pop_j && next_slot + 16u <= 28000u) {
-                uint8_t dst = ops[pop_j].r1 & 15u;
-                if (dst != RSP && dst != RBP) {
-                    int32_t sdisp = -(int32_t)(next_slot + 8u);
-                    next_slot += 8u;
-                    ops[i].op = IR_MOV_MR64;
-                    ops[i].r1 = RBP;
-                    ops[i].r2 = src;
-                    ops[i].imm = (uint64_t)(int64_t)sdisp;
-                    ops[pop_j].op = IR_MOV_RM64;
-                    ops[pop_j].r1 = dst;
-                    ops[pop_j].r2 = RBP;
-                    ops[pop_j].imm = (uint64_t)(int64_t)sdisp;
-                    grew_frame = true;
-                }
+            uint8_t op = ops[i].op;
+            if (op == IR_PUSH) { total_pushes++; continue; }
+            if (op == IR_POP)  { total_pops++; continue; }
+            if (op == IR_INLINE_ASM || op == IR_RAW_BYTES || op == IR_PROLOGUE_SUB_RSP) {
+                has_other_rsp_write = true;
+            } else if ((op == IR_SUB_RR64 || op == IR_ADD_RR64 || op == IR_SUB_RI64 || op == IR_ADD_RI64 ||
+                        op == IR_AND_RI64 || op == IR_MOV_RR64 || op == IR_MOV_RM64 || op == IR_LEA) &&
+                       (ops[i].r1 & 15u) == RSP) {
+                has_other_rsp_write = true;
             }
         }
-        if (grew_frame) ops[2].imm = (uint64_t)((next_slot + 15u) & ~15u);
+        bool can_try = (total_pushes > 0u && total_pushes == total_pops && total_pushes <= 64u) &&
+                       !(cur_fsz >= 256u && has_other_rsp_write);
+        if (can_try) {
+            struct PushPair { uint32_t pi, pj; uint32_t peeks[8]; uint8_t n_peeks; uint8_t spans_call; };
+            PushPair pairs[64];
+            uint32_t n_pairs = 0u;
+            for (uint32_t i = 3u; i < n; i++) {
+                if (ops[i].op != IR_PUSH) continue;
+                uint8_t src = ops[i].r1 & 15u;
+                if (src == RSP || src == RBP) continue;
+                int32_t depth = 1;
+                int32_t pop_j = -1;
+                uint32_t max_br = 0u;
+                bool ok = true;
+                bool in_align_wrap = false;
+                bool spans_unwrapped_call = false;
+                uint32_t peeks[8];
+                uint8_t n_peeks = 0u;
+                uint32_t lim = (i + 1024u < n) ? (i + 1024u) : n;
+                for (uint32_t j = i + 1u; j < lim; j++) {
+                    uint8_t jop = ops[j].op;
+                    if (is_tgt(j) && in_align_wrap) { ok = false; break; }
+                    if (jop == IR_NOP) continue;
+                    if (jop == IR_PUSH) { depth++; continue; }
+                    if (jop == IR_POP) {
+                        depth--;
+                        if (depth == 0) { pop_j = (int32_t)j; break; }
+                        continue;
+                    }
+                    if (jop == IR_RET || jop == IR_LEAVE || jop == IR_UD2 ||
+                        jop == IR_INLINE_ASM || jop == IR_RAW_BYTES || jop == IR_CLABEL ||
+                        is_sw_jt_op(jop) || (ops[j].flags & 0x30u) != 0u) {
+                        ok = false; break;
+                    }
+                    if (jop == IR_JMP || jop == IR_JCC) {
+                        if (in_align_wrap) { ok = false; break; }
+                        uint32_t bt = (uint32_t)ops[j].imm;
+                        if (bt <= i || bt >= lim) { ok = false; break; }
+                        if (bt > max_br) max_br = bt;
+                        continue;
+                    }
+                    if (!in_align_wrap && j + 3u < lim &&
+                        ops[j].op == IR_MOV_RR64 && (ops[j].r1 & 15u) == R11 && (ops[j].r2 & 15u) == RSP &&
+                        ops[j + 1u].op == IR_SUB_RI64 && (ops[j + 1u].r1 & 15u) == RSP && ops[j + 1u].imm == 16ULL &&
+                        ops[j + 2u].op == IR_AND_RI64 && (ops[j + 2u].r1 & 15u) == RSP && ops[j + 2u].imm == 0xFFFFFFFFFFFFFFF0ULL &&
+                        ops[j + 3u].op == IR_MOV_MR64 && (ops[j + 3u].r1 & 15u) == RSP && (ops[j + 3u].r2 & 15u) == R11 && ops[j + 3u].imm == 0ULL) {
+                        in_align_wrap = true;
+                        j += 3u;
+                        continue;
+                    }
+                    if (in_align_wrap && jop == IR_MOV_RM64 &&
+                        (ops[j].r1 & 15u) == RSP && (ops[j].r2 & 15u) == RSP && ops[j].imm == 0ULL) {
+                        in_align_wrap = false;
+                        continue;
+                    }
+                    if (jop == IR_CALL_SYM || jop == IR_CALL_R64) {
+                        if (!in_align_wrap) {
+                            if (has_other_rsp_write) { ok = false; break; }
+                            spans_unwrapped_call = true;
+                        }
+                        continue;
+                    }
+                    if (!in_align_wrap && depth == 1 &&
+                        (jop == IR_MOV_RM64 || jop == IR_MOV_RM32) &&
+                        (ops[j].r2 & 15u) == RSP && ops[j].imm == 0ULL &&
+                        (ops[j].r1 & 15u) != RSP && (ops[j].r1 & 15u) != RBP) {
+                        if (n_peeks >= 8u) { ok = false; break; }
+                        peeks[n_peeks++] = j;
+                        continue;
+                    }
+                    if (!in_align_wrap && depth > 1 &&
+                        (jop == IR_MOV_RM64 || jop == IR_MOV_RM32) &&
+                        (ops[j].r2 & 15u) == RSP && (int64_t)ops[j].imm >= 0 &&
+                        ops[j].imm < (uint64_t)(depth - 1) * 8ULL &&
+                        (ops[j].r1 & 15u) != RSP) {
+                        continue;
+                    }
+                    if (!in_align_wrap && (op_touched_gprs(ops[j]) & (1u << RSP)) != 0u) {
+                        ok = false; break;
+                    }
+                }
+                if (ok && !in_align_wrap && pop_j > 0 && max_br <= (uint32_t)pop_j) {
+                    // SESE check: no branch outside (i..pop_j) may jump into (i..pop_j]
+                    for (uint32_t k = 3u; k < n && ok; k++) {
+                        if (k > i && k < (uint32_t)pop_j) continue;
+                        if (is_branch_target_op(ops[k].op)) {
+                            uint32_t bt = (uint32_t)ops[k].imm;
+                            if (bt > i && bt <= (uint32_t)pop_j) ok = false;
+                        }
+                    }
+                    uint8_t dst = ops[pop_j].r1 & 15u;
+                    if (ok && dst != RSP && dst != RBP && n_pairs < 64u) {
+                        PushPair& pp = pairs[n_pairs++];
+                        pp.pi = i;
+                        pp.pj = (uint32_t)pop_j;
+                        pp.n_peeks = n_peeks;
+                        pp.spans_call = spans_unwrapped_call ? 1u : 0u;
+                        for (uint8_t p = 0u; p < n_peeks; p++) pp.peeks[p] = peeks[p];
+                    }
+                }
+            }
+            bool unlock_sp = (!has_other_rsp_write && n_pairs == total_pushes &&
+                              cur_fsz + n_pairs * 8u + 16u <= 28000u);
+            if (unlock_sp || cur_fsz < 256u) {
+                uint32_t next_slot = cur_fsz;
+                bool grew_frame = false;
+                for (uint32_t k = 0u; k < n_pairs; k++) {
+                    if (!unlock_sp && (pairs[k].spans_call || next_slot + 8u > 256u)) continue;
+                    if (next_slot + 16u > 28000u) break;
+                    int32_t sdisp = -(int32_t)(next_slot + 8u);
+                    next_slot += 8u;
+                    uint8_t src = ops[pairs[k].pi].r1 & 15u;
+                    uint8_t dst = ops[pairs[k].pj].r1 & 15u;
+                    ops[pairs[k].pi].op  = IR_MOV_MR64;
+                    ops[pairs[k].pi].r1  = RBP;
+                    ops[pairs[k].pi].r2  = src;
+                    ops[pairs[k].pi].imm = (uint64_t)(int64_t)sdisp;
+                    for (uint8_t p = 0u; p < pairs[k].n_peeks; p++) {
+                        ops[pairs[k].peeks[p]].r2  = RBP;
+                        ops[pairs[k].peeks[p]].imm = (uint64_t)(int64_t)sdisp;
+                    }
+                    ops[pairs[k].pj].op  = IR_MOV_RM64;
+                    ops[pairs[k].pj].r1  = dst;
+                    ops[pairs[k].pj].r2  = RBP;
+                    ops[pairs[k].pj].imm = (uint64_t)(int64_t)sdisp;
+                    grew_frame = true;
+                }
+                if (grew_frame) ops[2].imm = (uint64_t)((next_slot + 15u) & ~15u);
+            }
+        }
     }
 
     if (nop_cnt > 0u && d_o2n != nullptr && n <= 32768u) {
