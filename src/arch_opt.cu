@@ -5726,100 +5726,73 @@ __global__ void k_arch_d_cleanup_ir(
         auto is_callee_saved_gpr = [](uint8_t r) -> bool {
             return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
         };
-        auto is_src_dead_linear = [&](uint32_t start_idx, uint8_t reg) -> bool {
-            uint32_t cur = start_idx;
-            int steps = 0;
-            bool cs = is_callee_saved_gpr(reg);
-            while (steps < 64 && cur < n) {
-                const IrOp& o = ops[cur];
-                uint8_t op = o.op;
-                if (op == IR_NOP) { cur++; continue; }
-                steps++;
-                if (op == IR_JMP) {
-                    if (o.imm < n) { cur = (uint32_t)o.imm; continue; }
-                    return false;
-                }
-                if (op == IR_CALL_SYM) {
-                    if (reg == R10 || reg == R11) return true;
-                    if (cs) { cur++; continue; }
-                    return false;
-                }
-                if (op == IR_CALL_R64) {
-                    if ((o.r1 & 15u) == reg) return false;
-                    if (reg == R10 || reg == R11) return true;
-                    if (cs) { cur++; continue; }
-                    return false;
-                }
-                if (op == IR_RET || op == IR_LEAVE) {
-                    return (reg != RAX && reg != RDX && reg != RBP && reg != RSP && !cs);
-                }
-                if (op == IR_MOV_RI64 || op == IR_MOV_RI32 || op == IR_LEA_RIP_RELOC ||
-                    op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S) {
-                    if ((o.r1 & 15u) == reg) return true;
-                } else if (op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR ||
-                           op == IR_MOVSX_RR8 || op == IR_MOVZX_RR8 || op == IR_MOVSX_RR16 || op == IR_MOVZX_RR16 ||
-                           op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
-                           op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
-                           op == IR_LEA) {
-                    if ((o.r2 & 15u) == reg) return false;
-                    if ((o.r1 & 15u) == reg) return true;
-                } else {
-                    if (op_touched_gprs(o) & (1u << reg)) return false;
-                }
-                if (is_barrier_or_cf(op)) return false;
-                cur++;
-            }
-            return false;
-        };
+        // Wave 32: Iterative 8-slot worklist deadness (up to 6 nested JCC splits & 128 steps)
         auto is_src_dead_after = [&](uint32_t start_idx, uint8_t reg) -> bool {
-            uint32_t cur = start_idx;
-            int steps = 0;
+            uint32_t wl[8];
+            int wn = 1;
+            int splits = 0;
+            wl[0] = start_idx;
             bool cs = is_callee_saved_gpr(reg);
-            while (steps < 64 && cur < n) {
-                const IrOp& o = ops[cur];
-                uint8_t op = o.op;
-                if (op == IR_NOP) { cur++; continue; }
-                steps++;
-                if (op == IR_JMP) {
-                    if (o.imm < n) { cur = (uint32_t)o.imm; continue; }
-                    return false;
+            while (wn > 0) {
+                uint32_t cur = wl[--wn];
+                bool path_dead = false;
+                int steps = 0;
+                while (steps < 128 && cur < n) {
+                    const IrOp& o = ops[cur];
+                    uint8_t op = o.op;
+                    if (op == IR_NOP) { cur++; continue; }
+                    steps++;
+                    if (op == IR_JMP) {
+                        if (o.imm < n) { cur = (uint32_t)o.imm; continue; }
+                        return false;
+                    }
+                    if (op == IR_JCC) {
+                        uint32_t tgt = (uint32_t)o.imm;
+                        if (tgt >= n || splits >= 6 || wn + 2 > 8) return false;
+                        wl[wn++] = cur + 1u;
+                        wl[wn++] = tgt;
+                        splits++;
+                        path_dead = true;
+                        break;
+                    }
+                    if (op == IR_CALL_SYM) {
+                        if (reg == R10 || reg == R11) { path_dead = true; break; }
+                        if (cs) { cur++; continue; }
+                        return false;
+                    }
+                    if (op == IR_CALL_R64) {
+                        if ((o.r1 & 15u) == reg) return false;
+                        if (reg == R10 || reg == R11) { path_dead = true; break; }
+                        if (cs) { cur++; continue; }
+                        return false;
+                    }
+                    if (op == IR_RET || op == IR_LEAVE) {
+                        if (reg != RAX && reg != RDX && reg != RBP && reg != RSP && !cs) {
+                            path_dead = true; break;
+                        }
+                        return false;
+                    }
+                    if (op == IR_MOV_RI64 || op == IR_MOV_RI32 || op == IR_LEA_RIP_RELOC ||
+                        op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S) {
+                        if ((o.r1 & 15u) == reg) { path_dead = true; break; }
+                    } else if (op == IR_SETCC) {
+                        if ((o.r2 & 15u) == reg) { path_dead = true; break; }
+                    } else if (op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR ||
+                               op == IR_MOVSX_RR8 || op == IR_MOVZX_RR8 || op == IR_MOVSX_RR16 || op == IR_MOVZX_RR16 ||
+                               op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                               op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+                               op == IR_LEA) {
+                        if ((o.r2 & 15u) == reg) return false;
+                        if ((o.r1 & 15u) == reg) { path_dead = true; break; }
+                    } else {
+                        if (op_touched_gprs(o) & (1u << reg)) return false;
+                    }
+                    if (is_barrier_or_cf(op)) return false;
+                    cur++;
                 }
-                if (op == IR_JCC) {
-                    if (o.imm < n && is_src_dead_linear(cur + 1u, reg) &&
-                        is_src_dead_linear((uint32_t)o.imm, reg)) return true;
-                    return false;
-                }
-                if (op == IR_CALL_SYM) {
-                    if (reg == R10 || reg == R11) return true;
-                    if (cs) { cur++; continue; }
-                    return false;
-                }
-                if (op == IR_CALL_R64) {
-                    if ((o.r1 & 15u) == reg) return false;
-                    if (reg == R10 || reg == R11) return true;
-                    if (cs) { cur++; continue; }
-                    return false;
-                }
-                if (op == IR_RET || op == IR_LEAVE) {
-                    return (reg != RAX && reg != RDX && reg != RBP && reg != RSP && !cs);
-                }
-                if (op == IR_MOV_RI64 || op == IR_MOV_RI32 || op == IR_LEA_RIP_RELOC ||
-                    op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S) {
-                    if ((o.r1 & 15u) == reg) return true;
-                } else if (op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR ||
-                           op == IR_MOVSX_RR8 || op == IR_MOVZX_RR8 || op == IR_MOVSX_RR16 || op == IR_MOVZX_RR16 ||
-                           op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
-                           op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
-                           op == IR_LEA) {
-                    if ((o.r2 & 15u) == reg) return false;
-                    if ((o.r1 & 15u) == reg) return true;
-                } else {
-                    if (op_touched_gprs(o) & (1u << reg)) return false;
-                }
-                if (is_barrier_or_cf(op)) return false;
-                cur++;
+                if (!path_dead) return false;
             }
-            return false;
+            return true;
         };
 
         // Refresh branch-target flags so backward scan never crosses a join point
@@ -5918,6 +5891,7 @@ __global__ void k_arch_d_cleanup_ir(
             if (aft < n && (ops[aft].op == IR_JCC || ops[aft].op == IR_SETCC)) continue;
             uint64_t mask = is64_sh ? 63ULL : 31ULL;
             uint8_t sh_reg = RCX;
+            int mov_k = -1;
             int scanned = 0;
             for (int k = (int)j - 1; k >= 3 && scanned < 16; k--) {
                 uint8_t pop = ops[k].op;
@@ -5946,10 +5920,24 @@ __global__ void k_arch_d_cleanup_ir(
                             ops[k].op = IR_NOP;
                             shift_elided = true;
                         } else if (r2 != sh_reg && find_const_before(k - 1, sh_reg, cval) && (cval & mask) == mask) {
-                            ops[k].op = (pop == IR_AND_RR64) ? IR_MOV_RR64 : IR_MOV_RR32;
-                            ops[k].r1 = sh_reg;
-                            ops[k].r2 = r2;
-                            ops[k].imm = 0ULL;
+                            // Wave 32: If we stepped across `MOV RCX, sh_reg` at mov_k and r2 == RCX
+                            // (and RCX is unwritten between k and mov_k), NOP both AND and MOV!
+                            bool can_nop_both = (mov_k > k && r2 == RCX);
+                            if (can_nop_both) {
+                                for (int m = k + 1; m < mov_k; m++) {
+                                    if (ops[m].op == IR_NOP) continue;
+                                    if (op_written_gprs(ops[m]) & (1u << RCX)) { can_nop_both = false; break; }
+                                }
+                            }
+                            if (can_nop_both) {
+                                ops[k].op = IR_NOP;
+                                ops[mov_k].op = IR_NOP;
+                            } else {
+                                ops[k].op = (pop == IR_AND_RR64) ? IR_MOV_RR64 : IR_MOV_RR32;
+                                ops[k].r1 = sh_reg;
+                                ops[k].r2 = r2;
+                                ops[k].imm = 0ULL;
+                            }
                             shift_elided = true;
                         }
                     }
@@ -5958,6 +5946,8 @@ __global__ void k_arch_d_cleanup_ir(
                 if ((pop == IR_MOV_RR64 || pop == IR_MOV_RR32) && (ops[k].r1 & 15u) == sh_reg) {
                     uint8_t nsrc = ops[k].r2 & 15u;
                     if (nsrc != RSP && nsrc != RBP && nsrc != sh_reg && is_src_dead_after((uint32_t)k + 1u, nsrc)) {
+                        if (sh_reg == RCX && mov_k < 0) mov_k = k;
+                        else mov_k = -2;
                         sh_reg = nsrc;
                         if ((ops[k].flags & 1u) != 0u) break;
                         continue;
