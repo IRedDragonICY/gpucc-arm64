@@ -513,6 +513,17 @@ struct Arm64Asm {
     __device__ __forceinline__ void ldr64_pre(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_ldr_pre(0xF8400000u, rt, rn, simm9); }
     __device__ __forceinline__ void ldr32_pre(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_ldr_pre(0xB8400000u, rt, rn, simm9); }
     __device__ __forceinline__ void ldrsw_pre(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_ldr_pre(0xB8800000u, rt, rn, simm9); }
+    // Wave 26: Post-indexed loads `ldr* rt, [rn], #simm9` (-256 <= simm9 <= 255, requires rt != rn)
+    __device__ __forceinline__ void emit_mem_post(uint32_t unscaled_base, uint8_t rt, uint8_t rn, int32_t simm9) {
+        emit32(unscaled_base | 0x00000400u | (((uint32_t)simm9 & 0x1FFu) << 12) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void ldr64_post(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_mem_post(0xF8400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldr32_post(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_mem_post(0xB8400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrsw_post(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_mem_post(0xB8800000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrh_post(uint8_t rt, uint8_t rn, int32_t simm9)    { emit_mem_post(0x78400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrsh64_post(uint8_t rt, uint8_t rn, int32_t simm9) { emit_mem_post(0x78800000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrb_post(uint8_t rt, uint8_t rn, int32_t simm9)    { emit_mem_post(0x38400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrsb64_post(uint8_t rt, uint8_t rn, int32_t simm9) { emit_mem_post(0x38800000u, rt, rn, simm9); }
     __device__ __forceinline__ void ldrh_pre(uint8_t rt, uint8_t rn, int32_t simm9)    { emit_ldr_pre(0x78400000u, rt, rn, simm9); }
     __device__ __forceinline__ void ldrsh64_pre(uint8_t rt, uint8_t rn, int32_t simm9) { emit_ldr_pre(0x78800000u, rt, rn, simm9); }
     __device__ __forceinline__ void ldrb_pre(uint8_t rt, uint8_t rn, int32_t simm9)    { emit_ldr_pre(0x38400000u, rt, rn, simm9); }
