@@ -2423,10 +2423,13 @@ __global__ void k_arch_d_cleanup_ir(
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
     uint32_t* __restrict__ d_o2n,
-    bool lower_push_pop = false)
+    bool lower_push_pop = false,
+    uint8_t* __restrict__ d_lowered_flag = nullptr,
+    const uint8_t* __restrict__ d_filter_flag = nullptr)
 {
     uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= num_jobs) return;
+    if (d_filter_flag && d_filter_flag[jid] == 0u) return;
 
     IrFuncMeta& fm = d_meta[jid];
     uint32_t n = fm.ir_len;
@@ -3247,8 +3250,8 @@ __global__ void k_arch_d_cleanup_ir(
         // Wave 15F: Per-slot RBP escape analysis for Pass B forwarding
         // Only stack slots whose address actually escapes via IR_LEA [RBP, d] can alias heap pointers!
         bool all_rbp_esc = false;
-        int32_t esc_d[32];
-        int32_t esc_sp[32];
+        int32_t esc_d[64];
+        int32_t esc_sp[64];
         int n_esc = 0;
         for (uint32_t i = 3u; i < n; i++) {
             const IrOp& o = ops[i];
@@ -3267,7 +3270,7 @@ __global__ void k_arch_d_cleanup_ir(
                     if (esc_d[k] == ld) { if (lsp > esc_sp[k]) esc_sp[k] = lsp; dup = true; break; }
                 }
                 if (!dup) {
-                    if (n_esc < 32) { esc_d[n_esc] = ld; esc_sp[n_esc] = lsp; n_esc++; }
+                    if (n_esc < 64) { esc_d[n_esc] = ld; esc_sp[n_esc] = lsp; n_esc++; }
                     else { all_rbp_esc = true; break; }
                 }
             }
@@ -4013,6 +4016,15 @@ __global__ void k_arch_d_cleanup_ir(
                         if ((new_kv >> 32) == 0ULL) zext32_mask |= (uint16_t)(1u << r1);
                         cmp_k_valid = false;
                         continue;
+                    }
+                    bool fold_lea = (lea_base[r1] != 0xFFu && !has_k && !next_reads_flags(i) &&
+                                     nb != 0xFFu && nb != RSP && nb != RBP && nb != r1 &&
+                                     sum >= -0x7FFF0000LL && sum <= 0x7FFF0000LL);
+                    if (fold_lea) {
+                        o.op = IR_LEA;
+                        o.r1 = r1;
+                        o.r2 = nb;
+                        o.imm = (uint64_t)(int64_t)(int32_t)sum;
                     }
                     kill_reg(r1);
                     cmp_k_valid = false;
@@ -5820,7 +5832,10 @@ __global__ void k_arch_d_cleanup_ir(
                     ops[pairs[k].pj].imm = (uint64_t)(int64_t)sdisp;
                     grew_frame = true;
                 }
-                if (grew_frame) ops[2].imm = (uint64_t)((next_slot + 15u) & ~15u);
+                if (grew_frame) {
+                    ops[2].imm = (uint64_t)((next_slot + 15u) & ~15u);
+                    if (d_lowered_flag) d_lowered_flag[jid] = 1u;
+                }
             }
         }
     }
@@ -6382,6 +6397,9 @@ void gpu_launch_opt_o3(
         k_arch_d_opt_o3<<<blocks, 128>>>(
             d_jobs, d_sorted_job_idx, num_jobs, d_ir_arena, d_meta,
             d_ir_bump, ir_arena_cap, opt_level, s_inl_flag, s_o2n);
-        k_arch_d_cleanup_ir<<<inl_blocks, 64>>>(num_jobs, d_ir_arena, d_meta, s_o2n, true);
+        cudaMemsetAsync(s_inl_flag, 0, num_jobs * sizeof(uint8_t));
+        k_arch_d_cleanup_ir<<<inl_blocks, 64>>>(num_jobs, d_ir_arena, d_meta, s_o2n, true, s_inl_flag);
+        // Wave 16: Selective post-push/pop-lowering Pass B + DCE + frame compaction (no Pass A / loop re-unroll!)
+        k_arch_d_cleanup_ir<<<inl_blocks, 64>>>(num_jobs, d_ir_arena, d_meta, s_o2n, false, nullptr, s_inl_flag);
     }
 }

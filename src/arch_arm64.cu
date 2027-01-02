@@ -172,14 +172,17 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
                     }
                 }
                 for (int k = 0; k < cnt; ) {
-                    if (k + 1 < cnt && (coffs[k + 1] & 7) == 0 && coffs[k + 1] >= -512 && coffs[k + 1] <= 504) {
-                        a.ldp64(cregs[k + 1], cregs[k], A64_FP, coffs[k + 1]);
-                        k += 2;
-                    } else {
-                        uint8_t mb; int32_t mo; fix_fp_base(A64_FP, coffs[k], mb, mo);
-                        a.ldr64(cregs[k], mb, mo);
-                        k++;
+                    uint8_t mb0; int32_t mo0; fix_fp_base(A64_FP, coffs[k], mb0, mo0);
+                    if (k + 1 < cnt) {
+                        uint8_t mb1; int32_t mo1; fix_fp_base(A64_FP, coffs[k + 1], mb1, mo1);
+                        if (mb1 == mb0 && mo0 == mo1 + 8 && (mo1 & 7) == 0 && mo1 >= -512 && mo1 <= 504) {
+                            a.ldp64(cregs[k + 1], cregs[k], mb1, mo1);
+                            k += 2;
+                            continue;
+                        }
                     }
+                    a.ldr64(cregs[k], mb0, mo0);
+                    k++;
                 }
             }
             if (ext && ext->n_cs > 0) {
@@ -194,14 +197,17 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
                     }
                 }
                 for (int k = 0; k < ecnt; ) {
-                    if (k + 1 < ecnt && (eoffs[k + 1] & 7) == 0 && eoffs[k + 1] >= -512 && eoffs[k + 1] <= 504) {
-                        a.ldp64(eregs[k + 1], eregs[k], A64_FP, eoffs[k + 1]);
-                        k += 2;
-                    } else {
-                        uint8_t mb; int32_t mo; fix_fp_base(A64_FP, eoffs[k], mb, mo);
-                        a.ldr64(eregs[k], mb, mo);
-                        k++;
+                    uint8_t mb0; int32_t mo0; fix_fp_base(A64_FP, eoffs[k], mb0, mo0);
+                    if (k + 1 < ecnt) {
+                        uint8_t mb1; int32_t mo1; fix_fp_base(A64_FP, eoffs[k + 1], mb1, mo1);
+                        if (mb1 == mb0 && mo0 == mo1 + 8 && (mo1 & 7) == 0 && mo1 >= -512 && mo1 <= 504) {
+                            a.ldp64(eregs[k + 1], eregs[k], mb1, mo1);
+                            k += 2;
+                            continue;
+                        }
                     }
+                    a.ldr64(eregs[k], mb0, mo0);
+                    k++;
                 }
             }
             a.mov_rr(true, A64_SP, A64_FP);
@@ -226,14 +232,17 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
                     }
                 }
                 for (int k = 0; k < cnt; ) {
-                    if (k + 1 < cnt && (coffs[k + 1] & 7) == 0 && coffs[k + 1] >= -512 && coffs[k + 1] <= 504) {
-                        a.stp64(cregs[k + 1], cregs[k], A64_FP, coffs[k + 1]);
-                        k += 2;
-                    } else {
-                        uint8_t mb; int32_t mo; fix_fp_base(A64_FP, coffs[k], mb, mo);
-                        a.str64(cregs[k], mb, mo);
-                        k++;
+                    uint8_t mb0; int32_t mo0; fix_fp_base(A64_FP, coffs[k], mb0, mo0);
+                    if (k + 1 < cnt) {
+                        uint8_t mb1; int32_t mo1; fix_fp_base(A64_FP, coffs[k + 1], mb1, mo1);
+                        if (mb1 == mb0 && mo0 == mo1 + 8 && (mo1 & 7) == 0 && mo1 >= -512 && mo1 <= 504) {
+                            a.stp64(cregs[k + 1], cregs[k], mb1, mo1);
+                            k += 2;
+                            continue;
+                        }
                     }
+                    a.str64(cregs[k], mb0, mo0);
+                    k++;
                 }
             }
             if (ext && ext->n_cs > 0) {
@@ -248,14 +257,17 @@ __device__ __noinline__ void emit_one_ir_op_arm64(
                     }
                 }
                 for (int k = 0; k < ecnt; ) {
-                    if (k + 1 < ecnt && (eoffs[k + 1] & 7) == 0 && eoffs[k + 1] >= -512 && eoffs[k + 1] <= 504) {
-                        a.stp64(eregs[k + 1], eregs[k], A64_FP, eoffs[k + 1]);
-                        k += 2;
-                    } else {
-                        uint8_t mb; int32_t mo; fix_fp_base(A64_FP, eoffs[k], mb, mo);
-                        a.str64(eregs[k], mb, mo);
-                        k++;
+                    uint8_t mb0; int32_t mo0; fix_fp_base(A64_FP, eoffs[k], mb0, mo0);
+                    if (k + 1 < ecnt) {
+                        uint8_t mb1; int32_t mo1; fix_fp_base(A64_FP, eoffs[k + 1], mb1, mo1);
+                        if (mb1 == mb0 && mo0 == mo1 + 8 && (mo1 & 7) == 0 && mo1 >= -512 && mo1 <= 504) {
+                            a.stp64(eregs[k + 1], eregs[k], mb1, mo1);
+                            k += 2;
+                            continue;
+                        }
                     }
+                    a.str64(eregs[k], mb0, mo0);
+                    k++;
                 }
             }
             break;
@@ -2482,47 +2494,10 @@ __device__ __noinline__ void arm64_find_ext_regs(
     }
     __syncwarp();
 
-    // 4. Pick top hottest eligible locals (Wave 10C: 12 regs in leaf w/o arg6/7 incl. x30 LR!, 10 w/ arg6/7, 5 non-leaf)
-    static const uint8_t LEAF_AVAIL12[12] = {12, 13, 14, 15, 30, 6, 7, 24, 25, 26, 27, 28};
-    static const uint8_t LEAF_AVAIL10[10] = {12, 13, 14, 15, 30, 24, 25, 26, 27, 28};
-    static const uint8_t NONLEAF_AVAIL[5] = {24, 25, 26, 27, 28};
-    int max_ext = has_call ? 5 : (has_arg67 ? 10 : 12);
-    const uint8_t* avail = has_call ? NONLEAF_AVAIL : (has_arg67 ? LEAF_AVAIL10 : LEAF_AVAIL12);
-
-    for (int r = 0; r < max_ext; r++) {
-        uint32_t best_u = 1u; // require >= 2 weighted uses
-        int32_t  best_s = -1;
-        for (uint32_t s = lane; s < 256u; s += 32u) {
-            if (ws.ht_disp[s] < 0) {
-                uint32_t st = ws.ht_state[s];
-                uint8_t k = (uint8_t)(st >> 24);
-                uint32_t u = st & 0x00FFFFFFu;
-                if ((k == 1u || k == 2u || k == 3u || k == 5u || k == 6u || k == 8u || k == 9u || k == 11u || k == 12u || k == 13u || k == 14u) && u > best_u) {
-                    best_u = u;
-                    best_s = (int32_t)s;
-                }
-            }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            uint32_t ou = __shfl_xor_sync(0xFFFFFFFFu, best_u, off);
-            int32_t  os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off);
-            if (os >= 0 && (best_s < 0 || ou > best_u || (ou == best_u && os < best_s))) {
-                best_u = ou;
-                best_s = os;
-            }
-        }
-        if (best_s < 0) break;
-        out.disp[out.n]    = ws.ht_disp[best_s];
-        out.kind[out.n]    = (uint8_t)(ws.ht_state[best_s] >> 24);
-        out.a64_reg[out.n] = avail[r];
-        if (avail[r] >= 24u && avail[r] <= 28u) out.n_cs++;
-        if (lane == 0u) ws.ht_state[best_s] = (254u << 24);
-        __syncwarp();
-        out.n++;
-    }
-
-    // Wave 11A: Non-leaf call-free live-interval promotion to x12..x15 (4 extra zero-spill regs!)
-    if (has_call && !has_sw_jt && out.n < 12) {
+    // 4. Wave 16: In non-leaf functions, allocate zero-spill call-free locals to x12..x15 FIRST
+    // so call-free locals never waste callee-saved x24..x28 (avoiding prologue/epilogue stp/ldp
+    // and freeing x24..x28 for up to 4 more cross-call locals!).
+    if (has_call && !has_sw_jt) {
         static const uint8_t NONLEAF_CF[4] = {12, 13, 14, 15};
         for (int r = 0; r < 4 && out.n < 12; r++) {
             uint32_t best_u = 1u;
@@ -2565,6 +2540,45 @@ __device__ __noinline__ void arm64_find_ext_regs(
             __syncwarp();
             out.n++;
         }
+    }
+
+    // 5. Pick top hottest remaining eligible locals (Wave 10C: 12 regs in leaf w/o arg6/7 incl. x30 LR!, 10 w/ arg6/7, 5 callee-saved non-leaf)
+    static const uint8_t LEAF_AVAIL12[12] = {12, 13, 14, 15, 30, 6, 7, 24, 25, 26, 27, 28};
+    static const uint8_t LEAF_AVAIL10[10] = {12, 13, 14, 15, 30, 24, 25, 26, 27, 28};
+    static const uint8_t NONLEAF_AVAIL[5] = {24, 25, 26, 27, 28};
+    int max_ext = has_call ? 5 : (has_arg67 ? 10 : 12);
+    const uint8_t* avail = has_call ? NONLEAF_AVAIL : (has_arg67 ? LEAF_AVAIL10 : LEAF_AVAIL12);
+
+    for (int r = 0; r < max_ext && out.n < 12; r++) {
+        uint32_t best_u = 1u; // require >= 2 weighted uses
+        int32_t  best_s = -1;
+        for (uint32_t s = lane; s < 256u; s += 32u) {
+            if (ws.ht_disp[s] < 0) {
+                uint32_t st = ws.ht_state[s];
+                uint8_t k = (uint8_t)(st >> 24);
+                uint32_t u = st & 0x00FFFFFFu;
+                if ((k == 1u || k == 2u || k == 3u || k == 5u || k == 6u || k == 8u || k == 9u || k == 11u || k == 12u || k == 13u || k == 14u) && u > best_u) {
+                    best_u = u;
+                    best_s = (int32_t)s;
+                }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            uint32_t ou = __shfl_xor_sync(0xFFFFFFFFu, best_u, off);
+            int32_t  os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off);
+            if (os >= 0 && (best_s < 0 || ou > best_u || (ou == best_u && os < best_s))) {
+                best_u = ou;
+                best_s = os;
+            }
+        }
+        if (best_s < 0) break;
+        out.disp[out.n]    = ws.ht_disp[best_s];
+        out.kind[out.n]    = (uint8_t)(ws.ht_state[best_s] >> 24);
+        out.a64_reg[out.n] = avail[r];
+        if (avail[r] >= 24u && avail[r] <= 28u) out.n_cs++;
+        if (lane == 0u) ws.ht_state[best_s] = (254u << 24);
+        __syncwarp();
+        out.n++;
     }
 
     if (out.n_cs > 0) {
