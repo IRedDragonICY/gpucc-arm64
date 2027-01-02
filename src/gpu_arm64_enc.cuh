@@ -9,12 +9,16 @@
 // Internal RelocRec::type tags (>= 100) are translated to ELF EM_AARCH64 relocs in gpu_elf.cuh.
 
 enum Arm64RelocTag : uint8_t {
-    R_ARM64_CALL26_TAG   = 101, // -> R_AARCH64_CALL26          (283)
-    R_ARM64_ADR_HI21_TAG = 102, // -> R_AARCH64_ADR_PREL_PG_HI21 (275)
-    R_ARM64_ADD_LO12_TAG = 103, // -> R_AARCH64_ADD_ABS_LO12_NC  (277)
-    R_ARM64_GOT_PAGE_TAG = 104, // -> R_AARCH64_ADR_GOT_PAGE     (311)
-    R_ARM64_GOT_LO12_TAG = 105, // -> R_AARCH64_LD64_GOT_LO12_NC (312)
-    R_ARM64_ABS64_TAG    = 106  // -> R_AARCH64_ABS64            (257)
+    R_ARM64_CALL26_TAG      = 101, // -> R_AARCH64_CALL26             (283)
+    R_ARM64_ADR_HI21_TAG    = 102, // -> R_AARCH64_ADR_PREL_PG_HI21   (275)
+    R_ARM64_ADD_LO12_TAG    = 103, // -> R_AARCH64_ADD_ABS_LO12_NC    (277)
+    R_ARM64_GOT_PAGE_TAG    = 104, // -> R_AARCH64_ADR_GOT_PAGE       (311)
+    R_ARM64_GOT_LO12_TAG    = 105, // -> R_AARCH64_LD64_GOT_LO12_NC   (312)
+    R_ARM64_ABS64_TAG       = 106, // -> R_AARCH64_ABS64              (257)
+    R_ARM64_LDST8_LO12_TAG  = 107, // -> R_AARCH64_LDST8_ABS_LO12_NC  (278)
+    R_ARM64_LDST16_LO12_TAG = 108, // -> R_AARCH64_LDST16_ABS_LO12_NC (284)
+    R_ARM64_LDST32_LO12_TAG = 109, // -> R_AARCH64_LDST32_ABS_LO12_NC (285)
+    R_ARM64_LDST64_LO12_TAG = 110  // -> R_AARCH64_LDST64_ABS_LO12_NC (286)
 };
 
 // AArch64 register numbers
@@ -540,6 +544,15 @@ struct Arm64Asm {
     __device__ __forceinline__ void strb_post(uint8_t rt, uint8_t rn, int32_t simm9)  { emit_mem_post(0x38000000u, rt, rn, simm9); }
 
     // ---- PC-Relative & GOT Addressing ----
+    __device__ __forceinline__ void adrp_reloc(uint8_t rd, uint32_t tid, int32_t addend, uint8_t tkind) {
+        add_reloc(pos, tid, addend, R_ARM64_ADR_HI21_TAG, tkind);
+        emit32(0x90000000u | (rd & 31u)); // ADRP Xd, sym
+    }
+    __device__ __forceinline__ void ldst_lo12_reloc(uint32_t base_op, uint8_t rt, uint8_t rn,
+                                                    uint32_t tid, int32_t addend, uint8_t tkind, uint8_t tag) {
+        add_reloc(pos, tid, addend, tag, tkind);
+        emit32(base_op | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
     __device__ __forceinline__ void adrp_add_reloc(uint8_t rd, uint32_t tid, int32_t addend, uint8_t tkind) {
         add_reloc(pos, tid, addend, R_ARM64_ADR_HI21_TAG, tkind);
         emit32(0x90000000u | (rd & 31u)); // ADRP Xd, sym

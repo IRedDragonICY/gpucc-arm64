@@ -175,6 +175,10 @@ __device__ __forceinline__ uint32_t elf_map_reloc_type(uint8_t raw_type, bool is
         case 104: return 311u; // R_AARCH64_ADR_GOT_PAGE
         case 105: return 312u; // R_AARCH64_LD64_GOT_LO12_NC
         case 106: return 257u; // R_AARCH64_ABS64
+        case 107: return 278u; // R_AARCH64_LDST8_ABS_LO12_NC
+        case 108: return 284u; // R_AARCH64_LDST16_ABS_LO12_NC
+        case 109: return 285u; // R_AARCH64_LDST32_ABS_LO12_NC
+        case 110: return 286u; // R_AARCH64_LDST64_ABS_LO12_NC
         case 1:   return 257u; // R_X86_64_64 (.data ptr init) -> R_AARCH64_ABS64
         case 2:   return 261u; // R_X86_64_PC32 -> R_AARCH64_PREL32
         case 10:
