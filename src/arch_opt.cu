@@ -1666,6 +1666,9 @@ __device__ void opt_o3_single_func(
                 SchedInfo s = {0, 0, 0, 0, 0, 0, 0, 0, 1, false};
                 uint8_t op = o.op;
                 if ((o.flags & 0x30u) != 0u) { s.is_barrier = true; return s; }
+                // Keep RSP-touching ops (e.g. call align-wrappers `mov r11, rsp; sub rsp, 16; and rsp, -16; mov [rsp], r11`)
+                // strictly contiguous so lower_push_pop and AArch64 align-wrap elision never break!
+                if ((op_touched_gprs(o) & (1u << RSP)) != 0u) { s.is_barrier = true; return s; }
                 uint16_t b1 = (uint16_t)(1u << (o.r1 & 15u));
                 uint16_t b2 = (uint16_t)(1u << (o.r2 & 15u));
                 switch (op) {
@@ -5553,6 +5556,180 @@ __global__ void k_arch_d_cleanup_ir(
                     }
                 }
                 run_local_dce();
+            }
+        }
+    }
+
+    // Pass D1b: Wave 18 Hardware Shift-Count Mask Elision + Backward Copy-Coalescing.
+    // 1) Eliminates redundant `& 63` (64-bit) / `& 31` (32-bit) masks on RCX right before
+    //    variable shifts (both x86-64 and AArch64 hardware mask shift counts modulo width).
+    // 2) Eliminates redundant temp-register copies (`pure_def src; ...; mov dst, src` -> `pure_def dst`),
+    //    especially ABI argument setup before calls and post-schedule register relays.
+    {
+        auto is_callee_saved_gpr = [](uint8_t r) -> bool {
+            return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
+        };
+        auto is_src_dead_after = [&](uint32_t start_idx, uint8_t reg) -> bool {
+            uint32_t cur = start_idx;
+            int steps = 0;
+            bool cs = is_callee_saved_gpr(reg);
+            while (steps < 28 && cur < n) {
+                const IrOp& o = ops[cur];
+                uint8_t op = o.op;
+                if (op == IR_NOP) { cur++; continue; }
+                steps++;
+                if (op == IR_JMP) {
+                    if (o.imm < n) { cur = (uint32_t)o.imm; continue; }
+                    return false;
+                }
+                if (op == IR_CALL_SYM) {
+                    if (reg == R10 || reg == R11) return true;
+                    if (cs) { cur++; continue; }
+                    return false;
+                }
+                if (op == IR_CALL_R64) {
+                    if ((o.r1 & 15u) == reg) return false;
+                    if (reg == R10 || reg == R11) return true;
+                    if (cs) { cur++; continue; }
+                    return false;
+                }
+                if (op == IR_RET || op == IR_LEAVE) {
+                    return (reg != RAX && reg != RDX && reg != RBP && reg != RSP && !cs);
+                }
+                if (op == IR_MOV_RI64 || op == IR_MOV_RI32 || op == IR_LEA_RIP_RELOC ||
+                    op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S) {
+                    if ((o.r1 & 15u) == reg) return true;
+                } else if (op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR ||
+                           op == IR_MOVSX_RR8 || op == IR_MOVZX_RR8 || op == IR_MOVSX_RR16 || op == IR_MOVZX_RR16 ||
+                           op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                           op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+                           op == IR_LEA) {
+                    if ((o.r2 & 15u) == reg) return false;
+                    if ((o.r1 & 15u) == reg) return true;
+                } else {
+                    if (op_touched_gprs(o) & (1u << reg)) return false;
+                }
+                if (is_barrier_or_cf(op)) return false;
+                cur++;
+            }
+            return false;
+        };
+
+        // Refresh branch-target flags so backward scan never crosses a join point
+        for (uint32_t i = 0u; i < n; i++) ops[i].flags &= ~1u;
+        for (uint32_t i = 0u; i < n; i++) {
+            if (is_branch_target_op(ops[i].op) && ops[i].imm < n) {
+                ops[(uint32_t)ops[i].imm].flags |= 1u;
+            }
+        }
+
+        // 1) Hardware shift-count mask elision (& 63 for 64-bit shifts, & 31 for 32-bit shifts)
+        bool shift_elided = false;
+        for (uint32_t j = 4u; j < n; j++) {
+            uint8_t jop = ops[j].op;
+            bool is64_sh = (jop == IR_SHL_CL64 || jop == IR_SHR_CL64 || jop == IR_SAR_CL64);
+            bool is32_sh = (jop == IR_SHL_CL32 || jop == IR_SHR_CL32 || jop == IR_SAR_CL32);
+            if (!is64_sh && !is32_sh) continue;
+            if ((ops[j].flags & 0x31u) != 0u) continue;
+            if (!is_src_dead_after(j + 1u, RCX)) continue;
+            uint32_t aft = j + 1u;
+            while (aft < n && ops[aft].op == IR_NOP) aft++;
+            if (aft < n && (ops[aft].op == IR_JCC || ops[aft].op == IR_SETCC)) continue;
+            uint64_t mask = is64_sh ? 63ULL : 31ULL;
+            int pi = -1;
+            for (int k = (int)j - 1; k >= 3; k--) {
+                if (ops[k].op == IR_NOP) continue;
+                pi = k;
+                break;
+            }
+            if (pi < 3 || (ops[pi].flags & 0x31u) != 0u) continue;
+            uint8_t pop = ops[pi].op;
+            if ((pop == IR_AND_RI32 || pop == IR_AND_RI64) && (ops[pi].r1 & 15u) == RCX &&
+                (ops[pi].imm & mask) == mask) {
+                ops[pi].op = IR_NOP;
+                shift_elided = true;
+            } else if ((pop == IR_AND_RR32 || pop == IR_AND_RR64) && (ops[pi].r1 & 15u) == RCX) {
+                uint8_t r2 = ops[pi].r2 & 15u;
+                auto find_const_before = [&](int from, uint8_t reg, uint64_t& out_c) -> bool {
+                    int lim = (from > 15) ? (from - 12) : 3;
+                    for (int k = from; k >= lim; k--) {
+                        uint8_t kop = ops[k].op;
+                        if (kop == IR_NOP) continue;
+                        if (is_barrier_or_cf(kop)) return false;
+                        if ((kop == IR_MOV_RI32 || kop == IR_MOV_RI64) && (ops[k].r1 & 15u) == reg) {
+                            out_c = ops[k].imm;
+                            return true;
+                        }
+                        if (kop == IR_MOV_RR32 || kop == IR_MOV_RR64) {
+                            if ((ops[k].r1 & 15u) == reg) {
+                                reg = ops[k].r2 & 15u;
+                                if ((ops[k].flags & 1u) != 0u) return false;
+                                continue;
+                            }
+                        } else if (op_written_gprs(ops[k]) & (1u << reg)) {
+                            return false;
+                        }
+                        if ((ops[k].flags & 1u) != 0u) return false;
+                    }
+                    return false;
+                };
+                uint64_t cval = 0ULL;
+                if (find_const_before(pi - 1, r2, cval) && (cval & mask) == mask) {
+                    ops[pi].op = IR_NOP;
+                    shift_elided = true;
+                } else if (r2 != RCX && find_const_before(pi - 1, RCX, cval) && (cval & mask) == mask) {
+                    ops[pi].op = (pop == IR_AND_RR64) ? IR_MOV_RR64 : IR_MOV_RR32;
+                    ops[pi].r1 = RCX;
+                    ops[pi].r2 = r2;
+                    ops[pi].imm = 0ULL;
+                    shift_elided = true;
+                }
+            }
+        }
+        if (shift_elided) run_local_dce();
+
+        // 2) Backward Copy-Coalescing: `pure_def src, ...; ...; MOV_RR64/32 dst, src` -> `pure_def dst, ...`
+        for (uint32_t j = 4u; j < n; j++) {
+            uint8_t jop = ops[j].op;
+            if (jop != IR_MOV_RR64 && jop != IR_MOV_RR32) continue;
+            if ((ops[j].flags & 0x31u) != 0u) continue;
+            uint8_t dst = ops[j].r1 & 15u;
+            uint8_t src = ops[j].r2 & 15u;
+            if (dst == src || dst == RSP || dst == RBP || src == RSP || src == RBP) continue;
+            if (!is_src_dead_after(j + 1u, src)) continue;
+
+            int lim = (j > 19u) ? (int)(j - 16u) : 3;
+            for (int k = (int)j - 1; k >= lim; k--) {
+                const IrOp& ok = ops[k];
+                uint8_t kop = ok.op;
+                if (kop == IR_NOP) continue;
+                if (is_barrier_or_cf(kop)) break;
+                bool is_pure_def = false;
+                if ((ok.r1 & 15u) == src && (ok.flags & 0x30u) == 0u) {
+                    if (jop == IR_MOV_RR64) {
+                        is_pure_def =
+                            (kop == IR_MOV_RM64 || kop == IR_MOV_RM32 || kop == IR_MOVSXD_RM ||
+                             kop == IR_MOVZX_RM8 || kop == IR_MOVZX_RM16 || kop == IR_MOVSX_RM8 || kop == IR_MOVSX_RM16 ||
+                             kop == IR_LEA || kop == IR_LEA_RIP_RELOC || kop == IR_MOV_RIP_GOT || kop == IR_MOV_SYM_32S ||
+                             kop == IR_MOV_RI64 || kop == IR_MOV_RI32 ||
+                             kop == IR_MOV_RR64 || kop == IR_MOV_RR32 || kop == IR_MOVSXD_RR ||
+                             kop == IR_MOVZX_RR8 || kop == IR_MOVZX_RR16 || kop == IR_MOVSX_RR8 || kop == IR_MOVSX_RR16 ||
+                             kop == IR_CVTTSD2SI64 || kop == IR_CVTTSS2SI64 || kop == IR_MOVQ_RX || kop == IR_MOVD_RX);
+                    } else {
+                        is_pure_def =
+                            (kop == IR_MOV_RM32 || kop == IR_MOVZX_RM8 || kop == IR_MOVZX_RM16 ||
+                             kop == IR_MOV_RI32 || kop == IR_MOV_RR32 ||
+                             kop == IR_MOVZX_RR8 || kop == IR_MOVZX_RR16 || kop == IR_MOVD_RX);
+                    }
+                }
+                if (is_pure_def) {
+                    ops[k].r1 = dst;
+                    ops[j].op = IR_NOP;
+                    break;
+                }
+                uint16_t tg = op_touched_gprs(ok);
+                if (tg & ((1u << dst) | (1u << src))) break;
+                if ((ok.flags & 1u) != 0u) break;
             }
         }
     }
