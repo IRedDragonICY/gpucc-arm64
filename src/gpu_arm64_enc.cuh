@@ -502,6 +502,18 @@ struct Arm64Asm {
     __device__ __forceinline__ void ldrb(uint8_t rt, uint8_t rn, int32_t disp)    { emit_mem_op(0x39400000u, 0x38400000u, 0, rt, rn, disp); }
     __device__ __forceinline__ void ldrsb64(uint8_t rt, uint8_t rn, int32_t disp) { emit_mem_op(0x39800000u, 0x38800000u, 0, rt, rn, disp); }
 
+    // Wave 22: Pre-indexed loads `ldr* rt, [rn, #simm9]!` (-256 <= simm9 <= 255, requires rt != rn)
+    __device__ __forceinline__ void emit_ldr_pre(uint32_t unscaled_base, uint8_t rt, uint8_t rn, int32_t simm9) {
+        emit32(unscaled_base | 0x00000C00u | (((uint32_t)simm9 & 0x1FFu) << 12) | ((uint32_t)(rn & 31u) << 5) | (rt & 31u));
+    }
+    __device__ __forceinline__ void ldr64_pre(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_ldr_pre(0xF8400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldr32_pre(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_ldr_pre(0xB8400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrsw_pre(uint8_t rt, uint8_t rn, int32_t simm9)   { emit_ldr_pre(0xB8800000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrh_pre(uint8_t rt, uint8_t rn, int32_t simm9)    { emit_ldr_pre(0x78400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrsh64_pre(uint8_t rt, uint8_t rn, int32_t simm9) { emit_ldr_pre(0x78800000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrb_pre(uint8_t rt, uint8_t rn, int32_t simm9)    { emit_ldr_pre(0x38400000u, rt, rn, simm9); }
+    __device__ __forceinline__ void ldrsb64_pre(uint8_t rt, uint8_t rn, int32_t simm9) { emit_ldr_pre(0x38800000u, rt, rn, simm9); }
+
     __device__ __forceinline__ void str64(uint8_t rt, uint8_t rn, int32_t disp)   { emit_mem_op(0xF9000000u, 0xF8000000u, 3, rt, rn, disp); }
     __device__ __forceinline__ void str32(uint8_t rt, uint8_t rn, int32_t disp)   { emit_mem_op(0xB9000000u, 0xB8000000u, 2, rt, rn, disp); }
     __device__ __forceinline__ void strh(uint8_t rt, uint8_t rn, int32_t disp)    { emit_mem_op(0x79000000u, 0x78000000u, 1, rt, rn, disp); }

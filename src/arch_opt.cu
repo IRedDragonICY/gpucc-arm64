@@ -4098,7 +4098,9 @@ __global__ void k_arch_d_cleanup_ir(
                 uint8_t ext = (sz == 8u) ? 3u
                             : ((sz == 4u) ? (uint8_t)(((zext32_mask & (1u << r2)) ? 1u : 0u) |
                                                       ((sext32_mask & (1u << r2)) ? 2u : 0u))
-                                          : 0u);
+                            : ((sz == 2u) ? (uint8_t)((zext16_mask & (1u << r2)) ? 1u : 0u)
+                            : ((sz == 1u) ? (uint8_t)((zext8_mask  & (1u << r2)) ? 1u : 0u)
+                                          : 0u)));
                 if (r1 == RBP && disp < 0 && sz > 0u && op != IR_MOVSD_MX && op != IR_MOVSS_MX) {
                     // Wave 14B: Redundant store-back elimination — if [RBP, disp] ALREADY holds exact value of r2, delete store!
                     if ((o.flags & 0x30u) == 0u) {
@@ -5835,6 +5837,62 @@ __global__ void k_arch_d_cleanup_ir(
             }
         }
         if (shift_elided) run_local_dce();
+
+        // 1b) Wave 22: Fold adjacent ADD_RI64/SUB_RI64 and IR_LEA immediate chains
+        // (`add r1, #d1; add r1, #d2` -> `add r1, #(d1+d2)` and `lea r1, [r2+d1]; add r1, #d2` -> `lea r1, [r2+d1+d2]`)
+        for (uint32_t j = 3u; j + 1u < n; j++) {
+            uint8_t op1 = ops[j].op;
+            if (op1 != IR_ADD_RI64 && op1 != IR_SUB_RI64 && op1 != IR_LEA) continue;
+            if (op1 == IR_LEA && (ops[j].r2 & 15u) == RBP) continue; // preserve exact RBP-relative stack escape base (e.g. va_arg GP save area!)
+            if ((ops[j].flags & 0x30u) != 0u) continue;
+            uint8_t r1 = ops[j].r1 & 15u;
+            if (r1 == RSP || r1 == RBP) continue;
+            uint32_t k = j + 1u;
+            while (k < n && ops[k].op == IR_NOP) k++;
+            if (k >= n || (ops[k].flags & 0x31u) != 0u) continue;
+            uint8_t op2 = ops[k].op;
+            if ((op2 == IR_ADD_RI64 || op2 == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
+                // Ensure flags from op2 are not consumed by a following JCC/SETCC
+                uint32_t nxt = k + 1u;
+                while (nxt < n && ops[nxt].op == IR_NOP) nxt++;
+                if (nxt < n && (ops[nxt].op == IR_JCC || ops[nxt].op == IR_SETCC)) continue;
+                int64_t d1 = (op1 == IR_SUB_RI64) ? -(int64_t)(int32_t)ops[j].imm : (int64_t)(int32_t)ops[j].imm;
+                int64_t d2 = (op2 == IR_SUB_RI64) ? -(int64_t)(int32_t)ops[k].imm : (int64_t)(int32_t)ops[k].imm;
+                if ((int64_t)ops[j].imm != (int64_t)(int32_t)ops[j].imm ||
+                    (int64_t)ops[k].imm != (int64_t)(int32_t)ops[k].imm) continue;
+                int64_t sum = d1 + d2;
+                if (sum < -0x7FFF0000LL || sum > 0x7FFF0000LL) continue;
+                if (op1 == IR_LEA) {
+                    ops[j].imm = (uint64_t)(int64_t)(int32_t)sum;
+                    ops[k].op = IR_NOP;
+                } else {
+                    if (sum == 0LL) {
+                        ops[j].op = IR_NOP;
+                        ops[k].op = IR_NOP;
+                    } else if (sum > 0LL) {
+                        ops[j].op = IR_ADD_RI64;
+                        ops[j].imm = (uint64_t)sum;
+                        ops[k].op = IR_NOP;
+                    } else {
+                        ops[j].op = IR_SUB_RI64;
+                        ops[j].imm = (uint64_t)(-sum);
+                        ops[k].op = IR_NOP;
+                    }
+                }
+            } else if (op1 == IR_LEA && op2 == IR_LEA && (ops[k].r2 & 15u) == r1) {
+                uint8_t dst2 = ops[k].r1 & 15u;
+                if (dst2 == RSP || dst2 == RBP) continue;
+                int64_t d1 = (int64_t)(int32_t)ops[j].imm;
+                int64_t d2 = (int64_t)(int32_t)ops[k].imm;
+                int64_t sum = d1 + d2;
+                if (sum < -0x7FFF0000LL || sum > 0x7FFF0000LL) continue;
+                if (dst2 == r1 || is_src_dead_after(k + 1u, r1)) {
+                    ops[k].r2 = ops[j].r2;
+                    ops[k].imm = (uint64_t)(int64_t)(int32_t)sum;
+                    ops[j].op = IR_NOP;
+                }
+            }
+        }
 
         // 2) Backward Copy-Coalescing: `pure_def src, ...; ...; MOV_RR64/32 dst, src [; TEST/CMP src]` -> `pure_def dst, ... [; TEST/CMP dst]`
         for (uint32_t j = 4u; j < n; j++) {

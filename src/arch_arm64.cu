@@ -2189,6 +2189,105 @@ __device__ __noinline__ uint32_t try_emit_ext_fuse_arm64(
                         return 2u;
                     }
                 }
+                // 1p. Wave 22 4-op: ext_load tmp, xe; ADD/SUB_RI64/LEA tmp, imm; ext_store [rbp, same_ext], tmp; LOAD dst, [tmp]
+                // -> 1-insn pre-indexed `ldr* xdst, [xe, #imm]!` (for -256..255, xdst != xe) or 2-insn `add xe, xe, #imm; ldr* xdst, [xe]`!
+                if (is64_val && k == 1u && i + 3u < c_e &&
+                    (ops[i + 2u].flags & 0x31u) == 0u && (ops[i + 3u].flags & 0x31u) == 0u) {
+                    const IrOp& o2 = ops[i + 2u];
+                    const IrOp& o3 = ops[i + 3u];
+                    bool o1_inc = ((o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64) && (o1.r1 & 15u) == tmp) ||
+                                  (o1.op == IR_LEA && (o1.r1 & 15u) == tmp && (o1.r2 & 15u) == tmp);
+                    if (o1_inc && o2.op == IR_MOV_MR64 && (o2.r1 & 15u) == RBP && (o2.r2 & 15u) == tmp &&
+                        (int32_t)(int64_t)o2.imm == (int32_t)(int64_t)o0.imm &&
+                        (o3.op == IR_MOV_RM64 || o3.op == IR_MOV_RM32 || o3.op == IR_MOVSXD_RM ||
+                         o3.op == IR_MOVZX_RM16 || o3.op == IR_MOVSX_RM16 ||
+                         o3.op == IR_MOVZX_RM8 || o3.op == IR_MOVSX_RM8) &&
+                        (o3.r2 & 15u) == tmp && (int32_t)(int64_t)o3.imm == 0 &&
+                        !next_reads_flags(i + 4u)) {
+                        uint8_t dst3 = o3.r1 & 15u;
+                        uint8_t xd3 = x64_to_a64_reg(dst3);
+                        int64_t delta64 = (o1.op == IR_SUB_RI64) ? -(int64_t)(int32_t)o1.imm : (int64_t)(int32_t)o1.imm;
+                        if (xd3 != A64_SP && (int64_t)o1.imm == (int64_t)(int32_t)o1.imm &&
+                            delta64 >= -0x7FFF0000LL && delta64 <= 0x7FFF0000LL &&
+                            (dst3 == tmp || a64_reg_dead_next(i + 4u, n, ops, tmp))) {
+                            int32_t delta = (int32_t)delta64;
+                            if (delta >= -256 && delta <= 255 && xd3 != xe) {
+                                if      (o3.op == IR_MOV_RM64)   a.ldr64_pre(xd3, xe, delta);
+                                else if (o3.op == IR_MOV_RM32)   a.ldr32_pre(xd3, xe, delta);
+                                else if (o3.op == IR_MOVSXD_RM)  a.ldrsw_pre(xd3, xe, delta);
+                                else if (o3.op == IR_MOVZX_RM16) a.ldrh_pre(xd3, xe, delta);
+                                else if (o3.op == IR_MOVSX_RM16) a.ldrsh64_pre(xd3, xe, delta);
+                                else if (o3.op == IR_MOVZX_RM8)  a.ldrb_pre(xd3, xe, delta);
+                                else                             a.ldrsb64_pre(xd3, xe, delta);
+                                return 4u;
+                            } else {
+                                a.add_any_imm(true, xe, xe, delta);
+                                if      (o3.op == IR_MOV_RM64)   a.ldr64(xd3, xe, 0);
+                                else if (o3.op == IR_MOV_RM32)   a.ldr32(xd3, xe, 0);
+                                else if (o3.op == IR_MOVSXD_RM)  a.ldrsw(xd3, xe, 0);
+                                else if (o3.op == IR_MOVZX_RM16) a.ldrh(xd3, xe, 0);
+                                else if (o3.op == IR_MOVSX_RM16) a.ldrsh64(xd3, xe, 0);
+                                else if (o3.op == IR_MOVZX_RM8)  a.ldrb(xd3, xe, 0);
+                                else                             a.ldrsb64(xd3, xe, 0);
+                                return 4u;
+                            }
+                        }
+                    }
+                }
+                // 1q. Wave 22 3-op: ext_load tmp, xe (64b); LEA/ADD_RI64 ptr, [tmp + d1]; LOAD/STORE [ptr + d2]
+                // -> 1-insn `ldr*/str* [xe, d1 + d2]` (eliminates pointer arithmetic for struct field accesses!)
+                if (is64_val && i + 2u < c_e && (ops[i + 2u].flags & 0x31u) == 0u) {
+                    bool is_ptr_off = (o1.op == IR_LEA && (o1.r2 & 15u) == tmp) ||
+                                      ((o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64) && (o1.r1 & 15u) == tmp);
+                    if (is_ptr_off && (int64_t)o1.imm == (int64_t)(int32_t)o1.imm) {
+                        uint8_t ptr = o1.r1 & 15u;
+                        int64_t d1 = (o1.op == IR_SUB_RI64) ? -(int64_t)(int32_t)o1.imm : (int64_t)(int32_t)o1.imm;
+                        const IrOp& o2 = ops[i + 2u];
+                        int64_t tot64 = d1 + (int64_t)(int32_t)o2.imm;
+                        if (tot64 >= -256 && tot64 <= 32760 && !next_reads_flags(i + 3u)) {
+                            int32_t tot = (int32_t)tot64;
+                            // Load through [ptr + d2]
+                            if ((o2.op == IR_MOV_RM64 || o2.op == IR_MOV_RM32 || o2.op == IR_MOVSXD_RM ||
+                                 o2.op == IR_MOVZX_RM16 || o2.op == IR_MOVSX_RM16 ||
+                                 o2.op == IR_MOVZX_RM8 || o2.op == IR_MOVSX_RM8) &&
+                                (o2.r2 & 15u) == ptr) {
+                                uint8_t dst2 = o2.r1 & 15u, xd2 = x64_to_a64_reg(dst2);
+                                int sh = (o2.op == IR_MOV_RM64) ? 3 : ((o2.op == IR_MOV_RM32 || o2.op == IR_MOVSXD_RM) ? 2 : ((o2.op == IR_MOVZX_RM16 || o2.op == IR_MOVSX_RM16) ? 1 : 0));
+                                uint32_t sc = 1u << sh;
+                                bool fits = (tot >= -256 && tot <= 255) || (tot >= 0 && ((uint32_t)tot & (sc - 1u)) == 0u && ((uint32_t)tot >> sh) < 4096u);
+                                bool ptr_dead = (dst2 == ptr) || a64_reg_dead_next(i + 3u, n, ops, ptr);
+                                bool tmp_dead = (tmp == ptr) ? ptr_dead : ((dst2 == tmp) || a64_reg_dead_next(i + 3u, n, ops, tmp));
+                                if (fits && xd2 != A64_SP && ptr_dead && tmp_dead) {
+                                    if      (o2.op == IR_MOV_RM64)   a.ldr64(xd2, xe, tot);
+                                    else if (o2.op == IR_MOV_RM32)   a.ldr32(xd2, xe, tot);
+                                    else if (o2.op == IR_MOVSXD_RM)  a.ldrsw(xd2, xe, tot);
+                                    else if (o2.op == IR_MOVZX_RM16) a.ldrh(xd2, xe, tot);
+                                    else if (o2.op == IR_MOVSX_RM16) a.ldrsh64(xd2, xe, tot);
+                                    else if (o2.op == IR_MOVZX_RM8)  a.ldrb(xd2, xe, tot);
+                                    else                             a.ldrsb64(xd2, xe, tot);
+                                    return 3u;
+                                }
+                            }
+                            // Store through [ptr + d2]
+                            if ((o2.op == IR_MOV_MR64 || o2.op == IR_MOV_MR32 || o2.op == IR_MOV_MR16 || o2.op == IR_MOV_MR8) &&
+                                (o2.r1 & 15u) == ptr && (o2.r2 & 15u) != ptr && (o2.r2 & 15u) != tmp) {
+                                uint8_t xv2 = x64_to_a64_reg(o2.r2);
+                                int sh = (o2.op == IR_MOV_MR64) ? 3 : ((o2.op == IR_MOV_MR32) ? 2 : ((o2.op == IR_MOV_MR16) ? 1 : 0));
+                                uint32_t sc = 1u << sh;
+                                bool fits = (tot >= -256 && tot <= 255) || (tot >= 0 && ((uint32_t)tot & (sc - 1u)) == 0u && ((uint32_t)tot >> sh) < 4096u);
+                                bool ptr_dead = a64_reg_dead_next(i + 3u, n, ops, ptr);
+                                bool tmp_dead = (tmp == ptr) ? ptr_dead : a64_reg_dead_next(i + 3u, n, ops, tmp);
+                                if (fits && xv2 != A64_SP && ptr_dead && tmp_dead) {
+                                    if      (o2.op == IR_MOV_MR64) a.str64(xv2, xe, tot);
+                                    else if (o2.op == IR_MOV_MR32) a.str32(xv2, xe, tot);
+                                    else if (o2.op == IR_MOV_MR16) a.strh(xv2, xe, tot);
+                                    else                           a.strb(xv2, xe, tot);
+                                    return 3u;
+                                }
+                            }
+                        }
+                    }
+                }
                 // 1n. Wave 12A 2-op: ext_load tmp, xe (64b); IR_LEA dst, [tmp + disp] -> add_any_imm xdst, xe, disp
                 if (is64_val && o1.op == IR_LEA && (o1.r2 & 15u) == tmp) {
                     uint8_t dst = o1.r1 & 15u, xd = x64_to_a64_reg(dst);
@@ -2779,10 +2878,49 @@ __device__ __forceinline__ uint32_t try_emit_csel_arm64(
             // 4-op CSEL: JCC cc, i+3; MOV/ZERO dst, then; JMP i+4; MOV/ZERO dst, else
             bool is64_t = false, is64_e = false;
             uint8_t rd_t = 0, rs_t = 0, rd_e = 0, rs_e = 0;
-            if (a64_extract_mov_or_zero(o1, is64_t, rd_t, rs_t) &&
-                a64_extract_mov_or_zero(o3, is64_e, rd_e, rs_e) &&
-                is64_t == is64_e && rd_t == rd_e) {
-                a.csel(is64_t, rd_t, rs_e, rs_t, cond);
+            bool ok_t = a64_extract_mov_or_zero(o1, is64_t, rd_t, rs_t);
+            bool ok_e = a64_extract_mov_or_zero(o3, is64_e, rd_e, rs_e);
+            if (ok_t && ok_e && rd_t == rd_e) {
+                // Zero-register (XZR/WZR) is width-compatible with 64-bit MOV_RR64
+                if (is64_t == is64_e) {
+                    a.csel(is64_t, rd_t, rs_e, rs_t, cond);
+                    return 4u;
+                } else if (rs_t == 31u && is64_e) {
+                    a.csel(true, rd_t, rs_e, 31u, cond);
+                    return 4u;
+                } else if (rs_e == 31u && is64_t) {
+                    a.csel(true, rd_t, 31u, rs_t, cond);
+                    return 4u;
+                }
+            }
+            // Wave 22: 4-op CSEL with 1-instruction immediate on one side + reg/zero on the other
+            auto is_1insn_imm = [](const IrOp& op, bool& out_is64, uint8_t& out_rd, uint64_t& out_imm) -> bool {
+                if (op.op != IR_MOV_RI64 && op.op != IR_MOV_RI32) return false;
+                uint8_t rd = x64_to_a64_reg(op.r1);
+                if (rd == A64_SP) return false;
+                uint64_t v = (op.op == IR_MOV_RI32) ? (uint64_t)(uint32_t)op.imm : op.imm;
+                bool fits = (v <= 0xFFFFULL) || ((op.op == IR_MOV_RI64) ? (~v <= 0xFFFFULL) : (((~v) & 0xFFFFFFFFULL) <= 0xFFFFULL));
+                if (!fits) return false;
+                out_is64 = (op.op == IR_MOV_RI64);
+                out_rd = rd;
+                out_imm = v;
+                return true;
+            };
+            bool imm64 = false; uint8_t imm_rd = 0; uint64_t imm_v = 0ULL;
+            if (!ok_t && ok_e && is_1insn_imm(o1, imm64, imm_rd, imm_v) && imm_rd == rd_e &&
+                (imm64 == is64_e || rs_e == 31u)) {
+                bool use64 = imm64 || is64_e;
+                if (use64) a.mov_imm64(A64_IP0, imm_v);
+                else       a.mov_imm32(A64_IP0, (uint32_t)imm_v);
+                a.csel(use64, rd_e, rs_e, A64_IP0, cond);
+                return 4u;
+            }
+            if (ok_t && !ok_e && is_1insn_imm(o3, imm64, imm_rd, imm_v) && imm_rd == rd_t &&
+                (imm64 == is64_t || rs_t == 31u)) {
+                bool use64 = imm64 || is64_t;
+                if (use64) a.mov_imm64(A64_IP0, imm_v);
+                else       a.mov_imm32(A64_IP0, (uint32_t)imm_v);
+                a.csel(use64, rd_t, A64_IP0, rs_t, cond);
                 return 4u;
             }
         }
