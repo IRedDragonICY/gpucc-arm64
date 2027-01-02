@@ -5730,7 +5730,7 @@ __global__ void k_arch_d_cleanup_ir(
             uint32_t cur = start_idx;
             int steps = 0;
             bool cs = is_callee_saved_gpr(reg);
-            while (steps < 28 && cur < n) {
+            while (steps < 64 && cur < n) {
                 const IrOp& o = ops[cur];
                 uint8_t op = o.op;
                 if (op == IR_NOP) { cur++; continue; }
@@ -5775,7 +5775,7 @@ __global__ void k_arch_d_cleanup_ir(
             uint32_t cur = start_idx;
             int steps = 0;
             bool cs = is_callee_saved_gpr(reg);
-            while (steps < 28 && cur < n) {
+            while (steps < 64 && cur < n) {
                 const IrOp& o = ops[cur];
                 uint8_t op = o.op;
                 if (op == IR_NOP) { cur++; continue; }
@@ -5831,14 +5831,57 @@ __global__ void k_arch_d_cleanup_ir(
         }
 
         // 1) Hardware shift-count mask elision (& 63 for 64-bit shifts, & 31 for 32-bit shifts)
-        // Wave 20: Scans backward across independent ops and `MOV_RR sh_reg, src` relays.
+        // Wave 20/31: Scans backward across independent ops, JCC exits, callee-saved calls,
+        // `MOV_RR sh_reg, src` relays, and loop-invariant headers into preheaders.
         bool shift_elided = false;
+        auto can_cross_loop_header = [&](int hdr, uint8_t reg) -> bool {
+            if (hdr <= 3) return false;
+            int prev = hdr - 1;
+            while (prev >= 3 && ops[prev].op == IR_NOP) prev--;
+            if (prev < 3) return false;
+            uint8_t pop = ops[prev].op;
+            if (pop == IR_JMP || pop == IR_RET || pop == IR_LEAVE || pop == IR_UD2 ||
+                pop == IR_SW_JT_ENTRY) return false;
+            uint32_t max_back = 0u;
+            for (uint32_t m = 0u; m < n; m++) {
+                if (is_branch_target_op(ops[m].op) && (uint32_t)ops[m].imm == (uint32_t)hdr) {
+                    if ((int)m <= hdr) return false;
+                    if (m > max_back) max_back = m;
+                }
+            }
+            if (max_back == 0u || max_back - (uint32_t)hdr > 512u) return false;
+            bool cs = is_callee_saved_gpr(reg);
+            for (uint32_t m = (uint32_t)hdr; m <= max_back; m++) {
+                uint8_t mop = ops[m].op;
+                if (mop == IR_NOP) continue;
+                if (mop == IR_INLINE_ASM || mop == IR_RAW_BYTES) return false;
+                if ((mop == IR_CALL_SYM || mop == IR_CALL_R64) && !cs) return false;
+                if (op_written_gprs(ops[m]) & (1u << reg)) return false;
+            }
+            return true;
+        };
         auto find_const_before = [&](int from, uint8_t reg, uint64_t& out_c) -> bool {
             int steps = 0;
-            for (int k = from; k >= 3 && steps < 24; k--) {
+            int hdr_cross = 0;
+            for (int k = from; k >= 3 && steps < 64; k--) {
                 uint8_t kop = ops[k].op;
                 if (kop == IR_NOP) continue;
                 steps++;
+                if (kop == IR_JCC) {
+                    if ((ops[k].flags & 1u) != 0u) {
+                        if (hdr_cross >= 2 || !can_cross_loop_header(k, reg)) return false;
+                        hdr_cross++;
+                    }
+                    continue;
+                }
+                if (kop == IR_CALL_SYM || kop == IR_CALL_R64) {
+                    if (!is_callee_saved_gpr(reg)) return false;
+                    if ((ops[k].flags & 1u) != 0u) {
+                        if (hdr_cross >= 2 || !can_cross_loop_header(k, reg)) return false;
+                        hdr_cross++;
+                    }
+                    continue;
+                }
                 if (is_barrier_or_cf(kop)) return false;
                 if ((kop == IR_MOV_RI32 || kop == IR_MOV_RI64) && (ops[k].r1 & 15u) == reg) {
                     out_c = ops[k].imm;
@@ -5847,13 +5890,19 @@ __global__ void k_arch_d_cleanup_ir(
                 if (kop == IR_MOV_RR32 || kop == IR_MOV_RR64) {
                     if ((ops[k].r1 & 15u) == reg) {
                         reg = ops[k].r2 & 15u;
-                        if ((ops[k].flags & 1u) != 0u) return false;
+                        if ((ops[k].flags & 1u) != 0u) {
+                            if (hdr_cross >= 2 || !can_cross_loop_header(k, reg)) return false;
+                            hdr_cross++;
+                        }
                         continue;
                     }
                 } else if (op_written_gprs(ops[k]) & (1u << reg)) {
                     return false;
                 }
-                if ((ops[k].flags & 1u) != 0u) return false;
+                if ((ops[k].flags & 1u) != 0u) {
+                    if (hdr_cross >= 2 || !can_cross_loop_header(k, reg)) return false;
+                    hdr_cross++;
+                }
             }
             return false;
         };
@@ -5870,7 +5919,7 @@ __global__ void k_arch_d_cleanup_ir(
             uint64_t mask = is64_sh ? 63ULL : 31ULL;
             uint8_t sh_reg = RCX;
             int scanned = 0;
-            for (int k = (int)j - 1; k >= 3 && scanned < 8; k--) {
+            for (int k = (int)j - 1; k >= 3 && scanned < 16; k--) {
                 uint8_t pop = ops[k].op;
                 if (pop == IR_NOP) continue;
                 scanned++;
