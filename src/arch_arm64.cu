@@ -2615,13 +2615,113 @@ __device__ inline void lower_arm64_warp(
         else          { c_e = (c_s + chunk < n) ? (c_s + chunk) : n; }
     }
 
-    // Check if SP == FP - sp_fsz is invariant across the entire function body (enables 1-insn [SP, +off] loads/stores!)
+    // Wave 13A: On AArch64 SP is always 16-byte aligned (prologues & PUSH/POP are 16-byte aligned),
+    // so paired x86-64 dynamic call-alignment wrappers (MOV r,RSP; SUB RSP,16; AND RSP,-16; MOV [RSP],r ... MOV RSP,[RSP])
+    // are pure no-ops! Symmetric forward/backward pairing guarantees prefix & restore are ALWAYS skipped together.
+    auto is_align_wrap_start = [&](uint32_t k) -> bool {
+        if (k + 3u >= n) return false;
+        if (ops[k].op != IR_MOV_RR64 || (ops[k].r2 & 15u) != RSP) return false;
+        uint8_t tmp = ops[k].r1 & 15u;
+        if (tmp == RSP || tmp == RBP) return false;
+        return ops[k + 1u].op == IR_SUB_RI64 && (ops[k + 1u].r1 & 15u) == RSP && ops[k + 1u].imm == 16ULL &&
+               ops[k + 2u].op == IR_AND_RI64 && (ops[k + 2u].r1 & 15u) == RSP && ops[k + 2u].imm == 0xFFFFFFFFFFFFFFF0ULL &&
+               ops[k + 3u].op == IR_MOV_MR64 && (ops[k + 3u].r1 & 15u) == RSP && (ops[k + 3u].r2 & 15u) == tmp && ops[k + 3u].imm == 0ULL &&
+               (ops[k + 1u].flags & 1u) == 0u && (ops[k + 2u].flags & 1u) == 0u && (ops[k + 3u].flags & 1u) == 0u;
+    };
+    auto is_align_wrap_restore = [&](uint32_t idx) -> bool {
+        return ops[idx].op == IR_MOV_RM64 && (ops[idx].r1 & 15u) == RSP && (ops[idx].r2 & 15u) == RSP && ops[idx].imm == 0ULL;
+    };
+    auto align_wrap_prefix_paired = [&](uint32_t k) -> bool {
+        if (!is_align_wrap_start(k)) return false;
+        uint32_t lim = (k + 68u < n) ? (k + 68u) : n;
+        for (uint32_t m = k + 4u; m < lim; m++) {
+            if ((ops[m].flags & 1u) != 0u) return false;
+            if (is_align_wrap_restore(m)) return true;
+            uint8_t mop = ops[m].op;
+            if (mop == IR_JMP || mop == IR_JCC || mop == IR_RET || mop == IR_LEAVE ||
+                mop == IR_PUSH || mop == IR_POP || mop == IR_UD2 ||
+                mop == IR_INLINE_ASM || mop == IR_RAW_BYTES || is_align_wrap_start(m))
+                return false;
+        }
+        return false;
+    };
+    auto align_wrap_restore_paired = [&](uint32_t idx) -> bool {
+        if (!is_align_wrap_restore(idx)) return false;
+        if ((ops[idx].flags & 1u) != 0u) return false;
+        uint32_t lo = (idx > 68u) ? (idx - 68u) : 3u;
+        for (int32_t m = (int32_t)idx - 1; m >= (int32_t)lo; m--) {
+            if (m >= 3 && is_align_wrap_start((uint32_t)(m - 3))) {
+                return ((uint32_t)m + 1u <= idx) && ((uint32_t)(idx - (uint32_t)(m - 3)) < 68u);
+            }
+            if ((ops[m].flags & 1u) != 0u) return false;
+            uint8_t mop = ops[m].op;
+            if (mop == IR_JMP || mop == IR_JCC || mop == IR_RET || mop == IR_LEAVE ||
+                mop == IR_PUSH || mop == IR_POP || mop == IR_UD2 ||
+                mop == IR_INLINE_ASM || mop == IR_RAW_BYTES || is_align_wrap_restore((uint32_t)m))
+                return false;
+        }
+        return false;
+    };
+    auto is_align_wrap_op = [&](uint32_t idx) -> bool {
+        if (align_wrap_restore_paired(idx)) return true;
+        if (align_wrap_prefix_paired(idx)) return true;
+        if (idx >= 1u && align_wrap_prefix_paired(idx - 1u)) return true;
+        if (idx >= 2u && align_wrap_prefix_paired(idx - 2u)) return true;
+        if (idx >= 3u && align_wrap_prefix_paired(idx - 3u)) return true;
+        return false;
+    };
+
+    // Wave 13B: Recognize balanced same-BB `sub rsp, K ... add rsp, K` call-arg windows so sp_fsz
+    // stays active everywhere outside those tiny call windows (eliminates hundreds of `sub x17, x29`!).
+    auto is_balanced_sp_sub = [&](uint32_t idx) -> bool {
+        if (ops[idx].op != IR_SUB_RI64 || (ops[idx].r1 & 15u) != RSP || ops[idx].imm == 0ULL) return false;
+        uint64_t K = ops[idx].imm;
+        uint32_t lim_sp = (idx + 64u < n) ? (idx + 64u) : n;
+        for (uint32_t j = idx + 1u; j < lim_sp; j++) {
+            if (is_align_wrap_op(j)) continue;
+            if ((ops[j].flags & 1u) != 0u) return false;
+            uint8_t jop = ops[j].op;
+            if (jop == IR_NOP) continue;
+            if (jop == IR_ADD_RI64 && (ops[j].r1 & 15u) == RSP && ops[j].imm == K) return true;
+            if (jop == IR_JMP || jop == IR_JCC || jop == IR_RET || jop == IR_LEAVE ||
+                jop == IR_PUSH || jop == IR_POP || jop == IR_INLINE_ASM || jop == IR_RAW_BYTES ||
+                jop == IR_PROLOGUE_SUB_RSP) return false;
+            if ((jop == IR_SUB_RR64 || jop == IR_ADD_RR64 || jop == IR_SUB_RI64 || jop == IR_ADD_RI64 ||
+                 jop == IR_AND_RI64 || jop == IR_MOV_RR64 || jop == IR_MOV_RM64 || jop == IR_LEA) &&
+                (ops[j].r1 & 15u) == RSP) return false;
+        }
+        return false;
+    };
+    auto is_balanced_sp_add = [&](uint32_t idx) -> bool {
+        if (ops[idx].op != IR_ADD_RI64 || (ops[idx].r1 & 15u) != RSP || ops[idx].imm == 0ULL) return false;
+        uint64_t K = ops[idx].imm;
+        uint32_t lo_sp = (idx > 64u) ? (idx - 64u) : 3u;
+        for (uint32_t j = idx; j > lo_sp; ) {
+            if ((ops[j].flags & 1u) != 0u) return false;
+            j--;
+            if (is_align_wrap_op(j)) continue;
+            uint8_t jop = ops[j].op;
+            if (jop == IR_NOP) continue;
+            if (jop == IR_SUB_RI64 && (ops[j].r1 & 15u) == RSP && ops[j].imm == K) return true;
+            if (jop == IR_JMP || jop == IR_JCC || jop == IR_RET || jop == IR_LEAVE ||
+                jop == IR_PUSH || jop == IR_POP || jop == IR_INLINE_ASM || jop == IR_RAW_BYTES ||
+                jop == IR_PROLOGUE_SUB_RSP) return false;
+            if ((jop == IR_SUB_RR64 || jop == IR_ADD_RR64 || jop == IR_SUB_RI64 || jop == IR_ADD_RI64 ||
+                 jop == IR_AND_RI64 || jop == IR_MOV_RR64 || jop == IR_MOV_RM64 || jop == IR_LEA) &&
+                (ops[j].r1 & 15u) == RSP) return false;
+        }
+        return false;
+    };
+
+    // Check if SP == FP - sp_fsz is invariant across the function body outside balanced call-arg windows
     uint32_t sp_fsz = 0u;
     if (n >= 3u && ops[0].op == IR_PUSH && (ops[0].r1 & 15u) == RBP &&
         ops[1].op == IR_MOV_RR64 && (ops[1].r1 & 15u) == RBP && (ops[1].r2 & 15u) == RSP &&
         ops[2].op == IR_PROLOGUE_SUB_RSP) {
         bool my_dirty = false;
         for (uint32_t i = 3u + lane; i < n; i += 32u) {
+            if (is_align_wrap_op(i)) continue;
+            if (is_balanced_sp_sub(i) || is_balanced_sp_add(i)) continue;
             uint8_t op = ops[i].op;
             if (op == IR_PUSH || op == IR_POP || op == IR_INLINE_ASM || op == IR_RAW_BYTES ||
                 op == IR_PROLOGUE_SUB_RSP) {
@@ -2638,9 +2738,33 @@ __device__ inline void lower_arm64_warp(
         }
     }
 
+    // Compute whether chunk start c_s begins inside a balanced `sub rsp, K ... add rsp, K` window
+    uint32_t init_sp_delta = 0u;
+    if (sp_fsz > 0u && c_s > 3u) {
+        uint32_t lo_sp = (c_s > 64u) ? (c_s - 64u) : 3u;
+        for (uint32_t j = c_s; j > lo_sp; ) {
+            if ((ops[j].flags & 1u) != 0u) break;
+            j--;
+            if (is_align_wrap_op(j)) continue;
+            uint8_t jop = ops[j].op;
+            if (jop == IR_NOP) continue;
+            if (jop == IR_ADD_RI64 && (ops[j].r1 & 15u) == RSP) break;
+            if (jop == IR_SUB_RI64 && (ops[j].r1 & 15u) == RSP && ops[j].imm > 0ULL) {
+                init_sp_delta = (uint32_t)ops[j].imm;
+                break;
+            }
+            if (jop == IR_JMP || jop == IR_JCC || jop == IR_RET || jop == IR_LEAVE) break;
+        }
+    }
+
     // Pass 1A: Zero-write exact sizing (CSEL/CSINC/CSNEG/CSET, TBZ/CBZ, EXT-fuse, indexed/LEA/UBFX/MADD, 3-addr ALU, LDP/STP)
     Arm64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
+    uint32_t sp_delta = init_sp_delta;
     for (uint32_t i = c_s; i < c_e; i++) {
+        if (is_align_wrap_op(i)) continue;
+        uint32_t cur_sp_fsz = (sp_delta == 0u) ? sp_fsz : 0u;
+        if (sp_fsz > 0u && ops[i].op == IR_SUB_RI64 && (ops[i].r1 & 15u) == RSP) sp_delta += (uint32_t)ops[i].imm;
+        else if (sp_fsz > 0u && ops[i].op == IR_ADD_RI64 && (ops[i].r1 & 15u) == RSP) sp_delta -= (uint32_t)ops[i].imm;
         uint32_t c_csel = try_emit_csel_arm64(i, c_e, ops, sizer);
         if (c_csel > 0u) { i += c_csel - 1u; continue; }
         uint32_t c_tbz = try_emit_tbz_arm64(i, c_e, n, ops, sizer);
@@ -2653,16 +2777,16 @@ __device__ inline void lower_arm64_warp(
                 i++; continue;
             }
         }
-        uint32_t c_call = try_emit_call_fuse_arm64(i, c_e, n, ops, sizer, sp_fsz, &ext);
+        uint32_t c_call = try_emit_call_fuse_arm64(i, c_e, n, ops, sizer, cur_sp_fsz, &ext);
         if (c_call > 0u) { i += c_call - 1u; continue; }
-        uint32_t c_ext = try_emit_ext_fuse_arm64(i, c_e, n, ops, sizer, sp_fsz, &ext);
+        uint32_t c_ext = try_emit_ext_fuse_arm64(i, c_e, n, ops, sizer, cur_sp_fsz, &ext);
         if (c_ext > 0u) { i += c_ext - 1u; continue; }
-        uint32_t c_idx = try_emit_indexed_arm64(i, c_e, n, ops, sizer, sp_fsz, &ext);
+        uint32_t c_idx = try_emit_indexed_arm64(i, c_e, n, ops, sizer, cur_sp_fsz, &ext);
         if (c_idx > 0u) { i += c_idx - 1u; continue; }
         uint32_t c_alu = try_emit_3addr_arm64(i, c_e, n, ops, sizer);
         if (c_alu > 0u) { i += c_alu - 1u; continue; }
         if (try_emit_pair_arm64(i, c_e, ops, sizer, &ext)) { i++; continue; }
-        emit_one_ir_op_arm64(i, ops, n, fm, sizer, sp_fsz, &ext);
+        emit_one_ir_op_arm64(i, ops, n, fm, sizer, cur_sp_fsz, &ext);
     }
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
@@ -2692,9 +2816,14 @@ __device__ inline void lower_arm64_warp(
 
     // Pass 1B: Parallel emit into disjoint slices (identical order to Pass 1A!)
     Arm64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
+    sp_delta = init_sp_delta;
     for (uint32_t i = c_s; i < c_e; i++) {
         uint32_t start_pos = a.pos;
         ir_pos[i] = start_pos;
+        if (is_align_wrap_op(i)) continue;
+        uint32_t cur_sp_fsz = (sp_delta == 0u) ? sp_fsz : 0u;
+        if (sp_fsz > 0u && ops[i].op == IR_SUB_RI64 && (ops[i].r1 & 15u) == RSP) sp_delta += (uint32_t)ops[i].imm;
+        else if (sp_fsz > 0u && ops[i].op == IR_ADD_RI64 && (ops[i].r1 & 15u) == RSP) sp_delta -= (uint32_t)ops[i].imm;
         uint32_t c_csel = try_emit_csel_arm64(i, c_e, ops, a);
         if (c_csel > 0u) {
             for (uint32_t k = 0u; k < c_csel; k++) ir_pos[i + k] = start_pos | 0x80000000u;
@@ -2718,7 +2847,7 @@ __device__ inline void lower_arm64_warp(
                 continue;
             }
         }
-        uint32_t c_call = try_emit_call_fuse_arm64(i, c_e, n, ops, a, sp_fsz, &ext);
+        uint32_t c_call = try_emit_call_fuse_arm64(i, c_e, n, ops, a, cur_sp_fsz, &ext);
         if (c_call > 0u) {
             if (c_call == 3u && ops[i + 2u].op == IR_JCC) {
                 ir_pos[i + 1u] = a.pos - 4u;
@@ -2729,7 +2858,7 @@ __device__ inline void lower_arm64_warp(
             i += c_call - 1u;
             continue;
         }
-        uint32_t c_ext = try_emit_ext_fuse_arm64(i, c_e, n, ops, a, sp_fsz, &ext);
+        uint32_t c_ext = try_emit_ext_fuse_arm64(i, c_e, n, ops, a, cur_sp_fsz, &ext);
         if (c_ext > 0u) {
             if (c_ext == 3u && ops[i + 2u].op == IR_JCC) {
                 ir_pos[i + 1u] = a.pos;
@@ -2740,7 +2869,7 @@ __device__ inline void lower_arm64_warp(
             i += c_ext - 1u;
             continue;
         }
-        uint32_t c_idx = try_emit_indexed_arm64(i, c_e, n, ops, a, sp_fsz, &ext);
+        uint32_t c_idx = try_emit_indexed_arm64(i, c_e, n, ops, a, cur_sp_fsz, &ext);
         if (c_idx > 0u) {
             for (uint32_t k = 1u; k < c_idx; k++) ir_pos[i + k] = a.pos;
             i += c_idx - 1u;
@@ -2757,7 +2886,7 @@ __device__ inline void lower_arm64_warp(
             i++;
             continue;
         }
-        emit_one_ir_op_arm64(i, ops, n, fm, a, sp_fsz, &ext);
+        emit_one_ir_op_arm64(i, ops, n, fm, a, cur_sp_fsz, &ext);
     }
     __syncwarp();
 
