@@ -434,6 +434,18 @@ struct Arm64Asm {
         if (sh == 0) { if (rd != rn) mov_rr(true, rd, rn); return; }
         emit32(0xD340FC00u | ((uint32_t)sh << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
+    __device__ __forceinline__ void lsl_imm32(uint8_t rd, uint8_t rn, uint8_t sh) {
+        sh &= 31u;
+        if (sh == 0) { mov_rr(false, rd, rn); return; }
+        uint32_t immr = (32u - sh) & 31u;
+        uint32_t imms = 31u - sh;
+        emit32(0x53000000u | (immr << 16) | (imms << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void lsr_imm32(uint8_t rd, uint8_t rn, uint8_t sh) {
+        sh &= 31u;
+        if (sh == 0) { mov_rr(false, rd, rn); return; }
+        emit32(0x53007C00u | ((uint32_t)sh << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void asr_imm64(uint8_t rd, uint8_t rn, uint8_t sh) {
         sh &= 63u;
         if (sh == 0) { if (rd != rn) mov_rr(true, rd, rn); return; }

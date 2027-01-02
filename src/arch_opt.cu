@@ -3820,6 +3820,22 @@ __global__ void k_arch_d_cleanup_ir(
             // Converts `xor rdx, rdx; mov r, 2^k; div r` into single-cycle shift (quotient) or mask (remainder).
             if ((op == IR_DIV64 || op == IR_DIV32) && k_ok[r1] && k_ok[RDX] && k_val[RDX] == 0ULL) {
                 uint64_t dv = (op == IR_DIV32) ? (uint64_t)(uint32_t)k_val[r1] : k_val[r1];
+                // Wave 40: Fold constant unsigned division (e.g. sizeof(U64)/sizeof(U32) = 8/4 -> 2)!
+                if (dv != 0ULL && k_ok[RAX]) {
+                    uint64_t nv = (op == IR_DIV32) ? (uint64_t)(uint32_t)k_val[RAX] : k_val[RAX];
+                    uint64_t qv = nv / dv;
+                    uint64_t rv = nv % dv;
+                    if (rv == 0ULL) {
+                        o.op = ((qv >> 32) == 0ULL) ? IR_MOV_RI32 : IR_MOV_RI64;
+                        o.r1 = RAX; o.r2 = 0; o.imm = qv;
+                        kill_reg(RAX);
+                        k_ok[RAX] = 1u; k_val[RAX] = qv;
+                        if ((qv >> 32) == 0ULL) zext32_mask |= (uint16_t)(1u << RAX);
+                        if ((uint64_t)(int64_t)(int32_t)qv == qv) sext32_mask |= (uint16_t)(1u << RAX);
+                        cmp_k_valid = false;
+                        continue;
+                    }
+                }
                 if (dv >= 2ULL && (dv & (dv - 1ULL)) == 0ULL) {
                     uint8_t sh = (uint8_t)(__ffsll((long long)dv) - 1);
                     // Check whether RDX (remainder) or RAX (quotient) is dead after i in this basic block
