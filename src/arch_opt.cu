@@ -4042,6 +4042,78 @@ __global__ void k_arch_d_cleanup_ir(
                     sext32_mask |= (uint16_t)(1u << r1);
                     cmp_k_valid = false;
                     continue;
+                } else if (k_ok[r2] && k_val[r2] > 1ULL && (k_val[r2] & (k_val[r2] - 1ULL)) == 0ULL) {
+                    uint8_t sh = (uint8_t)(__ffsll((long long)k_val[r2]) - 1);
+                    o.op = IR_SHL_I64; o.r2 = sh; o.imm = 0ULL;
+                    kill_reg(r1);
+                    cmp_k_valid = false;
+                    continue;
+                }
+            }
+            if (op == IR_IMUL_RR32 && r1 != RSP && r1 != RBP && !next_reads_flags(i)) {
+                if (copy_of[r2] != 0xFFu) { o.r2 = copy_of[r2]; r2 = o.r2; }
+                if (k_ok[r2]) {
+                    uint32_t v32 = (uint32_t)k_val[r2];
+                    if (v32 == 0u) {
+                        o.op = IR_MOV_RI32; o.r2 = 0; o.imm = 0ULL;
+                        kill_reg(r1);
+                        k_ok[r1] = 1u; k_val[r1] = 0ULL;
+                        zext32_mask |= (uint16_t)(1u << r1);
+                        sext32_mask |= (uint16_t)(1u << r1);
+                        cmp_k_valid = false;
+                        continue;
+                    } else if (v32 == 1u) {
+                        if ((zext32_mask & (1u << r1)) != 0u) { o.op = IR_NOP; continue; }
+                        o.op = IR_MOV_RR32; o.r2 = r1; o.imm = 0ULL;
+                        kill_reg(r1);
+                        zext32_mask |= (uint16_t)(1u << r1);
+                        cmp_k_valid = false;
+                        continue;
+                    } else if (v32 == 0xFFFFFFFFu) {
+                        o.op = IR_NEG32; o.r2 = 0; o.imm = 0ULL;
+                        kill_reg(r1);
+                        zext32_mask |= (uint16_t)(1u << r1);
+                        cmp_k_valid = false;
+                        continue;
+                    } else if (v32 > 1u && (v32 & (v32 - 1u)) == 0u) {
+                        // Safe to strength-reduce 32-bit mul by 2^sh -> SHL_I64 r1, sh when the
+                        // immediate consumer only reads low 32 bits of r1 and r1 is overwritten next.
+                        uint32_t j1 = i + 1u;
+                        while (j1 < n && ops[j1].op == IR_NOP) j1++;
+                        bool ok32 = false;
+                        if (j1 < n && (ops[j1].flags & 0x31u) == 0u) {
+                            const IrOp& n1 = ops[j1];
+                            uint8_t nr1 = n1.r1 & 15u, nr2 = n1.r2 & 15u;
+                            if (nr1 == r1 && (n1.op == IR_MOV_RR32 || n1.op == IR_MOVSXD_RR ||
+                                              n1.op == IR_ADD_RR32 || n1.op == IR_SUB_RR32 ||
+                                              n1.op == IR_AND_RR32 || n1.op == IR_OR_RR32 || n1.op == IR_XOR_RR32 ||
+                                              n1.op == IR_ADD_RI32 || n1.op == IR_SUB_RI32 ||
+                                              n1.op == IR_AND_RI32 || n1.op == IR_OR_RI32 || n1.op == IR_XOR_RI32)) {
+                                ok32 = true;
+                            } else if ((n1.op == IR_MOV_RR32 || n1.op == IR_MOVSXD_RR) && nr2 == r1) {
+                                uint32_t j2 = j1 + 1u;
+                                while (j2 < n && ops[j2].op == IR_NOP) j2++;
+                                if (j2 < n) {
+                                const IrOp& n2 = ops[j2];
+                                if ((n2.flags & 0x31u) == 0u && (n2.r1 & 15u) == r1 &&
+                                    (n2.op == IR_MOV_RI32 || n2.op == IR_MOV_RI64 ||
+                                     ((n2.r2 & 15u) != r1 &&
+                                      (n2.op == IR_MOV_RM64 || n2.op == IR_MOV_RM32 || n2.op == IR_MOVSXD_RM ||
+                                       n2.op == IR_MOVZX_RM16 || n2.op == IR_MOVSX_RM16 ||
+                                       n2.op == IR_MOVZX_RM8 || n2.op == IR_MOVSX_RM8)))) {
+                                    ok32 = true;
+                                }
+                                }
+                            }
+                        }
+                        if (ok32) {
+                            uint8_t sh = (uint8_t)(__ffs((int)v32) - 1);
+                            o.op = IR_SHL_I64; o.r2 = sh; o.imm = 0ULL;
+                            kill_reg(r1);
+                            cmp_k_valid = false;
+                            continue;
+                        }
+                    }
                 }
             }
             if (op == IR_AND_RR64 && r1 != RSP && r1 != RBP && !next_reads_flags(i)) {

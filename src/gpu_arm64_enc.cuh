@@ -327,6 +327,22 @@ struct Arm64Asm {
     __device__ __forceinline__ void eor_rr(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
         emit32((sf ? 0xCA000000u : 0x4A000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
+    // Wave 39: Shifted-register ALU (sht: 0=LSL, 1=LSR, 2=ASR; imm6: 0..63 if sf, 0..31 if !sf)
+    __device__ __forceinline__ void add_rr_sh(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t sht, uint8_t imm6) {
+        emit32((sf ? 0x8B000000u : 0x0B000000u) | ((uint32_t)(sht & 3u) << 22) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(imm6 & 63u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void sub_rr_sh(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t sht, uint8_t imm6) {
+        emit32((sf ? 0xCB000000u : 0x4B000000u) | ((uint32_t)(sht & 3u) << 22) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(imm6 & 63u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void and_rr_sh(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t sht, uint8_t imm6) {
+        emit32((sf ? 0x8A000000u : 0x0A000000u) | ((uint32_t)(sht & 3u) << 22) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(imm6 & 63u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void orr_rr_sh(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t sht, uint8_t imm6) {
+        emit32((sf ? 0xAA000000u : 0x2A000000u) | ((uint32_t)(sht & 3u) << 22) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(imm6 & 63u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
+    __device__ __forceinline__ void eor_rr_sh(bool sf, uint8_t rd, uint8_t rn, uint8_t rm, uint8_t sht, uint8_t imm6) {
+        emit32((sf ? 0xCA000000u : 0x4A000000u) | ((uint32_t)(sht & 3u) << 22) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(imm6 & 63u) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void mvn_rr(bool sf, uint8_t rd, uint8_t rm) {
         emit32((sf ? 0xAA2003E0u : 0x2A2003E0u) | ((uint32_t)(rm & 31u) << 16) | (rd & 31u));
     }
