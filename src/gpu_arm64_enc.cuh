@@ -569,6 +569,8 @@ struct Arm64Asm {
     // ---- 128-bit NEON SIMD (Q16..Q23 caller-saved scratch for Auto-Vectorizer) ----
     __device__ __forceinline__ void ldr_q(uint8_t vt, uint8_t rn, int32_t disp) { emit_mem_op(0x3DC00000u, 0x3CC00000u, 4, vt, rn, disp); }
     __device__ __forceinline__ void str_q(uint8_t vt, uint8_t rn, int32_t disp) { emit_mem_op(0x3D800000u, 0x3C800000u, 4, vt, rn, disp); }
+    __device__ __forceinline__ void ldr_q_post(uint8_t vt, uint8_t rn, int32_t simm9) { emit32(0x3CC00400u | (((uint32_t)simm9 & 0x1FFu) << 12) | ((uint32_t)(rn & 31u) << 5) | (vt & 31u)); }
+    __device__ __forceinline__ void str_q_post(uint8_t vt, uint8_t rn, int32_t simm9) { emit32(0x3C800400u | (((uint32_t)simm9 & 0x1FFu) << 12) | ((uint32_t)(rn & 31u) << 5) | (vt & 31u)); }
     __device__ __forceinline__ void dup_v16b(uint8_t vd, uint8_t rn) { emit32(0x4E010C00u | ((uint32_t)(rn & 31u) << 5) | (vd & 31u)); }
     __device__ __forceinline__ void dup_v4s(uint8_t vd, uint8_t rn)  { emit32(0x4E040C00u | ((uint32_t)(rn & 31u) << 5) | (vd & 31u)); }
     __device__ __forceinline__ void add_v16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit32(0x4E208400u | ((uint32_t)(vm & 31u) << 16) | ((uint32_t)(vn & 31u) << 5) | (vd & 31u)); }
