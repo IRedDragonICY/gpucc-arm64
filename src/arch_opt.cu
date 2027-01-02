@@ -4823,16 +4823,8 @@ __global__ void k_arch_d_cleanup_ir(
                     if ((op_touched_gprs(ops[j]) & (1u << ptr_r)) != 0u || is_barrier_or_cf(jop)) break;
                 }
                 if (vst_idx < 0) continue;
-                // Check ptr_r is overwritten or unused immediately after vst_idx (never escapes!)
-                bool ptr_dead = false;
-                for (uint32_t k = (uint32_t)vst_idx + 1u; k < n && k < (uint32_t)vst_idx + 8u; k++) {
-                    if (is_tgt(k)) break;
-                    uint8_t kop = ops[k].op;
-                    if (kop == IR_NOP) continue;
-                    if (op_read_gprs_exact(ops[k]) & (1u << ptr_r)) break;
-                    if (op_written_gprs(ops[k]) & (1u << ptr_r)) { ptr_dead = true; break; }
-                    if (is_barrier_or_cf(kop)) break;
-                }
+                // Check ptr_r is dead immediately after vst_idx (CFG-aware so unrolled loops like ZSTD_wildcopy work!)
+                bool ptr_dead = is_reg_dead_at(ops, n, (uint32_t)vst_idx + 1u, ptr_r);
                 if (!ptr_dead) continue;
                 // Verify NO other instruction in the function touches [RBP, d..d+15] or escapes RBP via MOV
                 bool slot_used = false;
@@ -4862,13 +4854,7 @@ __global__ void k_arch_d_cleanup_ir(
                                     if ((op_touched_gprs(ops[j2]) & (1u << pr2)) != 0u || is_barrier_or_cf(ops[j2].op)) break;
                                 }
                                 if (v2 >= 0) {
-                                    for (uint32_t m2 = (uint32_t)v2 + 1u; m2 < n && m2 < (uint32_t)v2 + 8u; m2++) {
-                                        if (is_tgt(m2)) break;
-                                        if (ops[m2].op == IR_NOP) continue;
-                                        if (op_read_gprs_exact(ops[m2]) & (1u << pr2)) break;
-                                        if (op_written_gprs(ops[m2]) & (1u << pr2)) { other_wo = true; break; }
-                                        if (is_barrier_or_cf(ops[m2].op)) break;
-                                    }
+                                    other_wo = is_reg_dead_at(ops, n, (uint32_t)v2 + 1u, pr2);
                                 }
                             }
                             if (!other_wo) { slot_used = true; break; }

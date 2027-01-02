@@ -307,6 +307,10 @@ struct Arm64Asm {
     __device__ __forceinline__ void subs_rr(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
         emit32((sf ? 0xEB000000u : 0x6B000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
+    // Wave 23: SUBS (extended register) 32-bit: opt=0 UXTB, 1 UXTH, 4 SXTB, 5 SXTH (rd=A64_ZR -> CMP Wn, Wm, <ext>)
+    __device__ __forceinline__ void subs_ext32(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opt) {
+        emit32(0x6B200000u | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(opt & 7u) << 13) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
+    }
     __device__ __forceinline__ void and_rr(bool sf, uint8_t rd, uint8_t rn, uint8_t rm) {
         emit32((sf ? 0x8A000000u : 0x0A000000u) | ((uint32_t)(rm & 31u) << 16) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
