@@ -5749,10 +5749,11 @@ __global__ void k_arch_d_cleanup_ir(
         // Wave 20: Scans backward across independent ops and `MOV_RR sh_reg, src` relays.
         bool shift_elided = false;
         auto find_const_before = [&](int from, uint8_t reg, uint64_t& out_c) -> bool {
-            int lim = (from > 27) ? (from - 24) : 3;
-            for (int k = from; k >= lim; k--) {
+            int steps = 0;
+            for (int k = from; k >= 3 && steps < 24; k--) {
                 uint8_t kop = ops[k].op;
                 if (kop == IR_NOP) continue;
+                steps++;
                 if (is_barrier_or_cf(kop)) return false;
                 if ((kop == IR_MOV_RI32 || kop == IR_MOV_RI64) && (ops[k].r1 & 15u) == reg) {
                     out_c = ops[k].imm;
