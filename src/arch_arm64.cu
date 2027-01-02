@@ -3869,11 +3869,21 @@ __device__ __noinline__ void arm64_find_ext_regs(
     __syncwarp();
 
     bool my_bad = false, my_call = false, my_arg67 = false, my_sw_jt = false;
+    uint32_t my_sw_min = 0xFFFFFFFFu, my_sw_max = 0u;
     for (uint32_t i = lane; i < n; i += 32u) {
         const IrOp& o = ops[i];
         uint8_t op = o.op;
         if (op == IR_INLINE_ASM || op == IR_RAW_BYTES) my_bad = true;
-        if (op == IR_SW_JUMPTABLE || op == IR_SW_JT_DEFAULT || op == IR_SW_JT_ENTRY || op == IR_CLABEL) my_sw_jt = true;
+        if (op == IR_SW_JUMPTABLE || op == IR_SW_JT_DEFAULT || op == IR_SW_JT_ENTRY || op == IR_CLABEL) {
+            my_sw_jt = true;
+            if (i < my_sw_min) my_sw_min = i;
+            if (i > my_sw_max) my_sw_max = i;
+            if ((op == IR_SW_JT_DEFAULT || op == IR_SW_JT_ENTRY) && o.imm < (uint64_t)n) {
+                uint32_t t = (uint32_t)o.imm;
+                if (t < my_sw_min) my_sw_min = t;
+                if (t > my_sw_max) my_sw_max = t;
+            }
+        }
         if (op == IR_CALL_SYM || op == IR_CALL_R64) {
             my_call = true;
             uint32_t cb = i >> 5;
@@ -3893,6 +3903,12 @@ __device__ __noinline__ void arm64_find_ext_regs(
     bool has_call = (__any_sync(0xFFFFFFFFu, my_call) != 0);
     bool has_arg67 = (__any_sync(0xFFFFFFFFu, my_arg67) != 0);
     bool has_sw_jt = (__any_sync(0xFFFFFFFFu, my_sw_jt) != 0);
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t omin = __shfl_xor_sync(0xFFFFFFFFu, my_sw_min, off);
+        uint32_t omax = __shfl_xor_sync(0xFFFFFFFFu, my_sw_max, off);
+        if (omin < my_sw_min) my_sw_min = omin;
+        if (omax > my_sw_max) my_sw_max = omax;
+    }
     // Functions calling setjmp always have used_callee_mask == 0; requiring !has_call || used_callee_mask != 0 guarantees setjmp safety!
     if (has_call && fm.used_callee_mask == 0u) return;
     __syncwarp();
@@ -3925,8 +3941,8 @@ __device__ __noinline__ void arm64_find_ext_regs(
     };
 
     // Propagate loop_call_bits across backward-branch loops that actually enclose a call (2 passes for nested loops)
-    if (has_call && !has_sw_jt) {
-        for (int cpass = 0; cpass < 2; cpass++) {
+    if (has_call) {
+        for (int cpass = 0; cpass < 3; cpass++) {
             for (uint32_t i = lane; i < n; i += 32u) {
                 const IrOp& o = ops[i];
                 if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm < (uint64_t)i) {
@@ -4093,7 +4109,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
 
     // 4. Wave 16/19: In non-leaf functions, allocate zero-spill call-free locals to x12..x15 (+ x6, x7 when !has_arg67) FIRST
     // using exact boundary-bucket call range checking so locals dying before a call never spill callee-saved x24..x28!
-    if (has_call && !has_sw_jt) {
+    if (has_call) {
         static const uint8_t NONLEAF_CF[6] = {12, 13, 14, 15, 6, 7};
         int max_cf = has_arg67 ? 4 : 6;
         for (int r = 0; r < max_cf && out.n < 12; r++) {
@@ -4112,6 +4128,20 @@ __device__ __noinline__ void arm64_find_ext_regs(
                             bool cf_ok = true;
                             for (uint32_t b = b0; b <= b1; b++) {
                                 if (ws.loop_call_bits[b >> 5] & (1u << (b & 31u))) { cf_ok = false; break; }
+                            }
+                            if (cf_ok && has_sw_jt && !(li < my_sw_min || fi > my_sw_max)) {
+                                // Inside switch jump-table span: allow only strictly single-BB (no branch targets or SW_JT ops in [fi..li])
+                                if (li - fi > 64u) {
+                                    cf_ok = false;
+                                } else {
+                                    for (uint32_t kk = fi; kk <= li; kk++) {
+                                        uint8_t kop = ops[kk].op;
+                                        if (kop == IR_SW_JUMPTABLE || kop == IR_SW_JT_DEFAULT || kop == IR_SW_JT_ENTRY ||
+                                            kop == IR_CLABEL || (kk > fi && (ops[kk].flags & 1u) != 0u)) {
+                                            cf_ok = false; break;
+                                        }
+                                    }
+                                }
                             }
                             if (cf_ok) {
                                 best_u = u;

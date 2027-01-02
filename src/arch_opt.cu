@@ -6150,6 +6150,141 @@ __global__ void k_arch_d_cleanup_ir(
         }
     }
 
+    // Pass D2.5 (Wave 34): Zero-Growth In-Place Loop Inversion / Rotation (`while`/`for` 2->1 branch/iter!)
+    // Runs ONLY on final post-O3 cleanup (`lower_push_pop == true`) so Stage 0/O3 LICM and NEON auto-vectorization
+    // still see canonical top-tested loops first!
+    // Case 1 (L_exit == after_B):
+    //   `[H..J-1: cond][J: JCC exit_cc, L_exit][J+1..B-1: body][B: JMP H]`
+    //   -> `[H: JMP (B-C)][H+1..B-C-1: body][B-C..B-1: cond][B: JCC (exit_cc^1), H+1]`
+    // Case 2 (L_exit != after_B, e.g. loop inside an if-then before else) when an untargeted IR_NOP exists in body:
+    //   Drops 1 IR_NOP in body to fit trailing `[B: JMP L_exit]` with zero code growth!
+    if (lower_push_pop) {
+        auto lr_next_non_nop = [&](uint32_t idx) -> uint32_t {
+            while (idx < n && ops[idx].op == IR_NOP) idx++;
+            return idx;
+        };
+        for (uint32_t B = 6u; B < n; B++) {
+            if (ops[B].op != IR_JMP) continue;
+            uint32_t H = (uint32_t)ops[B].imm;
+            if (H < 4u || H >= B) continue;
+            uint32_t after_B = lr_next_non_nop(B + 1u);
+            if (after_B >= n) continue;
+
+            // Find first exit JCC in [H .. min(H+16, B-2)] targeting outside [H..B]
+            uint32_t J = 0u;
+            uint32_t L_exit = 0u;
+            uint32_t max_J = (H + 16u < B) ? (H + 16u) : (B - 1u);
+            bool bad_hdr = false;
+            for (uint32_t k = H; k <= max_J; k++) {
+                uint8_t kop = ops[k].op;
+                if (kop == IR_SW_JUMPTABLE || kop == IR_SW_JT_DEFAULT || kop == IR_SW_JT_ENTRY ||
+                    kop == IR_CLABEL || kop == IR_INLINE_ASM || kop == IR_RAW_BYTES) { bad_hdr = true; break; }
+                if (kop == IR_JCC && ops[k].r1 <= 0xFu && ops[k].imm < n) {
+                    uint32_t tgt = lr_next_non_nop((uint32_t)ops[k].imm);
+                    if (tgt < H || tgt > B) {
+                        J = k;
+                        L_exit = tgt;
+                        break;
+                    }
+                }
+            }
+            if (bad_hdr || J == 0u || J <= H || J + 1u >= B) continue;
+            uint32_t C = J - H;
+            uint32_t M = B - J - 1u;
+            if (C == 0u || C > 16u || M == 0u) continue;
+            bool need_exit_jmp = (L_exit != after_B);
+            if (need_exit_jmp && M < 2u) continue;
+
+            // Verify: (a) no switch-JT / clabel / raw asm anywhere in [H..B]
+            //         (b) no branch anywhere outside [H..B] targets (H..B]
+            //         (c) no branch anywhere targets J itself
+            //         (d) every branch inside [H..J-1] targets only [H..J-1], J+1, or outside [H..B]
+            bool ok = true;
+            for (uint32_t k = H; k <= B; k++) {
+                uint8_t kop = ops[k].op;
+                if (kop == IR_SW_JUMPTABLE || kop == IR_SW_JT_DEFAULT || kop == IR_SW_JT_ENTRY ||
+                    kop == IR_CLABEL || kop == IR_INLINE_ASM || kop == IR_RAW_BYTES) { ok = false; break; }
+            }
+            if (!ok) continue;
+
+            // If Case 2, find a candidate IR_NOP inside body [J+1 .. B-1] (preferring the last one)
+            uint32_t k_nop = 0xFFFFFFFFu;
+            if (need_exit_jmp) {
+                for (uint32_t k = B - 1u; k > J; k--) {
+                    if (ops[k].op == IR_NOP) { k_nop = k; break; }
+                }
+                if (k_nop == 0xFFFFFFFFu) continue;
+            }
+
+            for (uint32_t k = 0u; k < n && ok; k++) {
+                if (!is_branch_target_op(ops[k].op) || ops[k].imm >= n) continue;
+                uint32_t bt = (uint32_t)ops[k].imm;
+                if (bt == J || (need_exit_jmp && bt == k_nop)) { ok = false; break; }
+                if (k < H || k > B) {
+                    if (bt > H && bt <= B) { ok = false; break; }
+                } else if (k >= H && k < J) {
+                    // Internal branch in cond: allow targets in [H..J-1], J+1 (short-circuit into body), or outside [H..B]
+                    if (bt >= J && bt <= B && bt != J + 1u) { ok = false; break; }
+                }
+            }
+            if (!ok) continue;
+
+            uint8_t exit_cc = ops[J].r1;
+            IrOp cond_buf[16];
+            for (uint32_t k = 0u; k < C; k++) cond_buf[k] = ops[H + k];
+
+            if (!need_exit_jmp) {
+                // Case 1: L_exit == after_B (fallthrough after B is exit)
+                uint32_t new_cond = B - C; // == H + 1 + M
+                for (uint32_t k = 0u; k < M; k++) ops[H + 1u + k] = ops[J + 1u + k];
+                for (uint32_t k = 0u; k < C; k++) ops[new_cond + k] = cond_buf[k];
+                ops[H] = IrOp{IR_JMP, 0u, 0u, 0u, 0u, (uint64_t)new_cond};
+                ops[B] = IrOp{IR_JCC, (uint8_t)(exit_cc ^ 1u), 0u, 0u, 0u, (uint64_t)(H + 1u)};
+
+                for (uint32_t k = H + 1u; k < new_cond; k++) {
+                    if (!is_branch_target_op(ops[k].op) || ops[k].imm >= n) continue;
+                    uint32_t bt = (uint32_t)ops[k].imm;
+                    if (bt == H || bt == B) ops[k].imm = new_cond;
+                    else if (bt > J && bt < B) ops[k].imm = bt - C;
+                    else if (bt > H && bt < J) ops[k].imm = bt + (M + 1u);
+                }
+                for (uint32_t k = new_cond; k < B; k++) {
+                    if (!is_branch_target_op(ops[k].op) || ops[k].imm >= n) continue;
+                    uint32_t bt = (uint32_t)ops[k].imm;
+                    if (bt == J + 1u) ops[k].imm = H + 1u;
+                    else if (bt >= H && bt < J) ops[k].imm = bt + (M + 1u);
+                }
+            } else {
+                // Case 2: L_exit != after_B, drop untargeted k_nop in [J+1 .. B-1] to place [B: JMP L_exit]
+                uint32_t new_cond = H + M; // == B - 1 - C
+                uint32_t w = H + 1u;
+                for (uint32_t k = J + 1u; k < B; k++) {
+                    if (k == k_nop) continue;
+                    ops[w++] = ops[k];
+                }
+                for (uint32_t k = 0u; k < C; k++) ops[new_cond + k] = cond_buf[k];
+                ops[H] = IrOp{IR_JMP, 0u, 0u, 0u, 0u, (uint64_t)new_cond};
+                ops[B - 1u] = IrOp{IR_JCC, (uint8_t)(exit_cc ^ 1u), 0u, 0u, 0u, (uint64_t)(H + 1u)};
+                ops[B] = IrOp{IR_JMP, 0u, 0u, 0u, 0u, (uint64_t)L_exit};
+
+                for (uint32_t k = H + 1u; k < new_cond; k++) {
+                    if (!is_branch_target_op(ops[k].op) || ops[k].imm >= n) continue;
+                    uint32_t bt = (uint32_t)ops[k].imm;
+                    if (bt == H || bt == B) ops[k].imm = new_cond;
+                    else if (bt > J && bt < k_nop) ops[k].imm = bt - C;
+                    else if (bt > k_nop && bt < B) ops[k].imm = bt - C - 1u;
+                    else if (bt > H && bt < J) ops[k].imm = bt + M;
+                }
+                for (uint32_t k = new_cond; k < B - 1u; k++) {
+                    if (!is_branch_target_op(ops[k].op) || ops[k].imm >= n) continue;
+                    uint32_t bt = (uint32_t)ops[k].imm;
+                    if (bt == J + 1u) ops[k].imm = H + 1u;
+                    else if (bt >= H && bt < J) ops[k].imm = bt + M;
+                }
+            }
+        }
+    }
+
     // Pass D3: Jump-to-jump threading + JCC/JMP branch inversion + fallthrough JMP elimination.
     // Eliminates redundant unconditional branches (`jcc L_next; jmp L_tgt -> jcc !cc, L_tgt`
     // and `jmp L_next -> nop`), cutting dynamic branch count and branch-predictor pressure.
