@@ -13,7 +13,7 @@
 // Translates gpucc Arch-D IrOp stream directly into native AAPCS64 machine code.
 // ============================================================
 
-__device__ __forceinline__ bool emit_a64_logic_imm(
+__device__ __noinline__ bool emit_a64_logic_imm(
     Arm64Asm& a, uint32_t opc_base32, bool sf, uint8_t rd, uint8_t rn, uint64_t imm)
 {
     if (rn == A64_SP) return false; // Rn=31 encodes XZR in AArch64 logical-immediate
@@ -1846,16 +1846,18 @@ __device__ __forceinline__ bool a64_is_alu3_op(uint8_t op, bool& is64, bool& use
             is64 = true; uses_cl = true; return true;
         case IR_SHL_CL32: case IR_SHR_CL32: case IR_SAR_CL32:
             is64 = false; uses_cl = true; return true;
-        case IR_ADD_RI64: case IR_SUB_RI64: case IR_SHL_I64: case IR_SHR_I64:
+        case IR_ADD_RI64: case IR_SUB_RI64: case IR_AND_RI64: case IR_OR_RI64:
+        case IR_XOR_RI64: case IR_SHL_I64:  case IR_SHR_I64:
         case IR_SAR_I64:  case IR_NEG64:    case IR_NOT64:
             is64 = true; return true;
-        case IR_ADD_RI32: case IR_SUB_RI32: case IR_NEG32: case IR_NOT32:
+        case IR_ADD_RI32: case IR_SUB_RI32: case IR_AND_RI32: case IR_OR_RI32:
+        case IR_XOR_RI32: case IR_NEG32:    case IR_NOT32:
             is64 = false; return true;
         default: return false;
     }
 }
 
-__device__ __forceinline__ void a64_emit_alu3(
+__device__ __noinline__ void a64_emit_alu3(
     const IrOp& o, uint8_t xd, uint8_t xn, uint8_t xm, Arm64Asm& a)
 {
     int32_t disp = (int32_t)(int64_t)o.imm;
@@ -1880,8 +1882,38 @@ __device__ __forceinline__ void a64_emit_alu3(
         case IR_SAR_CL32:  a.asrv(false, xd, xn, xm); break;
         case IR_ADD_RI64:  a.add_any_imm(true, xd, xn, disp); break;
         case IR_SUB_RI64:  a.add_any_imm(true, xd, xn, -disp); break;
+        case IR_AND_RI64:
+            if (!emit_a64_logic_imm(a, 0x12000000u, true, xd, xn, (uint64_t)(int64_t)disp)) {
+                a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.and_rr(true, xd, xn, A64_IP0);
+            }
+            break;
+        case IR_OR_RI64:
+            if (!emit_a64_logic_imm(a, 0x32000000u, true, xd, xn, (uint64_t)(int64_t)disp)) {
+                a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.orr_rr(true, xd, xn, A64_IP0);
+            }
+            break;
+        case IR_XOR_RI64:
+            if (!emit_a64_logic_imm(a, 0x52000000u, true, xd, xn, (uint64_t)(int64_t)disp)) {
+                a.mov_imm64(A64_IP0, (uint64_t)(int64_t)disp); a.eor_rr(true, xd, xn, A64_IP0);
+            }
+            break;
         case IR_ADD_RI32:  a.add_any_imm(false, xd, xn, disp); break;
         case IR_SUB_RI32:  a.add_any_imm(false, xd, xn, -disp); break;
+        case IR_AND_RI32:
+            if (!emit_a64_logic_imm(a, 0x12000000u, false, xd, xn, (uint32_t)disp)) {
+                a.mov_imm32(A64_IP0, (uint32_t)disp); a.and_rr(false, xd, xn, A64_IP0);
+            }
+            break;
+        case IR_OR_RI32:
+            if (!emit_a64_logic_imm(a, 0x32000000u, false, xd, xn, (uint32_t)disp)) {
+                a.mov_imm32(A64_IP0, (uint32_t)disp); a.orr_rr(false, xd, xn, A64_IP0);
+            }
+            break;
+        case IR_XOR_RI32:
+            if (!emit_a64_logic_imm(a, 0x52000000u, false, xd, xn, (uint32_t)disp)) {
+                a.mov_imm32(A64_IP0, (uint32_t)disp); a.eor_rr(false, xd, xn, A64_IP0);
+            }
+            break;
         case IR_SHL_I64:   a.lsl_imm64(xd, xn, o.r2); break;
         case IR_SHR_I64:   a.lsr_imm64(xd, xn, o.r2); break;
         case IR_SAR_I64:   a.asr_imm64(xd, xn, o.r2); break;
@@ -2018,6 +2050,99 @@ __device__ __noinline__ uint32_t try_emit_3addr_arm64(
                 }
             }
         }
+        // Pattern A-sxd-mov3 (Wave 38): MOVSXD_RR a, src1; MOVSXD_RR/MOV_RR b, src2; 32-bit CMP/TEST/ALU (a,b) [; MOV/MOVSXD]
+        if (o0.op == IR_MOVSXD_RR && i + 2u < c_e &&
+            (o1.op == IR_MOVSXD_RR || o1.op == IR_MOV_RR32 || o1.op == IR_MOV_RR64) &&
+            (o1.flags & 0x31u) == 0u) {
+            uint8_t b = o1.r1 & 15u, src2 = o1.r2 & 15u;
+            const IrOp& o2 = ops[i + 2u];
+            if (b != tmp && src2 != tmp && (o2.flags & 0x31u) == 0u) {
+                uint8_t r1 = o2.r1 & 15u, r2 = o2.r2 & 15u;
+                bool pair_ab = (r1 == tmp && r2 == b);
+                bool pair_ba = (r1 == b && r2 == tmp);
+                if (pair_ab || pair_ba) {
+                    uint8_t s_lhs = pair_ab ? src1 : src2;
+                    uint8_t s_rhs = pair_ab ? src2 : src1;
+                    uint8_t xl = x64_to_a64_reg(s_lhs), xr = x64_to_a64_reg(s_rhs);
+                    if (xl != A64_SP && xr != A64_SP) {
+                        if ((o2.op == IR_CMP_RR32 || o2.op == IR_TEST_RR32) &&
+                            a64_reg_dead_next(i + 3u, n, ops, tmp) &&
+                            a64_reg_dead_next(i + 3u, n, ops, b)) {
+                            if (o2.op == IR_CMP_RR32) a.subs_rr(false, A64_ZR, xl, xr);
+                            else                      a.ands_rr(false, A64_ZR, xl, xr);
+                            return 3u;
+                        }
+                        bool is64 = false, uses_r2 = false, uses_cl = false;
+                        if (a64_is_alu3_op(o2.op, is64, uses_r2, uses_cl) && uses_r2 && !is64) {
+                            if (i + 3u < c_e && !next_reads_flags(i + 4u)) {
+                                const IrOp& o3 = ops[i + 3u];
+                                bool o3_mov = (o3.op == IR_MOV_RR64 || o3.op == IR_MOV_RR32);
+                                bool o3_sxd = (o3.op == IR_MOVSXD_RR);
+                                if ((o3_mov || o3_sxd) && (o3.flags & 0x31u) == 0u && (o3.r2 & 15u) == r1) {
+                                    uint8_t dst = o3.r1 & 15u, xd = x64_to_a64_reg(dst);
+                                    if (xd != A64_SP &&
+                                        (dst == r1 || a64_reg_dead_next(i + 4u, n, ops, r1)) &&
+                                        (dst == r2 || a64_reg_dead_next(i + 4u, n, ops, r2))) {
+                                        a64_emit_alu3(o2, xd, xl, xr, a);
+                                        if (o3_sxd && !a64_is_32bit_only_consumer(i + 4u, n, ops, dst)) {
+                                            a.sxtw64(xd, xd);
+                                        }
+                                        return 4u;
+                                    }
+                                }
+                            }
+                            uint8_t xd = x64_to_a64_reg(r1);
+                            if (xd != A64_SP && !next_reads_flags(i + 3u) &&
+                                a64_reg_dead_next(i + 3u, n, ops, r2)) {
+                                a64_emit_alu3(o2, xd, xl, xr, a);
+                                return 3u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pattern A-sxd-alu32 (Wave 38): MOVSXD_RR tmp, src1; 32-bit CMP/TEST/ALU on tmp -> direct 32-bit op on src1
+        if (o0.op == IR_MOVSXD_RR && (o1.flags & 0x31u) == 0u) {
+            uint8_t xs = x64_to_a64_reg(src1);
+            if (xs != A64_SP) {
+                if ((o1.op == IR_CMP_RR32 || o1.op == IR_TEST_RR32) &&
+                    ((o1.r1 & 15u) == tmp || (o1.r2 & 15u) == tmp) &&
+                    a64_reg_dead_next(i + 2u, n, ops, tmp)) {
+                    uint8_t xr1 = ((o1.r1 & 15u) == tmp) ? xs : x64_to_a64_reg(o1.r1);
+                    uint8_t xr2 = ((o1.r2 & 15u) == tmp) ? xs : x64_to_a64_reg(o1.r2);
+                    if (xr1 != A64_SP && xr2 != A64_SP) {
+                        if (o1.op == IR_CMP_RR32) a.subs_rr(false, A64_ZR, xr1, xr2);
+                        else                      a.ands_rr(false, A64_ZR, xr1, xr2);
+                        return 2u;
+                    }
+                }
+                if (o1.op == IR_CMP_RI32 && (o1.r1 & 15u) == tmp && a64_reg_dead_next(i + 2u, n, ops, tmp)) {
+                    int64_t sd = (int64_t)(int32_t)o1.imm;
+                    if (sd >= 0 && sd < 4096) { a.subs_imm(false, A64_ZR, xs, (uint32_t)sd); return 2u; }
+                    if (sd < 0 && sd > -4096) { a.adds_imm(false, A64_ZR, xs, (uint32_t)(-sd)); return 2u; }
+                }
+                bool is64 = false, uses_r2 = false, uses_cl = false;
+                if (a64_is_alu3_op(o1.op, is64, uses_r2, uses_cl) && !is64 && !next_reads_flags(i + 2u)) {
+                    if ((o1.r1 & 15u) == tmp) {
+                        uint8_t xd = x64_to_a64_reg(tmp);
+                        uint8_t xm = uses_r2 ? (((o1.r2 & 15u) == tmp) ? xs : x64_to_a64_reg(o1.r2))
+                                             : (uses_cl ? ((RCX == tmp) ? xs : x64_to_a64_reg(RCX)) : 0u);
+                        if (xd != A64_SP && ((!uses_r2 && !uses_cl) || xm != A64_SP)) {
+                            a64_emit_alu3(o1, xd, xs, xm, a);
+                            return 2u;
+                        }
+                    } else if (uses_r2 && (o1.r2 & 15u) == tmp && (o1.r1 & 15u) != tmp &&
+                               a64_reg_dead_next(i + 2u, n, ops, tmp)) {
+                        uint8_t xd = x64_to_a64_reg(o1.r1);
+                        if (xd != A64_SP) {
+                            a64_emit_alu3(o1, xd, xd, xs, a);
+                            return 2u;
+                        }
+                    }
+                }
+            }
+        }
         if ((o1.op == IR_MOV_RR64 ||
              (o1.op == IR_MOV_RR32 && (o0.op == IR_MOVSXD_RR || o0.op == IR_MOVZX_RR8 || o0.op == IR_MOVZX_RR16))) &&
             (o1.flags & 0x31u) == 0u && (o1.r2 & 15u) == tmp) {
@@ -2037,8 +2162,8 @@ __device__ __noinline__ uint32_t try_emit_3addr_arm64(
     if ((o0.op == IR_MOV_RR64 || o0.op == IR_MOV_RR32) && i + 1u < c_e) {
         const IrOp& o1 = ops[i + 1u];
         uint8_t tmp = o0.r1 & 15u, src1 = o0.r2 & 15u;
-        // Pattern A-mov3 (Wave 37): MOV_RR a, src1; MOV_RR b, src2; ALU/CMP/TEST a, b [; MOV_RR/MOVSXD d, lhs]
-        if (i + 2u < c_e && (o1.op == IR_MOV_RR64 || o1.op == IR_MOV_RR32) && (o1.flags & 0x31u) == 0u) {
+        // Pattern A-mov3 (Wave 37/38): MOV_RR a, src1; MOV_RR/MOVSXD_RR b, src2; ALU/CMP/TEST a, b [; MOV_RR/MOVSXD d, lhs]
+        if (i + 2u < c_e && (o1.op == IR_MOV_RR64 || o1.op == IR_MOV_RR32 || o1.op == IR_MOVSXD_RR) && (o1.flags & 0x31u) == 0u) {
             uint8_t b = o1.r1 & 15u, src2 = o1.r2 & 15u;
             const IrOp& o2 = ops[i + 2u];
             if (b != tmp && src2 != tmp && (o2.flags & 0x31u) == 0u) {
@@ -2173,7 +2298,7 @@ __device__ __noinline__ uint32_t try_emit_3addr_arm64(
             uint8_t base = o1.r1 & 15u, xb = x64_to_a64_reg(base), xs = x64_to_a64_reg(src1);
             int32_t d1 = (int32_t)(int64_t)o1.imm;
             bool is_ext_dst = (ext && base == RBP && d1 < 0 && ext->find(d1) >= 0);
-            if (xb != A64_SP && xs != A64_SP && !is_ext_dst) {
+            if (xs != A64_SP && !is_ext_dst) {
                 uint8_t mb = xb; int32_t mo = d1;
                 if (sp_fsz > 0u && xb == A64_FP && d1 < -256) {
                     int32_t soff = (int32_t)sp_fsz + d1;
@@ -2470,18 +2595,47 @@ __device__ __forceinline__ bool try_emit_cbz_arm64(
 __device__ __forceinline__ uint32_t try_emit_tbz_arm64(
     uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a)
 {
-    // Fuse: AND_RI64/32 tmp, (1<<bit); TEST/CMP tmp, 0; JCC E/NE -> 1-insn TBZ/TBNZ
-    // Safe iff tmp is dead on BOTH fallthrough and branch target!
     if (i + 2u >= c_e) return 0u;
     const IrOp& o0 = ops[i];
     const IrOp& o1 = ops[i + 1u];
     const IrOp& o2 = ops[i + 2u];
-    if ((o0.op != IR_AND_RI64 && o0.op != IR_AND_RI32) || (o0.flags & 0x30u) != 0u) return 0u;
-    if ((o1.flags & 0x31u) != 0u || (o2.flags & 0x31u) != 0u) return 0u;
-    if (o2.op != IR_JCC || (o2.r1 != 0x4u && o2.r1 != 0x5u)) return 0u;
+    if ((o0.flags & 0x30u) != 0u || (o1.flags & 0x31u) != 0u || (o2.flags & 0x31u) != 0u) return 0u;
+    if (o2.op != IR_JCC) return 0u;
     uint32_t tgt = (uint32_t)o2.imm;
     uint32_t dist = (tgt > i) ? (tgt - i) : (i - tgt);
     if (dist > 1200u) return 0u; // strictly inside ±32 KiB imm14
+    uint32_t after = i + 3u;
+    while (after < n && ops[after].op == IR_NOP) after++;
+    if (after < n && (ops[after].op == IR_JCC || ops[after].op == IR_SETCC)) return 0u;
+
+    // Wave 38: MOVZX_RR8/16 tmp, src; CMP_RI32/64 tmp, 0x80/0x7F/0x8000/0x7FFF; JCC -> 1-insn TBZ/TBNZ w_src, #7/#15
+    if (o0.op == IR_MOVZX_RR8 || o0.op == IR_MOVZX_RR16) {
+        uint8_t tmp = o0.r1 & 15u;
+        if ((o1.op == IR_CMP_RI32 || o1.op == IR_CMP_RI64) && (o1.r1 & 15u) == tmp) {
+            uint8_t bit = (o0.op == IR_MOVZX_RR8) ? 7u : 15u;
+            uint64_t hi = 1ULL << bit;
+            uint64_t lo = hi - 1ULL;
+            uint8_t cc = o2.r1;
+            bool is_tbz  = (o1.imm == hi && (cc == CC_L  || cc == CC_B))  || (o1.imm == lo && (cc == CC_LE || cc == CC_BE));
+            bool is_tbnz = (o1.imm == hi && (cc == CC_GE || cc == CC_AE)) || (o1.imm == lo && (cc == CC_G  || cc == CC_A));
+            if ((is_tbz || is_tbnz) &&
+                a64_reg_dead_next(i + 3u, n, ops, tmp) &&
+                tgt < n && a64_reg_dead_next(tgt, n, ops, tmp)) {
+                uint8_t rt = x64_to_a64_reg(o0.r2);
+                if (rt != A64_SP) {
+                    if (is_tbz) a.tbz(rt, bit, 0);
+                    else        a.tbnz(rt, bit, 0);
+                    return 3u;
+                }
+            }
+        }
+        return 0u;
+    }
+
+    // Fuse: AND_RI64/32 tmp, (1<<bit); TEST/CMP tmp, 0; JCC E/NE -> 1-insn TBZ/TBNZ
+    // Safe iff tmp is dead on BOTH fallthrough and branch target!
+    if (o0.op != IR_AND_RI64 && o0.op != IR_AND_RI32) return 0u;
+    if (o2.r1 != 0x4u && o2.r1 != 0x5u) return 0u;
     uint8_t tmp = o0.r1 & 15u;
     bool ok1 = ((o1.op == IR_TEST_RR64 || o1.op == IR_TEST_RR32) && (o1.r1 & 15u) == tmp && (o1.r2 & 15u) == tmp) ||
                ((o1.op == IR_CMP_RI64 || o1.op == IR_CMP_RI32) && (o1.r1 & 15u) == tmp && o1.imm == 0ULL);
@@ -2490,9 +2644,6 @@ __device__ __forceinline__ uint32_t try_emit_tbz_arm64(
     if (mask == 0ULL || (mask & (mask - 1ULL)) != 0ULL) return 0u;
     uint8_t bit = (uint8_t)__ffsll((long long)mask) - 1u;
     if (o0.op == IR_AND_RI32 && bit >= 32u) return 0u;
-    uint32_t after = i + 3u;
-    while (after < n && ops[after].op == IR_NOP) after++;
-    if (after < n && (ops[after].op == IR_JCC || ops[after].op == IR_SETCC)) return 0u;
     if (!a64_reg_dead_next(i + 3u, n, ops, tmp)) return 0u;
     if (tgt >= n || !a64_reg_dead_next(tgt, n, ops, tmp)) return 0u;
     uint8_t rt = x64_to_a64_reg(tmp);
@@ -2805,6 +2956,29 @@ __device__ __noinline__ uint32_t try_emit_ext_fuse_arm64(
         int ei = ext->find((int32_t)(int64_t)o0.imm);
         if (ei >= 0) {
             uint8_t k = ext->kind[ei];
+            // 1a2. Wave 38 3-op: MOVZX_RM8/16 tmp, [rbp, ext]; CMP_RI32/64 tmp, 0x80/0x7F/0x8000/0x7FFF; JCC
+            // -> 1-insn TBZ/TBNZ w_ext, #7/#15 (valid for ALL ext->kind including kind==11u mixed slots!)
+            if ((o0.op == IR_MOVZX_RM8 || o0.op == IR_MOVZX_RM16) && i + 2u < c_e &&
+                (ops[i + 2u].flags & 0x31u) == 0u && ops[i + 2u].op == IR_JCC) {
+                uint8_t tmp8 = o0.r1 & 15u;
+                if ((o1.op == IR_CMP_RI32 || o1.op == IR_CMP_RI64) && (o1.r1 & 15u) == tmp8) {
+                    uint8_t bit = (o0.op == IR_MOVZX_RM8) ? 7u : 15u;
+                    uint64_t hi = 1ULL << bit;
+                    uint64_t lo = hi - 1ULL;
+                    uint8_t cc = ops[i + 2u].r1;
+                    bool is_tbz  = (o1.imm == hi && (cc == CC_L  || cc == CC_B))  || (o1.imm == lo && (cc == CC_LE || cc == CC_BE));
+                    bool is_tbnz = (o1.imm == hi && (cc == CC_GE || cc == CC_AE)) || (o1.imm == lo && (cc == CC_G  || cc == CC_A));
+                    uint32_t tgt = (uint32_t)ops[i + 2u].imm;
+                    uint32_t dist = (tgt > i) ? (tgt - i) : (i - tgt);
+                    if ((is_tbz || is_tbnz) && dist <= 1200u && !next_reads_flags(i + 3u) &&
+                        a64_reg_dead_next(i + 3u, n, ops, tmp8) &&
+                        tgt < n && a64_reg_dead_next(tgt, n, ops, tmp8)) {
+                        if (is_tbz) a.tbz(ext->a64_reg[ei], bit, 0);
+                        else        a.tbnz(ext->a64_reg[ei], bit, 0);
+                        return 3u;
+                    }
+                }
+            }
             bool is64_val = (o0.op == IR_MOV_RM64 && (k == 1u || k == 11u)) ||
                             (o0.op == IR_MOVSXD_RM && k == 2u) ||
                             (o0.op == IR_MOVSX_RM8 && k == 6u) ||
@@ -3013,7 +3187,7 @@ __device__ __noinline__ uint32_t try_emit_ext_fuse_arm64(
                     uint8_t base = o1.r1 & 15u, xb = x64_to_a64_reg(base);
                     int32_t d1 = (int32_t)(int64_t)o1.imm;
                     bool is_ext_dst = (xb == A64_FP && d1 < 0 && ext->find(d1) >= 0);
-                    if (xb != A64_SP && !is_ext_dst) {
+                    if (!is_ext_dst) {
                         uint8_t mb; int32_t mo; fix_fp_base(xb, d1, mb, mo);
                         if      (o1.op == IR_MOV_MR64) a.str64(xe, mb, mo);
                         else if (o1.op == IR_MOV_MR32) a.str32(xe, mb, mo);
@@ -3227,9 +3401,33 @@ __device__ __noinline__ uint32_t try_emit_ext_fuse_arm64(
                         return 2u;
                     }
                 }
-                // 1i. Wave 10C/12A 3-op: ext_load tmp, xe1; ALU tmp, ...; ext_store [rbp, ext2], tmp -> 1-insn ALU xe2, xe1, ...
+                // 1i. Wave 10C/12A/38 3-op: ext_load tmp, xe1; ALU tmp, ...; ext_store [rbp, ext2], tmp -> 1-insn ALU xe2, xe1, ...
                 if (i + 2u < c_e && (ops[i + 2u].flags & 0x31u) == 0u) {
                     const IrOp& o2 = ops[i + 2u];
+                    // Wave 38: MOVSXD_RM tmp, xe1 (32-bit); ADD/SUB_RI64/LEA tmp, imm; ext_store32 [rbp, ext2], tmp -> add w_ext2, w_ext1, #imm
+                    bool o1_inc64 = ((o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64) && (o1.r1 & 15u) == tmp) ||
+                                    (o1.op == IR_LEA && (o1.r1 & 15u) == tmp && (o1.r2 & 15u) == tmp);
+                    if (is32_val && o0.op == IR_MOVSXD_RM && o1_inc64 &&
+                        o2.op == IR_MOV_MR32 && (o2.r1 & 15u) == RBP && (o2.r2 & 15u) == tmp &&
+                        (int32_t)(int64_t)o2.imm < 0 && !next_reads_flags(i + 3u) &&
+                        a64_reg_dead_next(i + 3u, n, ops, tmp)) {
+                        int32_t imm = (int32_t)(int64_t)o1.imm;
+                        if (imm != (-2147483647 - 1)) {
+                            if (o1.op == IR_SUB_RI64) imm = -imm;
+                            int ei2 = ext->find((int32_t)(int64_t)o2.imm);
+                            if (ei2 >= 0) {
+                                uint8_t k2 = ext->kind[ei2];
+                                if (k2 == 3u || k2 == 4u || k2 == 12u) {
+                                    a.add_any_imm(false, ext->a64_reg[ei2], xe, imm);
+                                    return 3u;
+                                } else if (k2 == 11u) {
+                                    a.add_any_imm(false, A64_IP0, xe, imm);
+                                    a.bfi64_low32(ext->a64_reg[ei2], A64_IP0);
+                                    return 3u;
+                                }
+                            }
+                        }
+                    }
                     bool alu64 = false, alu_r2 = false, alu_cl = false;
                     if (a64_is_alu3_op(o1.op, alu64, alu_r2, alu_cl) && (o1.r1 & 15u) == tmp &&
                         (!alu64 || is64_val) &&
@@ -3358,7 +3556,7 @@ __device__ __noinline__ uint32_t try_emit_ext_fuse_arm64(
                     uint8_t base = o1.r1 & 15u, xb = x64_to_a64_reg(base);
                     int32_t d1 = (int32_t)(int64_t)o1.imm;
                     bool is_ext_dst = (xb == A64_FP && d1 < 0 && ext->find(d1) >= 0);
-                    if (xb != A64_SP && !is_ext_dst) {
+                    if (!is_ext_dst) {
                         uint8_t mb; int32_t mo; fix_fp_base(xb, d1, mb, mo);
                         if (o1.op == IR_MOV_MR8) a.strb(xe, mb, mo);
                         else                     a.strh(xe, mb, mo);
@@ -3709,7 +3907,7 @@ __device__ __noinline__ bool a64_try_emit_ext_use_arm64(
         uint8_t base = o1.r1 & 15u, xb = x64_to_a64_reg(base);
         int32_t d1 = (int32_t)(int64_t)o1.imm;
         bool is_ext_dst = (ext && xb == A64_FP && d1 < 0 && ext->find(d1) >= 0);
-        if (xb != A64_SP && !is_ext_dst) {
+        if (!is_ext_dst) {
             uint8_t mb; int32_t mo; fix_fp_base(xb, d1, mb, mo);
             if      (o1.op == IR_MOV_MR64) a.str64(xe, mb, mo);
             else if (o1.op == IR_MOV_MR32) a.str32(xe, mb, mo);
