@@ -1,11 +1,9 @@
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
-#define k_arch_d_opt_regalloc k_arch_d_opt_regalloc_opt_unused
-#define k_arch_d_lower_x86    k_arch_d_lower_x86_opt_unused
+#define GPU_IR_NO_X86_KERNELS
 #include "gpu_ir.cuh"
-#undef k_arch_d_opt_regalloc
-#undef k_arch_d_lower_x86
+#undef GPU_IR_NO_X86_KERNELS
 
 // ============================================================
 // Kernel D2-OPT: Multi-Level GPU Optimizer (-O1 / -O2 / -O3)
@@ -4726,11 +4724,8 @@ __global__ void k_arch_d_cleanup_ir(
             cmp_k_valid = false;
         }
 
-        // Wave 15D: Single-predecessor copy & [RBP,-d] store->load forwarding across branches
-        // Eliminates `mov rA, rB; test/cmp; jcc L; ... L: mov rB, rA` AND
-        // `mov [rbp-d], rB; test/cmp; jcc L; ... L: mov rB, [rbp-d]` (e.g. ZSTD_count 8-byte hot loop!)
-        // so run_local_dce() / Pass D can then kill the dead copy/store inside the hot loop!
-        if (n <= 8192u) {
+        // Wave 15D / 44: Single-predecessor copy & [RBP,-d] store->load forwarding across branches
+        if (n <= 32768u) {
             for (uint32_t j = 3u; j < n; j++) {
                 uint8_t jop = ops[j].op;
                 if (jop != IR_JCC && jop != IR_JMP) continue;
@@ -4832,13 +4827,13 @@ __global__ void k_arch_d_cleanup_ir(
 
         bool dce_hit = run_local_dce();
 
-        // Pass D (Wave 10A): Dead non-escaped [RBP, -off] store elimination with per-slot IR_LEA escape analysis!
+        // Pass D (Wave 10A / 44): Dead non-escaped [RBP, -off] store elimination with per-slot IR_LEA escape analysis!
         bool has_rbp_escape = false;
-        int32_t r_disp[128];
-        uint8_t r_sz[128];
+        int32_t r_disp[512];
+        uint8_t r_sz[512];
         int nr_slots = 0;
-        int32_t lea_d[64];
-        int32_t lea_sp[64];
+        int32_t lea_d[256];
+        int32_t lea_sp[256];
         int n_leas = 0;
         bool too_many_r = false;
         for (uint32_t i = 3u; i < n; i++) {
@@ -4858,13 +4853,13 @@ __global__ void k_arch_d_cleanup_ir(
                         }
                     }
                     if (!found) {
-                        if (n_leas < 64) { lea_d[n_leas] = d; lea_sp[n_leas] = sp; n_leas++; }
+                        if (n_leas < 256) { lea_d[n_leas] = d; lea_sp[n_leas] = sp; n_leas++; }
                         else { has_rbp_escape = true; break; }
                     }
                 }
                 continue;
             }
-            if (o.op == IR_VLD128 && (o.r2 & 15u) == RBP) {
+            if (!too_many_r && o.op == IR_VLD128 && (o.r2 & 15u) == RBP) {
                 int32_t d = (int32_t)(int64_t)o.imm;
                 if (d < 0) {
                     bool found = false;
@@ -4872,13 +4867,13 @@ __global__ void k_arch_d_cleanup_ir(
                         if (r_disp[k] == d && r_sz[k] >= 16u) { found = true; break; }
                     }
                     if (!found) {
-                        if (nr_slots < 128) { r_disp[nr_slots] = d; r_sz[nr_slots] = 16u; nr_slots++; }
-                        else { too_many_r = true; break; }
+                        if (nr_slots < 512) { r_disp[nr_slots] = d; r_sz[nr_slots] = 16u; nr_slots++; }
+                        else { too_many_r = true; }
                     }
                 }
                 continue;
             }
-            if (is_rbp_mem_load_or_lea(o.op) && o.op != IR_LEA && (o.r2 & 15u) == RBP) {
+            if (!too_many_r && is_rbp_mem_load_or_lea(o.op) && o.op != IR_LEA && (o.r2 & 15u) == RBP) {
                 int32_t d = (int32_t)(int64_t)o.imm;
                 uint8_t sz = rbp_mem_op_size(o.op);
                 if (d < 0 && sz > 0u) {
@@ -4887,8 +4882,8 @@ __global__ void k_arch_d_cleanup_ir(
                         if (r_disp[k] == d && r_sz[k] >= sz) { found = true; break; }
                     }
                     if (!found) {
-                        if (nr_slots < 128) { r_disp[nr_slots] = d; r_sz[nr_slots] = sz; nr_slots++; }
-                        else { too_many_r = true; break; }
+                        if (nr_slots < 512) { r_disp[nr_slots] = d; r_sz[nr_slots] = sz; nr_slots++; }
+                        else { too_many_r = true; }
                     }
                 }
             }
@@ -4919,8 +4914,9 @@ __global__ void k_arch_d_cleanup_ir(
                 }
             }
             if (killed_any) run_local_dce();
-
-            // Pass D5 (Wave 12B): Intra-block dead stack-slot store elimination.
+        }
+        if (!has_rbp_escape) {
+            // Pass D5 (Wave 12B / 44): Intra-block dead stack-slot store elimination (decoupled from too_many_r!).
             // Kills earlier [RBP, -d] stores overwritten in the same basic block without
             // an intervening load, address-taking LEA, call, or barrier.
             bool killed_d5 = false;
@@ -5286,8 +5282,8 @@ __global__ void k_arch_d_cleanup_ir(
         if (!dce_hit && !killed_any && !threaded) break;
     }
 
-    // Pass F: Unreachable basic-block pruning (eliminates dead switch/if branches after constant-branch folding)
-    if (n <= 8192u) {
+    // Pass F (Wave 44): Unreachable basic-block pruning (lifted to 32768 ops)
+    if (n <= 32768u) {
         bool has_clabel_or_asm = false;
         for (uint32_t i = 0u; i < n; i++) {
             uint8_t op = ops[i].op;
@@ -5296,8 +5292,8 @@ __global__ void k_arch_d_cleanup_ir(
             }
         }
         if (!has_clabel_or_asm) {
-            uint32_t reach[256];
-            for (int i = 0; i < 256; i++) reach[i] = 0u;
+            uint32_t reach[1024];
+            for (int i = 0; i < 1024; i++) reach[i] = 0u;
             auto set_r = [&](uint32_t idx) -> bool {
                 if (idx >= n) return false;
                 uint32_t mask = 1u << (idx & 31u);

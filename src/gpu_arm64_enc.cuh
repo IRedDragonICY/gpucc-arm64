@@ -243,7 +243,7 @@ struct Arm64Asm {
         emit32((sf ? 0xF2800000u : 0x72800000u) | ((uint32_t)(hw & 3u) << 21) | ((uint32_t)imm16 << 5) | (rd & 31u));
     }
 
-    __device__ __forceinline__ void mov_imm64(uint8_t rd, uint64_t val) {
+    __device__ __noinline__ void mov_imm64(uint8_t rd, uint64_t val) {
         if (val == 0) { movz(true, rd, 0, 0); return; }
         int z_chunks = 0, f_chunks = 0;
         for (int i = 0; i < 4; i++) {
@@ -272,7 +272,7 @@ struct Arm64Asm {
         }
     }
 
-    __device__ __forceinline__ void mov_imm32(uint8_t rd, uint32_t val) {
+    __device__ __noinline__ void mov_imm32(uint8_t rd, uint32_t val) {
         uint16_t lo = (uint16_t)(val & 0xFFFFu);
         uint16_t hi = (uint16_t)(val >> 16);
         if (hi == 0) {
@@ -362,7 +362,7 @@ struct Arm64Asm {
     }
 
     // Add arbitrary signed 32-bit immediate to rn -> rd (SP-safe!)
-    __device__ __forceinline__ void add_any_imm(bool sf, uint8_t rd, uint8_t rn, int32_t simm) {
+    __device__ __noinline__ void add_any_imm(bool sf, uint8_t rd, uint8_t rn, int32_t simm) {
         if (simm == 0) {
             if (rd != rn || !sf) mov_rr(sf, rd, rn);
             return;
@@ -516,7 +516,7 @@ struct Arm64Asm {
 
     // ---- General Scaled / Unscaled / Arbitrary-Offset Loads & Stores ----
     // size_shift: 0=byte, 1=half, 2=word, 3=xword
-    __device__ __forceinline__ void emit_mem_op(uint32_t base_uimm, uint32_t base_simm9, uint8_t size_shift, uint8_t rt, uint8_t rn, int32_t disp) {
+    __device__ __noinline__ void emit_mem_op(uint32_t base_uimm, uint32_t base_simm9, uint8_t size_shift, uint8_t rt, uint8_t rn, int32_t disp) {
         uint32_t scale = 1u << size_shift;
         if (disp >= 0 && ((uint32_t)disp & (scale - 1u)) == 0 && ((uint32_t)disp >> size_shift) < 4096u) {
             uint32_t imm12 = (uint32_t)disp >> size_shift;

@@ -361,6 +361,7 @@ struct OptTraceRec {
     uint32_t nc;
 };
 
+#ifndef GPU_IR_NO_X86_KERNELS
 struct OptWarpSmem {
     int32_t  ht_disp[256];     // 0 = empty, <0 = negative rbp disp
     uint32_t ht_state[256];    // top 8 bits = kind (0/1/2/3/4/255), low 24 bits = uses
@@ -1329,3 +1330,4 @@ __global__ void k_arch_d_lower_x86(
                        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
     }
 }
+#endif // !GPU_IR_NO_X86_KERNELS

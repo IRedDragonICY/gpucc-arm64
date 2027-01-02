@@ -1,11 +1,9 @@
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
-#define k_arch_d_opt_regalloc k_arch_d_opt_regalloc_arm64_unused
-#define k_arch_d_lower_x86    k_arch_d_lower_x86_arm64_unused
+#define GPU_IR_NO_X86_KERNELS
 #include "gpu_ir.cuh"
-#undef k_arch_d_opt_regalloc
-#undef k_arch_d_lower_x86
+#undef GPU_IR_NO_X86_KERNELS
 #include "gpu_arm64_enc.cuh"
 
 // ============================================================
@@ -64,13 +62,13 @@ struct A64ExtRegs {
 };
 
 struct A64ExtScratch {
-    int32_t  ht_disp[256];
-    uint32_t ht_state[256];    // [31:24]=kind, [23:0]=weighted_uses
-    int32_t  ht_lea_span[256]; // deduplicated max LEA span per slot
-    uint32_t ht_first[256];    // min IR op index accessing slot (for non-leaf call-free x12..x15!)
-    uint32_t ht_last[256];     // max IR op index accessing slot
-    int32_t  lea_disp[128];
-    int32_t  lea_span[128];
+    int32_t  ht_disp[512];
+    uint32_t ht_state[512];    // [31:24]=kind, [23:0]=weighted_uses
+    int32_t  ht_lea_span[512]; // deduplicated max LEA span per slot
+    uint32_t ht_first[512];    // min IR op index accessing slot (for non-leaf call-free x12..x15!)
+    uint32_t ht_last[512];     // max IR op index accessing slot
+    int32_t  lea_disp[256];
+    int32_t  lea_span[256];
     uint32_t loop_bits[64];      // 64*32 = 2048 buckets * 32 ops = 65536 ops
     uint32_t call_bits[64];      // buckets containing a raw CALL (IR_CALL_SYM / IR_CALL_R64)
     uint32_t loop_call_bits[64]; // buckets enclosed by a backward-branch loop containing a CALL
@@ -81,7 +79,7 @@ struct A64ExtScratch {
 __device__ __noinline__ bool a64_reg_dead_next(
     uint32_t next_i, uint32_t lim, const IrOp* ops, uint8_t reg);
 
-__device__ __forceinline__ bool a64_is_32bit_only_consumer(
+__device__ __noinline__ bool a64_is_32bit_only_consumer(
     uint32_t start_i, uint32_t lim, const IrOp* ops, uint8_t reg)
 {
     uint32_t j = start_i;
@@ -5192,7 +5190,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
           ops[2].op == IR_PROLOGUE_SUB_RSP)) return;
 
     // 1. Initialize shared scratch + scan for inline asm / calls / backward-branch loops
-    for (uint32_t s = lane; s < 256u; s += 32u) {
+    for (uint32_t s = lane; s < 512u; s += 32u) {
         ws.ht_disp[s] = 0; ws.ht_state[s] = 0u; ws.ht_lea_span[s] = 0;
         ws.ht_first[s] = 0xFFFFFFFFu; ws.ht_last[s] = 0u;
     }
@@ -5298,9 +5296,9 @@ __device__ __noinline__ void arm64_find_ext_regs(
     }
 
     auto ht_insert = [&](int32_t d) -> int {
-        uint32_t h = ((uint32_t)(-d) * 2654435761u) >> 24; // 0..255
-        for (uint32_t p = 0u; p < 256u; p++) {
-            uint32_t s = (h + p) & 255u;
+        uint32_t h = ((uint32_t)(-d) * 2654435761u) >> 23; // 0..511
+        for (uint32_t p = 0u; p < 512u; p++) {
+            uint32_t s = (h + p) & 511u;
             int32_t cur = ws.ht_disp[s];
             if (cur == d) return (int)s;
             if (cur == 0) {
@@ -5397,11 +5395,11 @@ __device__ __noinline__ void arm64_find_ext_regs(
         }
     }
     __syncwarp();
-    // Compact unique LEAs from ht_lea_span[256] into lea_disp[128]
-    for (uint32_t s = lane; s < 256u; s += 32u) {
+    // Compact unique LEAs from ht_lea_span[512] into lea_disp[256]
+    for (uint32_t s = lane; s < 512u; s += 32u) {
         if (ws.ht_lea_span[s] > 0 && ws.ht_disp[s] < 0) {
             uint32_t li = atomicAdd(&ws.n_leas, 1u);
-            if (li < 128u) { ws.lea_disp[li] = ws.ht_disp[s]; ws.lea_span[li] = ws.ht_lea_span[s]; }
+            if (li < 256u) { ws.lea_disp[li] = ws.ht_disp[s]; ws.lea_span[li] = ws.ht_lea_span[s]; }
             else atomicOr(&ws.lea_ovf, 1u);
         }
     }
@@ -5410,7 +5408,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
 
     // 3. Reject slots overlapping any LEA or any other stack slot within 8 bytes (prevents partial struct/union aliasing!)
     uint32_t nleas = ws.n_leas;
-    for (uint32_t s = lane; s < 256u; s += 32u) {
+    for (uint32_t s = lane; s < 512u; s += 32u) {
         int32_t cd = ws.ht_disp[s];
         if (cd < 0 && (ws.ht_state[s] >> 24) != 255u) {
             bool bad = false;
@@ -5425,7 +5423,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
                     return 8;
                 };
                 int32_t w1 = slot_w((uint8_t)(ws.ht_state[s] >> 24));
-                for (uint32_t s2 = 0u; s2 < 256u; s2++) {
+                for (uint32_t s2 = 0u; s2 < 512u; s2++) {
                     if (s2 == s) continue;
                     int32_t d2 = ws.ht_disp[s2];
                     if (d2 < 0) {
@@ -5447,7 +5445,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
         for (int r = 0; r < max_cf && out.n < 12; r++) {
             uint32_t best_u = 1u;
             int32_t  best_s = -1;
-            for (uint32_t s = lane; s < 256u; s += 32u) {
+            for (uint32_t s = lane; s < 512u; s += 32u) {
                 if (ws.ht_disp[s] < 0) {
                     uint32_t st = ws.ht_state[s];
                     uint8_t k = (uint8_t)(st >> 24);
@@ -5512,7 +5510,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
         // Callee-saved x24..x28 cost prologue/epilogue stp/ldp on every call: require >= 4 weighted uses!
         uint32_t best_u = (avail[r] >= 24u && avail[r] <= 28u) ? 3u : 1u;
         int32_t  best_s = -1;
-        for (uint32_t s = lane; s < 256u; s += 32u) {
+        for (uint32_t s = lane; s < 512u; s += 32u) {
             if (ws.ht_disp[s] < 0) {
                 uint32_t st = ws.ht_state[s];
                 uint8_t k = (uint8_t)(st >> 24);
@@ -5813,6 +5811,19 @@ __device__ inline void lower_arm64_warp(
             }
             return;
         }
+        if ((op == IR_MOV_RM64 || op == IR_MOV_RM32) && (o.r2 & 15u) == RBP &&
+            (int32_t)(int64_t)o.imm < 0 && (o.flags & 0x30u) == 0u) {
+            uint8_t dr = o.r1 & 15u;
+            ls.inv_x64(dr);
+            int32_t d = (int32_t)(int64_t)o.imm;
+            if (ext.find(d) < 0) {
+                uint8_t a64r = x64_to_a64_reg(dr);
+                if (dr != RSP && dr != RBP && a64r != A64_SP) {
+                    ls.put(d, a64r, dr, 0, (op == IR_MOV_RM64) ? 1u : 0u);
+                }
+            }
+            return;
+        }
         uint8_t r1 = o.r1 & 15u;
         if ((op == IR_MOV_MR16 || op == IR_MOV_MR8) && r1 == RBP &&
             (int32_t)(int64_t)o.imm < 0 && (o.flags & 0x30u) == 0u) {
@@ -5962,7 +5973,13 @@ __device__ inline void lower_arm64_warp(
         if (c_idx > 0u) { last_stk.clear(); i += c_idx - 1u; continue; }
         uint32_t c_alu = try_emit_3addr_arm64(i, lim_e, n, ops, sizer, cur_sp_fsz, &ext);
         if (c_alu > 0u) { bool had_st = false; for (uint32_t k = 0u; k < c_alu; k++) { uint8_t kop = ops[i + k].op; if (kop == IR_MOV_MR64 || kop == IR_MOV_MR32 || kop == IR_MOV_MR16 || kop == IR_MOV_MR8) had_st = true; else last_stk.inv_x64(ops[i + k].r1 & 15u); } if (had_st) last_stk.clear(); i += c_alu - 1u; continue; }
-        if (try_emit_pair_arm64(i, lim_e, ops, sizer, &ext)) { last_stk.clear(); i++; continue; }
+        if (try_emit_pair_arm64(i, lim_e, ops, sizer, &ext)) {
+            if ((ops[i].r1 & 15u) != (ops[i + 1u].r1 & 15u)) {
+                a64_update_last_stk_single(i, last_stk);
+                a64_update_last_stk_single(i + 1u, last_stk);
+            } else { last_stk.clear(); }
+            i++; continue;
+        }
         emit_one_ir_op_arm64(i, ops, n, fm, sizer, cur_sp_fsz, &ext);
         a64_update_last_stk_single(i, last_stk);
     }
@@ -6088,7 +6105,10 @@ __device__ inline void lower_arm64_warp(
             continue;
         }
         if (try_emit_pair_arm64(i, lim_e, ops, a, &ext)) {
-            last_stk.clear();
+            if ((ops[i].r1 & 15u) != (ops[i + 1u].r1 & 15u)) {
+                a64_update_last_stk_single(i, last_stk);
+                a64_update_last_stk_single(i + 1u, last_stk);
+            } else { last_stk.clear(); }
             ir_pos[i + 1u] = a.pos;
             i++;
             continue;
@@ -6157,7 +6177,7 @@ __global__ void k_arch_d_lower_arm64(
     uint32_t* __restrict__ d_reloc_bump,
     uint32_t reloc_arena_cap)
 {
-    __shared__ A64ExtScratch s_ext[4];
+    __shared__ A64ExtScratch s_ext[2];
     uint32_t lane = threadIdx.x & 31u;
     uint32_t warp_id = threadIdx.x >> 5;
     while (true) {
@@ -6189,7 +6209,7 @@ void gpu_launch_lower_arm64(
     uint32_t* d_reloc_bump,
     uint32_t reloc_arena_cap)
 {
-    k_arch_d_lower_arm64<<<warp_blocks, 128>>>(
+    k_arch_d_lower_arm64<<<warp_blocks * 2u, 64>>>(
         d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_ir_arena, d_meta, d_ir_to_byte,
         d_code_arena, d_code_bump, code_arena_cap,
         d_reloc_arena, d_reloc_bump, reloc_arena_cap);
