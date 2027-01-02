@@ -5836,7 +5836,7 @@ __global__ void k_arch_d_cleanup_ir(
         auto find_const_before = [&](int from, uint8_t reg, uint64_t& out_c) -> bool {
             int steps = 0;
             int hdr_cross = 0;
-            for (int k = from; k >= 3 && steps < 64; k--) {
+            for (int k = from; k >= 3 && steps < 128; k--) {
                 uint8_t kop = ops[k].op;
                 if (kop == IR_NOP) continue;
                 steps++;
@@ -5960,11 +5960,12 @@ __global__ void k_arch_d_cleanup_ir(
         }
         if (shift_elided) run_local_dce();
 
-        // 1b) Wave 22: Fold adjacent ADD_RI64/SUB_RI64 and IR_LEA immediate chains
-        // (`add r1, #d1; add r1, #d2` -> `add r1, #(d1+d2)` and `lea r1, [r2+d1]; add r1, #d2` -> `lea r1, [r2+d1+d2]`)
+        // 1b) Wave 22/33: Fold adjacent ADD_RI/SUB_RI (64 & 32-bit) and IR_LEA immediate chains
+        // (`add r1, #d1; add r1, #d2` -> `add r1, #(d1+d2)` and `lea r1, [r2+d1]; add/lea r1, #d2` -> `lea r1, [r2+d1+d2]`)
         for (uint32_t j = 3u; j + 1u < n; j++) {
             uint8_t op1 = ops[j].op;
-            if (op1 != IR_ADD_RI64 && op1 != IR_SUB_RI64 && op1 != IR_LEA) continue;
+            bool is32_1 = (op1 == IR_ADD_RI32 || op1 == IR_SUB_RI32);
+            if (op1 != IR_ADD_RI64 && op1 != IR_SUB_RI64 && op1 != IR_LEA && !is32_1) continue;
             if (op1 == IR_LEA && (ops[j].r2 & 15u) == RBP) continue; // preserve exact RBP-relative stack escape base (e.g. va_arg GP save area!)
             if ((ops[j].flags & 0x30u) != 0u) continue;
             uint8_t r1 = ops[j].r1 & 15u;
@@ -5972,11 +5973,19 @@ __global__ void k_arch_d_cleanup_ir(
             uint32_t k = j + 1u;
             int skip = 0;
             bool found_k = false;
-            while (k < n && skip < 4) {
+            while (k < n && skip < 8) {
                 uint8_t kop = ops[k].op;
                 if (kop == IR_NOP) { k++; continue; }
                 if ((ops[k].flags & 0x31u) != 0u) break;
-                if ((kop == IR_ADD_RI64 || kop == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
+                if (!is32_1 && (kop == IR_ADD_RI64 || kop == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
+                    found_k = true;
+                    break;
+                }
+                if (is32_1 && (kop == IR_ADD_RI32 || kop == IR_SUB_RI32) && (ops[k].r1 & 15u) == r1) {
+                    found_k = true;
+                    break;
+                }
+                if (op1 == IR_LEA && kop == IR_LEA && (ops[k].r2 & 15u) == r1) {
                     found_k = true;
                     break;
                 }
@@ -5987,7 +5996,25 @@ __global__ void k_arch_d_cleanup_ir(
             }
             if (!found_k) continue;
             uint8_t op2 = ops[k].op;
-            if ((op2 == IR_ADD_RI64 || op2 == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
+            if (is32_1 && (op2 == IR_ADD_RI32 || op2 == IR_SUB_RI32) && (ops[k].r1 & 15u) == r1) {
+                uint32_t nxt = k + 1u;
+                while (nxt < n && ops[nxt].op == IR_NOP) nxt++;
+                if (nxt < n && (ops[nxt].op == IR_JCC || ops[nxt].op == IR_SETCC)) continue;
+                int64_t d1 = (op1 == IR_SUB_RI32) ? -(int64_t)(int32_t)ops[j].imm : (int64_t)(int32_t)ops[j].imm;
+                int64_t d2 = (op2 == IR_SUB_RI32) ? -(int64_t)(int32_t)ops[k].imm : (int64_t)(int32_t)ops[k].imm;
+                int64_t sum = (int64_t)(int32_t)((uint32_t)(d1 + d2));
+                if (sum < -0x7FFF0000LL || sum > 0x7FFF0000LL) continue;
+                if (sum == 0LL) {
+                    ops[j].op = IR_MOV_RR32; ops[j].r2 = r1; ops[j].imm = 0ULL;
+                    ops[k].op = IR_NOP;
+                } else if (sum > 0LL) {
+                    ops[j].op = IR_ADD_RI32; ops[j].imm = (uint64_t)sum;
+                    ops[k].op = IR_NOP;
+                } else {
+                    ops[j].op = IR_SUB_RI32; ops[j].imm = (uint64_t)(-sum);
+                    ops[k].op = IR_NOP;
+                }
+            } else if (!is32_1 && (op2 == IR_ADD_RI64 || op2 == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
                 // Ensure flags from op2 are not consumed by a following JCC/SETCC
                 uint32_t nxt = k + 1u;
                 while (nxt < n && ops[nxt].op == IR_NOP) nxt++;
@@ -6131,50 +6158,58 @@ __global__ void k_arch_d_cleanup_ir(
             while (idx < n && ops[idx].op == IR_NOP) idx++;
             return idx;
         };
-        // 1) Thread IR_JMP / IR_JCC through unconditional IR_JMP chains (up to 4 hops)
-        for (uint32_t i = 3u; i < n; i++) {
-            uint8_t op = ops[i].op;
-            if ((op != IR_JMP && op != IR_JCC) || ops[i].imm >= n) continue;
-            uint32_t cur = next_non_nop((uint32_t)ops[i].imm);
-            for (int hop = 0; hop < 4 && cur < n && ops[cur].op == IR_JMP && ops[cur].imm < n; hop++) {
-                uint32_t nxt = next_non_nop((uint32_t)ops[cur].imm);
-                if (nxt == cur) break;
-                cur = nxt;
-            }
-            if (cur < n) ops[i].imm = cur;
-        }
-        // 2) Refresh exact branch-target flags before mutating fallthrough/inverted jumps
-        for (uint32_t i = 0u; i < n; i++) ops[i].flags &= ~1u;
-        for (uint32_t i = 0u; i < n; i++) {
-            if (is_branch_target_op(ops[i].op) && ops[i].imm < n) {
-                ops[(uint32_t)ops[i].imm].flags |= 1u;
-            }
-        }
-        // 3) Invert `JCC cc, L_next; JMP L_tgt` -> `JCC (cc^1), L_tgt` and drop fallthrough `JMP L_next`
-        for (uint32_t i = 3u; i < n; i++) {
-            uint8_t op = ops[i].op;
-            if (op == IR_JMP && ops[i].imm < n) {
-                uint32_t eff_t = next_non_nop((uint32_t)ops[i].imm);
-                uint32_t nxt = next_non_nop(i + 1u);
-                if (eff_t == nxt) {
-                    ops[i].op = IR_NOP;
+        // Wave 33: 3-iteration fixpoint jump threading (up to 16 hops) + JCC/JMP inversion
+        for (int d3_it = 0; d3_it < 3; d3_it++) {
+            bool d3_changed = false;
+            // 1) Thread IR_JMP / IR_JCC through unconditional IR_JMP chains (up to 16 hops)
+            for (uint32_t i = 3u; i < n; i++) {
+                uint8_t op = ops[i].op;
+                if ((op != IR_JMP && op != IR_JCC) || ops[i].imm >= n) continue;
+                uint32_t orig = (uint32_t)ops[i].imm;
+                uint32_t cur = next_non_nop(orig);
+                for (int hop = 0; hop < 16 && cur < n && ops[cur].op == IR_JMP && ops[cur].imm < n; hop++) {
+                    uint32_t nxt = next_non_nop((uint32_t)ops[cur].imm);
+                    if (nxt == cur || nxt == orig) break;
+                    cur = nxt;
                 }
-            } else if (op == IR_JCC && ops[i].imm < n && ops[i].r1 <= 0xFu) {
-                uint32_t eff_t = next_non_nop((uint32_t)ops[i].imm);
-                uint32_t j = next_non_nop(i + 1u);
-                if (eff_t == j) {
-                    // Conditional jump to immediate next instruction is a pure no-op
-                    ops[i].op = IR_NOP;
-                } else if (j < n && ops[j].op == IR_JMP && ops[j].imm < n &&
-                           (ops[j].flags & 1u) == 0u) {
-                    uint32_t after_j = next_non_nop(j + 1u);
-                    if (eff_t == after_j) {
-                        ops[i].r1 = (uint8_t)(ops[i].r1 ^ 1u);
-                        ops[i].imm = ops[j].imm;
-                        ops[j].op = IR_NOP;
+                if (cur < n && cur != orig) { ops[i].imm = cur; d3_changed = true; }
+            }
+            // 2) Refresh exact branch-target flags before mutating fallthrough/inverted jumps
+            for (uint32_t i = 0u; i < n; i++) ops[i].flags &= ~1u;
+            for (uint32_t i = 0u; i < n; i++) {
+                if (is_branch_target_op(ops[i].op) && ops[i].imm < n) {
+                    ops[(uint32_t)ops[i].imm].flags |= 1u;
+                }
+            }
+            // 3) Invert `JCC cc, L_next; JMP L_tgt` -> `JCC (cc^1), L_tgt` and drop fallthrough `JMP L_next`
+            for (uint32_t i = 3u; i < n; i++) {
+                uint8_t op = ops[i].op;
+                if (op == IR_JMP && ops[i].imm < n) {
+                    uint32_t eff_t = next_non_nop((uint32_t)ops[i].imm);
+                    uint32_t nxt = next_non_nop(i + 1u);
+                    if (eff_t == nxt) {
+                        ops[i].op = IR_NOP;
+                        d3_changed = true;
+                    }
+                } else if (op == IR_JCC && ops[i].imm < n && ops[i].r1 <= 0xFu) {
+                    uint32_t eff_t = next_non_nop((uint32_t)ops[i].imm);
+                    uint32_t j = next_non_nop(i + 1u);
+                    if (eff_t == j) {
+                        ops[i].op = IR_NOP;
+                        d3_changed = true;
+                    } else if (j < n && ops[j].op == IR_JMP && ops[j].imm < n &&
+                               (ops[j].flags & 1u) == 0u) {
+                        uint32_t after_j = next_non_nop(j + 1u);
+                        if (eff_t == after_j) {
+                            ops[i].r1 = (uint8_t)(ops[i].r1 ^ 1u);
+                            ops[i].imm = ops[j].imm;
+                            ops[j].op = IR_NOP;
+                            d3_changed = true;
+                        }
                     }
                 }
             }
+            if (!d3_changed) break;
         }
     }
 
