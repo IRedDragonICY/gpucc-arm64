@@ -2452,6 +2452,23 @@ __global__ void k_arch_d_cleanup_ir(
     }
     auto is_tgt = [&](uint32_t t) -> bool { return (t < n) && ((ops[t].flags & 1u) != 0u); };
 
+    // Pass A-1 (Wave 36): Strip unused IR_CLABEL markers in functions with zero inline asm/raw bytes.
+    // Normal C `goto` jumps are already resolved IR_JMP ops targeting the IR index directly;
+    // IR_CLABEL is only referenced symbolically by `asm goto` inside IR_INLINE_ASM.
+    // Turning dead IR_CLABEL into IR_NOP preserves branch-target flags and unlocks CFG-DCE,
+    // Pass F unreachable-block pruning, Pass L LICM, loop rotation, inlining, and ARM64 ext-reg.
+    {
+        bool clbl_has_asm = false;
+        for (uint32_t i = 3u; i < n; i++) {
+            if (ops[i].op == IR_INLINE_ASM || ops[i].op == IR_RAW_BYTES) { clbl_has_asm = true; break; }
+        }
+        if (!clbl_has_asm) {
+            for (uint32_t i = 3u; i < n; i++) {
+                if (ops[i].op == IR_CLABEL) ops[i].op = IR_NOP;
+            }
+        }
+    }
+
     // Pass A0: Whole-function dead `rsp` alignment wrapper elimination for pure leaf functions
     // (0 calls, 0 inline asm/raw bytes, RSP only touched by balanced push/pop or alignment wrappers)
     bool leaf_rsp_clean = true;
@@ -5013,44 +5030,158 @@ __global__ void k_arch_d_cleanup_ir(
                 }
             }
         }
-        for (uint32_t i = 3u; i < n; i++) {
-            const IrOp& mo = ops[i];
-            uint8_t mop = mo.op;
-            bool is_k = false;
-            uint8_t kr = 0;
-            uint64_t kv = 0;
-            if (mop == IR_MOV_RI64 || mop == IR_MOV_RI32) {
-                is_k = true; kr = mo.r1 & 15u; kv = (mop == IR_MOV_RI32) ? (uint64_t)(uint32_t)mo.imm : mo.imm;
-            } else if ((mop == IR_XOR_RR64 || mop == IR_XOR_RR32) && (mo.r1 & 15u) == (mo.r2 & 15u)) {
-                is_k = true; kr = mo.r1 & 15u; kv = 0ULL;
-            }
-            if (!is_k) continue;
-            uint32_t j = next_live(i + 1u);
-            if (j >= n || ops[j].op != IR_JMP || is_tgt(j)) continue;
-            uint32_t t0 = next_live((uint32_t)ops[j].imm);
+        // Wave 36: General backward constant-copy tracing + multi-hop switch/if jump threading
+        // Traces `kr` backward across up to 32 ops in the same BB through MOV_RR64/32/MOVSXD_RR
+        // (and 1-level RBP stack local copy) to a constant MOV_RI/self-XOR, then threads through
+        // up to 32 consecutive CMP_RI/TEST_RR + JCC hops (all 10 integer CCs) in one shot!
+        for (uint32_t j = 3u; j < n; j++) {
+            if (ops[j].op != IR_JMP) continue;
+            uint32_t orig_t = (uint32_t)ops[j].imm;
+            uint32_t t0 = next_live(orig_t);
             if (t0 >= n) continue;
             uint32_t t1 = next_live(t0 + 1u);
             if (t1 >= n || ops[t1].op != IR_JCC) continue;
-            uint8_t cc = ops[t1].r1;
-            if (cc != 0x4u && cc != 0x5u) continue; // CC_E / CC_NE only
-            const IrOp& to = ops[t0];
-            uint8_t top = to.op;
-            bool match = false;
-            uint64_t lhs = kv, rhs = 0ULL;
-            if ((top == IR_TEST_RR64 || top == IR_TEST_RR32) && (to.r1 & 15u) == kr && (to.r2 & 15u) == kr) {
-                match = true;
-                if (top == IR_TEST_RR32) lhs = (uint64_t)(uint32_t)kv;
-                rhs = 0ULL;
-            } else if ((top == IR_CMP_RI64 || top == IR_CMP_RI32) && (to.r1 & 15u) == kr) {
-                match = true;
-                if (top == IR_CMP_RI32) { lhs = (uint64_t)(uint32_t)kv; rhs = (uint64_t)(uint32_t)to.imm; }
-                else { rhs = to.imm; }
+            const IrOp& to0 = ops[t0];
+            uint8_t top0 = to0.op;
+            uint8_t kr = 0xFFu;
+            if ((top0 == IR_TEST_RR64 || top0 == IR_TEST_RR32) &&
+                (to0.r1 & 15u) == (to0.r2 & 15u)) {
+                kr = to0.r1 & 15u;
+            } else if (top0 == IR_CMP_RI64 || top0 == IR_CMP_RI32) {
+                kr = to0.r1 & 15u;
             }
-            if (!match) continue;
-            bool taken = (cc == 0x4u) ? (lhs == rhs) : (lhs != rhs);
-            uint32_t new_t = taken ? (uint32_t)ops[t1].imm : (t1 + 1u);
-            if (new_t < n && new_t != (uint32_t)ops[j].imm) {
-                ops[j].imm = (uint64_t)new_t;
+            if (kr >= 16u || kr == RSP || kr == RBP) continue;
+
+            // Backward trace for constant value of `kr` within current basic block (up to 32 ops)
+            uint8_t need_reg = kr;
+            bool track_stk = false;
+            int32_t need_disp = 0;
+            bool zext32 = false, sext32 = false;
+            bool found_k = false;
+            uint64_t kv = 0ULL;
+            uint32_t min_k = (j > 35u) ? (j - 32u) : 3u;
+            for (uint32_t k = j; k-- > min_k; ) {
+                const IrOp& ko = ops[k];
+                uint8_t kop = ko.op;
+                if (kop == IR_NOP) { if (is_tgt(k)) break; continue; }
+                if (kop == IR_JMP || kop == IR_JCC || kop == IR_CALL_SYM || kop == IR_CALL_R64 ||
+                    kop == IR_RET || kop == IR_LEAVE || kop == IR_INLINE_ASM || kop == IR_RAW_BYTES ||
+                    kop == IR_CLABEL || kop == IR_SW_JUMPTABLE) break;
+                if (!track_stk) {
+                    uint8_t r1 = ko.r1 & 15u, r2 = ko.r2 & 15u;
+                    if ((kop == IR_MOV_RI64 || kop == IR_MOV_RI32) && r1 == need_reg) {
+                        kv = (kop == IR_MOV_RI32) ? (uint64_t)(uint32_t)ko.imm : ko.imm;
+                        if (zext32) kv = (uint64_t)(uint32_t)kv;
+                        else if (sext32) kv = (uint64_t)(int64_t)(int32_t)kv;
+                        found_k = true;
+                        break;
+                    }
+                    if ((kop == IR_XOR_RR64 || kop == IR_XOR_RR32) && r1 == need_reg && r2 == need_reg) {
+                        kv = 0ULL;
+                        found_k = true;
+                        break;
+                    }
+                    if (kop == IR_MOV_RR64 && r1 == need_reg) {
+                        need_reg = r2;
+                        if (is_tgt(k)) break;
+                        continue;
+                    }
+                    if (kop == IR_MOV_RR32 && r1 == need_reg) {
+                        need_reg = r2;
+                        zext32 = true;
+                        sext32 = false;
+                        if (is_tgt(k)) break;
+                        continue;
+                    }
+                    if (kop == IR_MOVSXD_RR && r1 == need_reg) {
+                        need_reg = r2;
+                        if (!zext32) sext32 = true;
+                        if (is_tgt(k)) break;
+                        continue;
+                    }
+                    if ((kop == IR_MOV_RM64 || kop == IR_MOV_RM32 || kop == IR_MOVSXD_RM) &&
+                        r1 == need_reg && r2 == RBP && (int32_t)(int64_t)ko.imm < 0) {
+                        track_stk = true;
+                        need_disp = (int32_t)(int64_t)ko.imm;
+                        if (kop == IR_MOV_RM32) { zext32 = true; sext32 = false; }
+                        else if (kop == IR_MOVSXD_RM && !zext32) { sext32 = true; }
+                        if (is_tgt(k)) break;
+                        continue;
+                    }
+                    if ((op_written_gprs(ko) & (1u << need_reg)) != 0u) break;
+                } else {
+                    if (kop == IR_MOV_MR64 || kop == IR_MOV_MR32 || kop == IR_MOV_MR16 || kop == IR_MOV_MR8) {
+                        if ((ko.r1 & 15u) == RBP) {
+                            int32_t sd = (int32_t)(int64_t)ko.imm;
+                            if (sd == need_disp && (kop == IR_MOV_MR64 || kop == IR_MOV_MR32)) {
+                                if (kop == IR_MOV_MR32 && !zext32 && !sext32) break;
+                                track_stk = false;
+                                need_reg = ko.r2 & 15u;
+                                if (is_tgt(k)) break;
+                                continue;
+                            }
+                            if (sd > need_disp - 8 && sd < need_disp + 8) break;
+                        } else {
+                            break; // arbitrary pointer store may alias stack slot
+                        }
+                    } else if (kop == IR_VST128 || kop == IR_MOVSD_MX || kop == IR_MOVSS_MX) {
+                        break;
+                    }
+                }
+                if (is_tgt(k)) break;
+            }
+            if (!found_k) continue;
+
+            // Multi-hop thread through up to 32 consecutive constant-condition branches / JMPs
+            uint32_t cur_t = orig_t;
+            for (int hop = 0; hop < 32; hop++) {
+                uint32_t c0 = next_live(cur_t);
+                if (c0 >= n) break;
+                if (ops[c0].op == IR_JMP) {
+                    uint32_t nt = (uint32_t)ops[c0].imm;
+                    if (nt >= n || nt == cur_t) break;
+                    cur_t = nt;
+                    continue;
+                }
+                uint32_t c1 = next_live(c0 + 1u);
+                if (c1 >= n || ops[c1].op != IR_JCC) break;
+                const IrOp& to = ops[c0];
+                uint8_t top = to.op;
+                uint8_t cc = ops[c1].r1;
+                bool eval_ok = false, taken = false;
+                if ((top == IR_TEST_RR64 || top == IR_TEST_RR32) &&
+                    (to.r1 & 15u) == kr && (to.r2 & 15u) == kr &&
+                    (cc == 0x4u || cc == 0x5u)) {
+                    uint64_t lv = (top == IR_TEST_RR32) ? (uint64_t)(uint32_t)kv : kv;
+                    eval_ok = true;
+                    taken = (cc == 0x4u) ? (lv == 0ULL) : (lv != 0ULL);
+                } else if ((top == IR_CMP_RI64 || top == IR_CMP_RI32) && (to.r1 & 15u) == kr) {
+                    bool is32 = (top == IR_CMP_RI32);
+                    uint64_t u1 = is32 ? (uint64_t)(uint32_t)kv : kv;
+                    uint64_t u2 = is32 ? (uint64_t)(uint32_t)to.imm : (uint64_t)(int64_t)(int32_t)to.imm;
+                    int64_t s1 = is32 ? (int64_t)(int32_t)(uint32_t)kv : (int64_t)kv;
+                    int64_t s2 = (int64_t)(int32_t)to.imm;
+                    switch (cc) {
+                        case 0x2u: eval_ok = true; taken = (u1 <  u2); break;
+                        case 0x3u: eval_ok = true; taken = (u1 >= u2); break;
+                        case 0x4u: eval_ok = true; taken = (u1 == u2); break;
+                        case 0x5u: eval_ok = true; taken = (u1 != u2); break;
+                        case 0x6u: eval_ok = true; taken = (u1 <= u2); break;
+                        case 0x7u: eval_ok = true; taken = (u1 >  u2); break;
+                        case 0xCu: eval_ok = true; taken = (s1 <  s2); break;
+                        case 0xDu: eval_ok = true; taken = (s1 >= s2); break;
+                        case 0xEu: eval_ok = true; taken = (s1 <= s2); break;
+                        case 0xFu: eval_ok = true; taken = (s1 >  s2); break;
+                        default: break;
+                    }
+                }
+                if (!eval_ok) break;
+                uint32_t nt = taken ? (uint32_t)ops[c1].imm : (c1 + 1u);
+                if (nt >= n || nt == cur_t) break;
+                cur_t = nt;
+            }
+            if (cur_t < n && cur_t != orig_t) {
+                ops[j].imm = (uint64_t)cur_t;
                 threaded = true;
             }
         }
@@ -5068,7 +5199,7 @@ __global__ void k_arch_d_cleanup_ir(
     }
 
     // Pass F: Unreachable basic-block pruning (eliminates dead switch/if branches after constant-branch folding)
-    if (n <= 3584u) {
+    if (n <= 8192u) {
         bool has_clabel_or_asm = false;
         for (uint32_t i = 0u; i < n; i++) {
             uint8_t op = ops[i].op;
@@ -5077,8 +5208,8 @@ __global__ void k_arch_d_cleanup_ir(
             }
         }
         if (!has_clabel_or_asm) {
-            uint32_t reach[112];
-            for (int i = 0; i < 112; i++) reach[i] = 0u;
+            uint32_t reach[256];
+            for (int i = 0; i < 256; i++) reach[i] = 0u;
             auto set_r = [&](uint32_t idx) -> bool {
                 if (idx >= n) return false;
                 uint32_t mask = 1u << (idx & 31u);
