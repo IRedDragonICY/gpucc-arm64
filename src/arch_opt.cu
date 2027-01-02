@@ -5834,8 +5834,22 @@ __global__ void k_arch_d_cleanup_ir(
             uint8_t r1 = ops[j].r1 & 15u;
             if (r1 == RSP || r1 == RBP) continue;
             uint32_t k = j + 1u;
-            while (k < n && ops[k].op == IR_NOP) k++;
-            if (k >= n || (ops[k].flags & 0x31u) != 0u) continue;
+            int skip = 0;
+            bool found_k = false;
+            while (k < n && skip < 4) {
+                uint8_t kop = ops[k].op;
+                if (kop == IR_NOP) { k++; continue; }
+                if ((ops[k].flags & 0x31u) != 0u) break;
+                if ((kop == IR_ADD_RI64 || kop == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
+                    found_k = true;
+                    break;
+                }
+                if (is_barrier_or_cf(kop) || kop == IR_JCC || kop == IR_SETCC ||
+                    (op_touched_gprs(ops[k]) & (1u << r1)) != 0u) break;
+                k++;
+                skip++;
+            }
+            if (!found_k) continue;
             uint8_t op2 = ops[k].op;
             if ((op2 == IR_ADD_RI64 || op2 == IR_SUB_RI64) && (ops[k].r1 & 15u) == r1) {
                 // Ensure flags from op2 are not consumed by a following JCC/SETCC

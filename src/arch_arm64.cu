@@ -950,95 +950,101 @@ __device__ __forceinline__ bool a64_reg_dead_linear(
 __device__ __noinline__ bool a64_reg_dead_next(
     uint32_t next_i, uint32_t lim, const IrOp* ops, uint8_t reg)
 {
-    for (uint32_t k = 0; k < 16u && next_i < lim; k++) {
-        const IrOp& nxt = ops[next_i];
-        uint8_t op = nxt.op;
-        if (op == IR_NOP || op == IR_CLABEL || op == IR_ASM_BARRIER || op == IR_CQO || op == IR_CDQ) {
-            next_i++;
-            continue;
-        }
-        if (op == IR_JMP) {
-            uint32_t tgt = (uint32_t)nxt.imm;
-            if (tgt < lim) { next_i = tgt; continue; }
-            return false;
-        }
-        if (op == IR_JCC) {
-            uint32_t tgt = (uint32_t)nxt.imm;
-            if (tgt >= lim) return false;
-            return a64_reg_dead_linear(next_i + 1u, lim, ops, reg) &&
-                   a64_reg_dead_linear(tgt, lim, ops, reg);
-        }
-        if (op == IR_RET) return (reg != RAX);
-        if (op == IR_LEAVE) return (reg != RAX && reg != RSP && reg != RBP);
-        if (op == IR_CALL_SYM) return (reg == R10 || reg == R11);
-        uint8_t r1 = nxt.r1 & 15u;
-        uint8_t r2 = nxt.r2 & 15u;
-        switch (op) {
-            case IR_MOV_RI64: case IR_MOV_RI32: case IR_LEA_RIP_RELOC:
-            case IR_MOV_RIP_GOT: case IR_MOV_SYM_32S: case IR_SETCC:
-            case IR_MOVQ_RX: case IR_MOVD_RX: case IR_CVTTSD2SI64: case IR_CVTTSS2SI64:
-            case IR_VHADD_I32:
-                if (r1 == reg) return true;
-                next_i++;
+    // Wave 27: Iterative 4-slot worklist supporting up to 3 nested JCC splits (zero recursion!)
+    uint32_t wl[4];
+    int wn = 1;
+    int splits = 0;
+    wl[0] = next_i;
+    while (wn > 0) {
+        uint32_t cur = wl[--wn];
+        bool path_dead = false;
+        for (uint32_t k = 0; k < 16u && cur < lim; k++) {
+            const IrOp& nxt = ops[cur];
+            uint8_t op = nxt.op;
+            if (op == IR_NOP || op == IR_CLABEL || op == IR_ASM_BARRIER || op == IR_CQO || op == IR_CDQ) {
+                cur++;
                 continue;
-            case IR_POP:
-                if (reg == RSP) return false;
-                if (r1 == reg) return true;
-                next_i++;
-                continue;
-            case IR_MOV_RR64: case IR_MOV_RR32: case IR_LEA:
-            case IR_MOV_RM64: case IR_MOV_RM32: case IR_MOVSXD_RM:
-            case IR_MOVZX_RM16: case IR_MOVSX_RM16:
-            case IR_MOVZX_RM8: case IR_MOVSX_RM8:
-            case IR_MOVSX_RR8: case IR_MOVZX_RR8:
-            case IR_MOVSX_RR16: case IR_MOVZX_RR16: case IR_MOVSXD_RR:
-            case IR_IMUL_RRI64:
-            case IR_BSR32: case IR_BSR64: case IR_BSF32: case IR_BSF64:
-            case IR_POPCNT32: case IR_POPCNT64:
-                if (r2 == reg) return false;
-                if (r1 == reg) return true;
-                next_i++;
-                continue;
-            case IR_MOV_MR64: case IR_MOV_MR32: case IR_MOV_MR16: case IR_MOV_MR8:
-                if (r1 == reg || r2 == reg) return false;
-                next_i++;
-                continue;
-            case IR_ADD_RR64: case IR_SUB_RR64: case IR_AND_RR64: case IR_OR_RR64:
-            case IR_XOR_RR64: case IR_IMUL_RR64:
-            case IR_ADD_RR32: case IR_SUB_RR32: case IR_AND_RR32: case IR_OR_RR32:
-            case IR_XOR_RR32: case IR_IMUL_RR32:
-            case IR_CMP_RR64: case IR_CMP_RR32: case IR_TEST_RR64: case IR_TEST_RR32:
-                if (r1 == reg || r2 == reg) return false;
-                next_i++;
-                continue;
-            case IR_ADD_RI64: case IR_SUB_RI64: case IR_AND_RI64: case IR_OR_RI64: case IR_XOR_RI64:
-            case IR_ADD_RI32: case IR_SUB_RI32: case IR_AND_RI32: case IR_OR_RI32: case IR_XOR_RI32:
-            case IR_CMP_RI64: case IR_CMP_RI32:
-            case IR_SHL_I64: case IR_SHR_I64: case IR_SAR_I64:
-            case IR_NEG64: case IR_NOT64: case IR_NEG32: case IR_NOT32:
-            case IR_BSWAP32: case IR_BSWAP64:
-                if (r1 == reg) return false;
-                next_i++;
-                continue;
-            case IR_SHL_CL64: case IR_SHR_CL64: case IR_SAR_CL64:
-            case IR_SHL_CL32: case IR_SHR_CL32: case IR_SAR_CL32:
-                if (r1 == reg || reg == RCX) return false;
-                next_i++;
-                continue;
-            case IR_MOVSD_XM: case IR_MOVSS_XM:
-            case IR_MOVQ_XR: case IR_MOVD_XR: case IR_CVTSI2SD64: case IR_CVTSI2SS64:
-                if (r2 == reg) return false;
-                next_i++;
-                continue;
-            case IR_MOVSD_MX: case IR_MOVSS_MX:
-                if (r1 == reg) return false;
-                next_i++;
-                continue;
-            default:
+            }
+            if (op == IR_JMP) {
+                uint32_t tgt = (uint32_t)nxt.imm;
+                if (tgt < lim) { cur = tgt; continue; }
                 return false;
+            }
+            if (op == IR_JCC) {
+                uint32_t tgt = (uint32_t)nxt.imm;
+                if (tgt >= lim || splits >= 3 || wn + 2 > 4) return false;
+                wl[wn++] = cur + 1u;
+                wl[wn++] = tgt;
+                splits++;
+                path_dead = true;
+                break;
+            }
+            if (op == IR_RET) { if (reg != RAX) { path_dead = true; break; } return false; }
+            if (op == IR_LEAVE) { if (reg != RAX && reg != RSP && reg != RBP) { path_dead = true; break; } return false; }
+            if (op == IR_CALL_SYM) { if (reg == R10 || reg == R11) { path_dead = true; break; } return false; }
+            uint8_t r1 = nxt.r1 & 15u;
+            uint8_t r2 = nxt.r2 & 15u;
+            switch (op) {
+                case IR_MOV_RI64: case IR_MOV_RI32: case IR_LEA_RIP_RELOC:
+                case IR_MOV_RIP_GOT: case IR_MOV_SYM_32S: case IR_SETCC:
+                case IR_MOVQ_RX: case IR_MOVD_RX: case IR_CVTTSD2SI64: case IR_CVTTSS2SI64:
+                case IR_VHADD_I32:
+                    if (r1 == reg) { path_dead = true; break; }
+                    cur++; continue;
+                case IR_POP:
+                    if (reg == RSP) return false;
+                    if (r1 == reg) { path_dead = true; break; }
+                    cur++; continue;
+                case IR_MOV_RR64: case IR_MOV_RR32: case IR_LEA:
+                case IR_MOV_RM64: case IR_MOV_RM32: case IR_MOVSXD_RM:
+                case IR_MOVZX_RM16: case IR_MOVSX_RM16:
+                case IR_MOVZX_RM8: case IR_MOVSX_RM8:
+                case IR_MOVSX_RR8: case IR_MOVZX_RR8:
+                case IR_MOVSX_RR16: case IR_MOVZX_RR16: case IR_MOVSXD_RR:
+                case IR_IMUL_RRI64:
+                case IR_BSR32: case IR_BSR64: case IR_BSF32: case IR_BSF64:
+                case IR_POPCNT32: case IR_POPCNT64:
+                    if (r2 == reg) return false;
+                    if (r1 == reg) { path_dead = true; break; }
+                    cur++; continue;
+                case IR_MOV_MR64: case IR_MOV_MR32: case IR_MOV_MR16: case IR_MOV_MR8:
+                    if (r1 == reg || r2 == reg) return false;
+                    cur++; continue;
+                case IR_ADD_RR64: case IR_SUB_RR64: case IR_AND_RR64: case IR_OR_RR64:
+                case IR_XOR_RR64: case IR_IMUL_RR64:
+                case IR_ADD_RR32: case IR_SUB_RR32: case IR_AND_RR32: case IR_OR_RR32:
+                case IR_XOR_RR32: case IR_IMUL_RR32:
+                case IR_CMP_RR64: case IR_CMP_RR32: case IR_TEST_RR64: case IR_TEST_RR32:
+                    if (r1 == reg || r2 == reg) return false;
+                    cur++; continue;
+                case IR_ADD_RI64: case IR_SUB_RI64: case IR_AND_RI64: case IR_OR_RI64: case IR_XOR_RI64:
+                case IR_ADD_RI32: case IR_SUB_RI32: case IR_AND_RI32: case IR_OR_RI32: case IR_XOR_RI32:
+                case IR_CMP_RI64: case IR_CMP_RI32:
+                case IR_SHL_I64: case IR_SHR_I64: case IR_SAR_I64:
+                case IR_NEG64: case IR_NOT64: case IR_NEG32: case IR_NOT32:
+                case IR_BSWAP32: case IR_BSWAP64:
+                    if (r1 == reg) return false;
+                    cur++; continue;
+                case IR_SHL_CL64: case IR_SHR_CL64: case IR_SAR_CL64:
+                case IR_SHL_CL32: case IR_SHR_CL32: case IR_SAR_CL32:
+                    if (r1 == reg || reg == RCX) return false;
+                    cur++; continue;
+                case IR_MOVSD_XM: case IR_MOVSS_XM:
+                case IR_MOVQ_XR: case IR_MOVD_XR: case IR_CVTSI2SD64: case IR_CVTSI2SS64:
+                case IR_VLD128:
+                    if (r2 == reg) return false;
+                    cur++; continue;
+                case IR_MOVSD_MX: case IR_MOVSS_MX: case IR_VST128:
+                    if (r1 == reg) return false;
+                    cur++; continue;
+                default:
+                    return false;
+            }
+            if (path_dead) break;
         }
+        if (!path_dead) return false;
     }
-    return false;
+    return true;
 }
 
 __device__ __noinline__ uint32_t try_emit_indexed_arm64(
@@ -1732,6 +1738,25 @@ __device__ __noinline__ uint32_t try_emit_3addr_arm64(
         }
     }
 
+    // Pattern A-ext2 (Wave 27): MOVSXD/SX/ZX tmp, src1; MOV_RR64 dst, tmp -> 1-insn sxtw/sxtb/sxth/uxtb/uxth xdst, xsrc1
+    if ((o0.op == IR_MOVSXD_RR || o0.op == IR_MOVSX_RR8 || o0.op == IR_MOVZX_RR8 ||
+         o0.op == IR_MOVSX_RR16 || o0.op == IR_MOVZX_RR16) && i + 1u < c_e) {
+        const IrOp& o1 = ops[i + 1u];
+        uint8_t tmp = o0.r1 & 15u, src1 = o0.r2 & 15u;
+        if ((o1.op == IR_MOV_RR64 || (o1.op == IR_MOV_RR32 && (o0.op == IR_MOVZX_RR8 || o0.op == IR_MOVZX_RR16))) &&
+            (o1.flags & 0x31u) == 0u && (o1.r2 & 15u) == tmp) {
+            uint8_t dst = o1.r1 & 15u;
+            uint8_t xd = x64_to_a64_reg(dst), xs = x64_to_a64_reg(src1);
+            if (xd != A64_SP && xs != A64_SP && (dst == tmp || a64_reg_dead_next(i + 2u, n, ops, tmp))) {
+                if      (o0.op == IR_MOVSXD_RR)  a.sxtw64(xd, xs);
+                else if (o0.op == IR_MOVSX_RR8)  a.sxtb64(xd, xs);
+                else if (o0.op == IR_MOVZX_RR8)  a.uxtb32(xd, xs);
+                else if (o0.op == IR_MOVSX_RR16) a.sxth64(xd, xs);
+                else                             a.uxth32(xd, xs);
+                return 2u;
+            }
+        }
+    }
     // Pattern A: MOV_RR64/32 tmp, src1; ALU tmp, [src2] [; MOV_RR64/32 dst, tmp]
     if ((o0.op == IR_MOV_RR64 || o0.op == IR_MOV_RR32) && i + 1u < c_e) {
         const IrOp& o1 = ops[i + 1u];
@@ -3143,7 +3168,7 @@ __device__ __noinline__ bool a64_try_defer_ext_load(
 }
 
 __device__ __forceinline__ bool a64_extract_mov_or_zero(
-    const IrOp& o, bool& out_is64, uint8_t& out_rd, uint8_t& out_rs)
+    const IrOp& o, const A64ExtRegs* ext, bool& out_is64, uint8_t& out_rd, uint8_t& out_rs)
 {
     uint8_t op = o.op;
     if (op == IR_MOV_RR64 || op == IR_MOV_RR32) {
@@ -3164,11 +3189,53 @@ __device__ __forceinline__ bool a64_extract_mov_or_zero(
         out_rs = 31u; // XZR / WZR
         return (out_rd != A64_SP);
     }
+    // Wave 27: Ext-reg promoted RBP load/store acts as a direct register move!
+    if (ext && ext->n > 0 && (o.flags & 0x30u) == 0u) {
+        int32_t off = (int32_t)(int64_t)o.imm;
+        if (off < 0) {
+            if ((o.r2 & 15u) == RBP &&
+                (op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                 op == IR_MOVSX_RM8 || op == IR_MOVSX_RM16 ||
+                 op == IR_MOVZX_RM8 || op == IR_MOVZX_RM16)) {
+                int ei = ext->find(off);
+                if (ei >= 0) {
+                    uint8_t k = ext->kind[ei];
+                    bool is64_v = (op == IR_MOV_RM64 && (k == 1u || k == 11u)) ||
+                                  (op == IR_MOVSXD_RM && k == 2u) ||
+                                  (op == IR_MOVSX_RM8 && k == 6u) ||
+                                  (op == IR_MOVSX_RM16 && k == 9u);
+                    bool is32_v = (op == IR_MOV_RM32 && (k == 3u || k == 4u || k == 11u || k == 12u)) ||
+                                  (op == IR_MOVZX_RM8 && (k == 5u || k == 13u)) ||
+                                  (op == IR_MOVZX_RM16 && (k == 8u || k == 14u));
+                    if (is64_v || is32_v) {
+                        out_is64 = is64_v;
+                        out_rd = x64_to_a64_reg(o.r1);
+                        out_rs = ext->a64_reg[ei];
+                        return (out_rd != A64_SP);
+                    }
+                }
+            } else if ((o.r1 & 15u) == RBP && (op == IR_MOV_MR64 || op == IR_MOV_MR32)) {
+                int ei = ext->find(off);
+                if (ei >= 0) {
+                    uint8_t k = ext->kind[ei];
+                    bool ok64 = (op == IR_MOV_MR64 && (k == 1u || k == 11u));
+                    bool ok32 = (op == IR_MOV_MR32 && (k == 3u || k == 4u || k == 12u));
+                    if (ok64 || ok32) {
+                        out_is64 = ok64;
+                        out_rd = ext->a64_reg[ei];
+                        out_rs = x64_to_a64_reg(o.r2);
+                        return (out_rs != A64_SP);
+                    }
+                }
+            }
+        }
+    }
     return false;
 }
 
 __device__ __noinline__ uint32_t try_emit_csel_arm64(
-    uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a)
+    uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a,
+    const A64ExtRegs* ext)
 {
     const IrOp& o0 = ops[i];
     if (o0.op != IR_JCC) return 0u;
@@ -3196,7 +3263,7 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
                 (o2.r1 & 15u) == tmp && (o3.r2 & 15u) == tmp &&
                 (o1.op == IR_MOV_RR64 || !alu64) &&
                 (o3.op == IR_MOV_RR64 || !alu64) &&
-                a64_extract_mov_or_zero(o5, is64_e, rd_e, rs_e) &&
+                a64_extract_mov_or_zero(o5, ext, is64_e, rd_e, rs_e) &&
                 rd_e == x64_to_a64_reg(dst) &&
                 (alu64 == is64_e || (rs_e == 31u && alu64)) &&
                 (dst == tmp || a64_reg_dead_next(i + 6u, n, ops, tmp))) {
@@ -3245,7 +3312,7 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
             if (a64_is_alu3_op(o2.op, alu64, alu_r2, alu_cl) &&
                 (o1.r1 & 15u) == (o2.r1 & 15u) &&
                 (o1.op == IR_MOV_RR64 || !alu64) &&
-                a64_extract_mov_or_zero(o4, is64_e, rd_e, rs_e) &&
+                a64_extract_mov_or_zero(o4, ext, is64_e, rd_e, rs_e) &&
                 rd_e == x64_to_a64_reg(o1.r1) && (alu64 == is64_e || (rs_e == 31u && alu64))) {
                 bool imm_ok = !((o2.op == IR_ADD_RI64 || o2.op == IR_SUB_RI64 ||
                                  o2.op == IR_ADD_RI32 || o2.op == IR_SUB_RI32)) ||
@@ -3268,7 +3335,11 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
         const IrOp& o1 = ops[i + 1u];
         const IrOp& o2 = ops[i + 2u];
         const IrOp& o3 = ops[i + 3u];
-        if (o2.op == IR_JMP && (uint32_t)o2.imm == i + 4u) {
+        bool is_diamond_jmp = (o2.op == IR_JMP) && (
+            ((uint32_t)o2.imm == i + 4u) ||
+            (i + 4u < c_e && (ops[i + 4u].flags & 1u) == 0u && ops[i + 4u].op == IR_JMP && ops[i + 4u].imm == o2.imm)
+        );
+        if (is_diamond_jmp) {
             // 4-op CSNEG: JCC cc, i+3; NEG dst; JMP i+4; MOV dst, dst
             if (((o1.op == IR_NEG64 && o3.op == IR_MOV_RR64) ||
                  (o1.op == IR_NEG32 && o3.op == IR_MOV_RR32)) &&
@@ -3292,8 +3363,8 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
             // 4-op CSEL: JCC cc, i+3; MOV/ZERO dst, then; JMP i+4; MOV/ZERO dst, else
             bool is64_t = false, is64_e = false;
             uint8_t rd_t = 0, rs_t = 0, rd_e = 0, rs_e = 0;
-            bool ok_t = a64_extract_mov_or_zero(o1, is64_t, rd_t, rs_t);
-            bool ok_e = a64_extract_mov_or_zero(o3, is64_e, rd_e, rs_e);
+            bool ok_t = a64_extract_mov_or_zero(o1, ext, is64_t, rd_t, rs_t);
+            bool ok_e = a64_extract_mov_or_zero(o3, ext, is64_e, rd_e, rs_e);
             if (ok_t && ok_e && rd_t == rd_e) {
                 // Zero-register (XZR/WZR) is width-compatible with 64-bit MOV_RR64
                 if (is64_t == is64_e) {
@@ -3337,6 +3408,32 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
                 a.csel(use64, rd_t, A64_IP0, rs_t, cond);
                 return 4u;
             }
+            // Wave 27: 4-op CSEL/CSINC with two 1-instruction immediates (e.g. return 1 vs 2)
+            bool imm64_t = false, imm64_e = false;
+            uint8_t imm_rd_t = 0, imm_rd_e = 0;
+            uint64_t imm_vt = 0ULL, imm_ve = 0ULL;
+            if (!ok_t && !ok_e &&
+                is_1insn_imm(o1, imm64_t, imm_rd_t, imm_vt) &&
+                is_1insn_imm(o3, imm64_e, imm_rd_e, imm_ve) &&
+                imm_rd_t == imm_rd_e && imm64_t == imm64_e) {
+                bool use64 = imm64_t;
+                if (imm_vt == imm_ve + 1ULL) {
+                    if (use64) a.mov_imm64(A64_IP0, imm_ve);
+                    else       a.mov_imm32(A64_IP0, (uint32_t)imm_ve);
+                    a.csinc(use64, imm_rd_t, A64_IP0, A64_IP0, cond);
+                    return 4u;
+                }
+                if (imm_ve == imm_vt + 1ULL) {
+                    if (use64) a.mov_imm64(A64_IP0, imm_vt);
+                    else       a.mov_imm32(A64_IP0, (uint32_t)imm_vt);
+                    a.csinc(use64, imm_rd_t, A64_IP0, A64_IP0, cond ^ 1u);
+                    return 4u;
+                }
+                if (use64) { a.mov_imm64(A64_IP0, imm_vt); a.mov_imm64(A64_IP1, imm_ve); }
+                else       { a.mov_imm32(A64_IP0, (uint32_t)imm_vt); a.mov_imm32(A64_IP1, (uint32_t)imm_ve); }
+                a.csel(use64, imm_rd_t, A64_IP1, A64_IP0, cond);
+                return 4u;
+            }
             // Wave 25 4-op Branchless ALU+CSEL: JCC cc, i+3; <ALU3 dst, ...>; JMP i+4; MOV/ZERO dst, else_src
             if (!ok_t && ok_e) {
                 bool alu64 = false, alu_r2 = false, alu_cl = false;
@@ -3362,7 +3459,7 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
         const IrOp& o2 = ops[i + 2u];
         bool safe_flags = (o2.op != IR_JCC && o2.op != IR_SETCC);
         bool is64_t = false; uint8_t rd_t = 0, rs_t = 0;
-        if (a64_extract_mov_or_zero(o1, is64_t, rd_t, rs_t) &&
+        if (a64_extract_mov_or_zero(o1, ext, is64_t, rd_t, rs_t) &&
             (is64_t || o1.op == IR_MOV_RR32 || o1.op == IR_MOV_RI32)) {
             if (is64_t) {
                 a.csel(true, rd_t, rd_t, rs_t, cond);
@@ -3975,7 +4072,7 @@ __device__ inline void lower_arm64_warp(
             continue;
         }
         uint32_t lim_e = (def_ext.tmp != 0xFFu) ? def_ext.use_idx : c_e;
-        uint32_t c_csel = try_emit_csel_arm64(i, lim_e, n, ops, sizer);
+        uint32_t c_csel = try_emit_csel_arm64(i, lim_e, n, ops, sizer, &ext);
         if (c_csel > 0u) { i += c_csel - 1u; continue; }
         uint32_t c_tbz = try_emit_tbz_arm64(i, lim_e, n, ops, sizer);
         if (c_tbz > 0u) { i += c_tbz - 1u; continue; }
@@ -3984,7 +4081,7 @@ __device__ inline void lower_arm64_warp(
         if (ops[i].op == IR_TEST_RR64 || ops[i].op == IR_TEST_RR32 ||
             ops[i].op == IR_CMP_RI64 || ops[i].op == IR_CMP_RI32) {
             Arm64Asm probe{nullptr, 0, 0, nullptr, 0, 0, false};
-            if (try_emit_csel_arm64(i + 1u, lim_e, n, ops, probe) == 0u &&
+            if (try_emit_csel_arm64(i + 1u, lim_e, n, ops, probe, &ext) == 0u &&
                 try_emit_cbz_arm64(i, lim_e, n, ops, sizer)) {
                 i++; continue;
             }
@@ -4044,7 +4141,7 @@ __device__ inline void lower_arm64_warp(
             continue;
         }
         uint32_t lim_e = (def_ext.tmp != 0xFFu) ? def_ext.use_idx : c_e;
-        uint32_t c_csel = try_emit_csel_arm64(i, lim_e, n, ops, a);
+        uint32_t c_csel = try_emit_csel_arm64(i, lim_e, n, ops, a, &ext);
         if (c_csel > 0u) {
             for (uint32_t k = 0u; k < c_csel; k++) ir_pos[i + k] = start_pos | 0x80000000u;
             i += c_csel - 1u;
@@ -4067,7 +4164,7 @@ __device__ inline void lower_arm64_warp(
         if (ops[i].op == IR_TEST_RR64 || ops[i].op == IR_TEST_RR32 ||
             ops[i].op == IR_CMP_RI64 || ops[i].op == IR_CMP_RI32) {
             Arm64Asm probe{nullptr, 0, 0, nullptr, 0, 0, false};
-            if (try_emit_csel_arm64(i + 1u, lim_e, n, ops, probe) == 0u &&
+            if (try_emit_csel_arm64(i + 1u, lim_e, n, ops, probe, &ext) == 0u &&
                 try_emit_cbz_arm64(i, lim_e, n, ops, a)) {
                 ir_pos[i + 1u] = start_pos | 0x40000000u;
                 i++;
