@@ -3253,8 +3253,8 @@ __global__ void k_arch_d_cleanup_ir(
         // Wave 15F: Per-slot RBP escape analysis for Pass B forwarding
         // Only stack slots whose address actually escapes via IR_LEA [RBP, d] can alias heap pointers!
         bool all_rbp_esc = false;
-        int32_t esc_d[64];
-        int32_t esc_sp[64];
+        int32_t esc_d[128];
+        int32_t esc_sp[128];
         int n_esc = 0;
         for (uint32_t i = 3u; i < n; i++) {
             const IrOp& o = ops[i];
@@ -3273,7 +3273,7 @@ __global__ void k_arch_d_cleanup_ir(
                     if (esc_d[k] == ld) { if (lsp > esc_sp[k]) esc_sp[k] = lsp; dup = true; break; }
                 }
                 if (!dup) {
-                    if (n_esc < 64) { esc_d[n_esc] = ld; esc_sp[n_esc] = lsp; n_esc++; }
+                    if (n_esc < 128) { esc_d[n_esc] = ld; esc_sp[n_esc] = lsp; n_esc++; }
                     else { all_rbp_esc = true; break; }
                 }
             }
@@ -4391,6 +4391,33 @@ __global__ void k_arch_d_cleanup_ir(
                             sext32_mask |= (uint16_t)(1u << r1);
                             cmp_k_valid = false;
                             continue;
+                        } else if (k_ok[r2] != 0u && !k_ok[r1]) {
+                            // Wave 20: Fold 2-reg ALU with known constant RHS into immediate form
+                            if (op == IR_ADD_RR64 || op == IR_SUB_RR64 || op == IR_ADD_RR32 || op == IR_SUB_RR32) {
+                                int64_t sv = is32 ? (int64_t)(int32_t)(uint32_t)v2 : (int64_t)v2;
+                                if (sv >= -4095LL && sv <= 4095LL) {
+                                    if      (op == IR_ADD_RR64) o.op = IR_ADD_RI64;
+                                    else if (op == IR_SUB_RR64) o.op = IR_SUB_RI64;
+                                    else if (op == IR_ADD_RR32) o.op = IR_ADD_RI32;
+                                    else                        o.op = IR_SUB_RI32;
+                                    o.r2 = 0u; o.imm = (uint64_t)(int64_t)(int32_t)sv;
+                                    op = o.op; r2 = 0u;
+                                }
+                            } else if (op == IR_AND_RR32 || op == IR_OR_RR32 || op == IR_XOR_RR32) {
+                                uint32_t m32 = (uint32_t)v2;
+                                if (m32 != 0u && m32 != 0xFFFFFFFFu && (((m32 & (m32 + 1u)) == 0u) || ((m32 & (m32 - 1u)) == 0u))) {
+                                    o.op = (op == IR_AND_RR32) ? IR_AND_RI32 : ((op == IR_OR_RR32) ? IR_OR_RI32 : IR_XOR_RI32);
+                                    o.r2 = 0u; o.imm = (uint64_t)m32;
+                                    op = o.op; r2 = 0u;
+                                }
+                            } else if (op == IR_AND_RR64 || op == IR_OR_RR64 || op == IR_XOR_RR64) {
+                                if ((uint64_t)(int64_t)(int32_t)v2 == v2 && v2 != 0ULL && v2 != ~0ULL &&
+                                    (((v2 & (v2 + 1ULL)) == 0ULL) || ((v2 & (v2 - 1ULL)) == 0ULL))) {
+                                    o.op = (op == IR_AND_RR64) ? IR_AND_RI64 : ((op == IR_OR_RR64) ? IR_OR_RI64 : IR_XOR_RI64);
+                                    o.r2 = 0u; o.imm = v2;
+                                    op = o.op; r2 = 0u;
+                                }
+                            }
                         }
                     }
                 }
@@ -5719,7 +5746,31 @@ __global__ void k_arch_d_cleanup_ir(
         }
 
         // 1) Hardware shift-count mask elision (& 63 for 64-bit shifts, & 31 for 32-bit shifts)
+        // Wave 20: Scans backward across independent ops and `MOV_RR sh_reg, src` relays.
         bool shift_elided = false;
+        auto find_const_before = [&](int from, uint8_t reg, uint64_t& out_c) -> bool {
+            int lim = (from > 27) ? (from - 24) : 3;
+            for (int k = from; k >= lim; k--) {
+                uint8_t kop = ops[k].op;
+                if (kop == IR_NOP) continue;
+                if (is_barrier_or_cf(kop)) return false;
+                if ((kop == IR_MOV_RI32 || kop == IR_MOV_RI64) && (ops[k].r1 & 15u) == reg) {
+                    out_c = ops[k].imm;
+                    return true;
+                }
+                if (kop == IR_MOV_RR32 || kop == IR_MOV_RR64) {
+                    if ((ops[k].r1 & 15u) == reg) {
+                        reg = ops[k].r2 & 15u;
+                        if ((ops[k].flags & 1u) != 0u) return false;
+                        continue;
+                    }
+                } else if (op_written_gprs(ops[k]) & (1u << reg)) {
+                    return false;
+                }
+                if ((ops[k].flags & 1u) != 0u) return false;
+            }
+            return false;
+        };
         for (uint32_t j = 4u; j < n; j++) {
             uint8_t jop = ops[j].op;
             bool is64_sh = (jop == IR_SHL_CL64 || jop == IR_SHR_CL64 || jop == IR_SAR_CL64);
@@ -5731,54 +5782,55 @@ __global__ void k_arch_d_cleanup_ir(
             while (aft < n && ops[aft].op == IR_NOP) aft++;
             if (aft < n && (ops[aft].op == IR_JCC || ops[aft].op == IR_SETCC)) continue;
             uint64_t mask = is64_sh ? 63ULL : 31ULL;
-            int pi = -1;
-            for (int k = (int)j - 1; k >= 3; k--) {
-                if (ops[k].op == IR_NOP) continue;
-                pi = k;
-                break;
-            }
-            if (pi < 3 || (ops[pi].flags & 0x31u) != 0u) continue;
-            uint8_t pop = ops[pi].op;
-            if ((pop == IR_AND_RI32 || pop == IR_AND_RI64) && (ops[pi].r1 & 15u) == RCX &&
-                (ops[pi].imm & mask) == mask) {
-                ops[pi].op = IR_NOP;
-                shift_elided = true;
-            } else if ((pop == IR_AND_RR32 || pop == IR_AND_RR64) && (ops[pi].r1 & 15u) == RCX) {
-                uint8_t r2 = ops[pi].r2 & 15u;
-                auto find_const_before = [&](int from, uint8_t reg, uint64_t& out_c) -> bool {
-                    int lim = (from > 15) ? (from - 12) : 3;
-                    for (int k = from; k >= lim; k--) {
-                        uint8_t kop = ops[k].op;
-                        if (kop == IR_NOP) continue;
-                        if (is_barrier_or_cf(kop)) return false;
-                        if ((kop == IR_MOV_RI32 || kop == IR_MOV_RI64) && (ops[k].r1 & 15u) == reg) {
-                            out_c = ops[k].imm;
-                            return true;
-                        }
-                        if (kop == IR_MOV_RR32 || kop == IR_MOV_RR64) {
-                            if ((ops[k].r1 & 15u) == reg) {
-                                reg = ops[k].r2 & 15u;
-                                if ((ops[k].flags & 1u) != 0u) return false;
-                                continue;
-                            }
-                        } else if (op_written_gprs(ops[k]) & (1u << reg)) {
-                            return false;
-                        }
-                        if ((ops[k].flags & 1u) != 0u) return false;
+            uint8_t sh_reg = RCX;
+            int scanned = 0;
+            for (int k = (int)j - 1; k >= 3 && scanned < 8; k--) {
+                uint8_t pop = ops[k].op;
+                if (pop == IR_NOP) continue;
+                scanned++;
+                if (is_barrier_or_cf(pop)) break;
+                if ((ops[k].flags & 0x30u) != 0u) break;
+                if ((pop == IR_AND_RI32 || pop == IR_AND_RI64) && (ops[k].r1 & 15u) == sh_reg &&
+                    (ops[k].imm & mask) == mask) {
+                    // Only elide if flags from AND are not read by next op
+                    uint32_t nxt = (uint32_t)k + 1u;
+                    while (nxt < n && ops[nxt].op == IR_NOP) nxt++;
+                    if (nxt < n && ops[nxt].op != IR_JCC && ops[nxt].op != IR_SETCC) {
+                        ops[k].op = IR_NOP;
+                        shift_elided = true;
                     }
-                    return false;
-                };
-                uint64_t cval = 0ULL;
-                if (find_const_before(pi - 1, r2, cval) && (cval & mask) == mask) {
-                    ops[pi].op = IR_NOP;
-                    shift_elided = true;
-                } else if (r2 != RCX && find_const_before(pi - 1, RCX, cval) && (cval & mask) == mask) {
-                    ops[pi].op = (pop == IR_AND_RR64) ? IR_MOV_RR64 : IR_MOV_RR32;
-                    ops[pi].r1 = RCX;
-                    ops[pi].r2 = r2;
-                    ops[pi].imm = 0ULL;
-                    shift_elided = true;
+                    break;
                 }
+                if ((pop == IR_AND_RR32 || pop == IR_AND_RR64) && (ops[k].r1 & 15u) == sh_reg) {
+                    uint32_t nxt = (uint32_t)k + 1u;
+                    while (nxt < n && ops[nxt].op == IR_NOP) nxt++;
+                    if (nxt < n && ops[nxt].op != IR_JCC && ops[nxt].op != IR_SETCC) {
+                        uint8_t r2 = ops[k].r2 & 15u;
+                        uint64_t cval = 0ULL;
+                        if (find_const_before(k - 1, r2, cval) && (cval & mask) == mask) {
+                            ops[k].op = IR_NOP;
+                            shift_elided = true;
+                        } else if (r2 != sh_reg && find_const_before(k - 1, sh_reg, cval) && (cval & mask) == mask) {
+                            ops[k].op = (pop == IR_AND_RR64) ? IR_MOV_RR64 : IR_MOV_RR32;
+                            ops[k].r1 = sh_reg;
+                            ops[k].r2 = r2;
+                            ops[k].imm = 0ULL;
+                            shift_elided = true;
+                        }
+                    }
+                    break;
+                }
+                if ((pop == IR_MOV_RR64 || pop == IR_MOV_RR32) && (ops[k].r1 & 15u) == sh_reg) {
+                    uint8_t nsrc = ops[k].r2 & 15u;
+                    if (nsrc != RSP && nsrc != RBP && nsrc != sh_reg && is_src_dead_after((uint32_t)k + 1u, nsrc)) {
+                        sh_reg = nsrc;
+                        if ((ops[k].flags & 1u) != 0u) break;
+                        continue;
+                    }
+                    break;
+                }
+                if (op_touched_gprs(ops[k]) & (1u << sh_reg)) break;
+                if ((ops[k].flags & 1u) != 0u) break;
             }
         }
         if (shift_elided) run_local_dce();
