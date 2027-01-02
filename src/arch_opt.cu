@@ -3260,8 +3260,6 @@ __global__ void k_arch_d_cleanup_ir(
             const IrOp& o = ops[i];
             if (o.op == IR_NOP) continue;
             if ((o.op == IR_MOV_RR64 && (o.r2 & 15u) == RBP) ||
-                (o.op == IR_VLD128 && (o.r2 & 15u) == RBP) ||
-                (o.op == IR_VST128 && (o.r1 & 15u) == RBP) ||
                 o.op == IR_INLINE_ASM || o.op == IR_RAW_BYTES) {
                 all_rbp_esc = true; break;
             }
@@ -4281,11 +4279,28 @@ __global__ void k_arch_d_cleanup_ir(
             }
             if (op == IR_VST128) {
                 if (copy_of[r1] != 0xFFu) { o.r1 = copy_of[r1]; r1 = o.r1 & 15u; }
-                if (func_has_rbp_lea || r1 == RBP) nstk = 0;
-                if (r1 != RBP || func_has_rbp_lea) nmem = 0;
                 int32_t d128 = (int32_t)(int64_t)o.imm;
                 bool is_rbp128 = (r1 == RBP);
                 if (!is_rbp128 && lea_base[r1] == RBP) { is_rbp128 = true; d128 += lea_disp[r1]; }
+                if (is_rbp128) {
+                    // Exact 16-byte overlap invalidation for direct [RBP, d128..d128+16) store
+                    for (int s = 0; s < nstk; s++) {
+                        if (stk_sz[s] == 0u) continue;
+                        int32_t a0 = stk_disp[s], a1 = a0 + (int32_t)stk_sz[s];
+                        if (a0 < d128 + 16 && d128 < a1) stk_sz[s] = 0u;
+                    }
+                    if (is_stk_escaped(d128, 16u)) nmem = 0;
+                } else {
+                    if (all_rbp_esc) {
+                        nstk = 0;
+                    } else if (n_esc > 0) {
+                        for (int s = 0; s < nstk; s++) {
+                            if (stk_sz[s] != 0u && is_stk_escaped(stk_disp[s], stk_sz[s]))
+                                stk_sz[s] = 0u;
+                        }
+                    }
+                    nmem = 0;
+                }
                 if (is_rbp128 && d128 < 0) {
                     v128_valid = true;
                     v128_xreg  = o.r2;

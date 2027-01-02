@@ -533,6 +533,11 @@ struct Arm64Asm {
     __device__ __forceinline__ void str32(uint8_t rt, uint8_t rn, int32_t disp)   { emit_mem_op(0xB9000000u, 0xB8000000u, 2, rt, rn, disp); }
     __device__ __forceinline__ void strh(uint8_t rt, uint8_t rn, int32_t disp)    { emit_mem_op(0x79000000u, 0x78000000u, 1, rt, rn, disp); }
     __device__ __forceinline__ void strb(uint8_t rt, uint8_t rn, int32_t disp)    { emit_mem_op(0x39000000u, 0x38000000u, 0, rt, rn, disp); }
+    // Wave 28: Post-indexed stores `str* rt, [rn], #simm9` (-256 <= simm9 <= 255, requires rt != rn)
+    __device__ __forceinline__ void str64_post(uint8_t rt, uint8_t rn, int32_t simm9) { emit_mem_post(0xF8000000u, rt, rn, simm9); }
+    __device__ __forceinline__ void str32_post(uint8_t rt, uint8_t rn, int32_t simm9) { emit_mem_post(0xB8000000u, rt, rn, simm9); }
+    __device__ __forceinline__ void strh_post(uint8_t rt, uint8_t rn, int32_t simm9)  { emit_mem_post(0x78000000u, rt, rn, simm9); }
+    __device__ __forceinline__ void strb_post(uint8_t rt, uint8_t rn, int32_t simm9)  { emit_mem_post(0x38000000u, rt, rn, simm9); }
 
     // ---- PC-Relative & GOT Addressing ----
     __device__ __forceinline__ void adrp_add_reloc(uint8_t rd, uint32_t tid, int32_t addend, uint8_t tkind) {
