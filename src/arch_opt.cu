@@ -5557,6 +5557,61 @@ __global__ void k_arch_d_cleanup_ir(
         }
     }
 
+    // Pass D3: Jump-to-jump threading + JCC/JMP branch inversion + fallthrough JMP elimination.
+    // Eliminates redundant unconditional branches (`jcc L_next; jmp L_tgt -> jcc !cc, L_tgt`
+    // and `jmp L_next -> nop`), cutting dynamic branch count and branch-predictor pressure.
+    {
+        auto next_non_nop = [&](uint32_t idx) -> uint32_t {
+            while (idx < n && ops[idx].op == IR_NOP) idx++;
+            return idx;
+        };
+        // 1) Thread IR_JMP / IR_JCC through unconditional IR_JMP chains (up to 4 hops)
+        for (uint32_t i = 3u; i < n; i++) {
+            uint8_t op = ops[i].op;
+            if ((op != IR_JMP && op != IR_JCC) || ops[i].imm >= n) continue;
+            uint32_t cur = next_non_nop((uint32_t)ops[i].imm);
+            for (int hop = 0; hop < 4 && cur < n && ops[cur].op == IR_JMP && ops[cur].imm < n; hop++) {
+                uint32_t nxt = next_non_nop((uint32_t)ops[cur].imm);
+                if (nxt == cur) break;
+                cur = nxt;
+            }
+            if (cur < n) ops[i].imm = cur;
+        }
+        // 2) Refresh exact branch-target flags before mutating fallthrough/inverted jumps
+        for (uint32_t i = 0u; i < n; i++) ops[i].flags &= ~1u;
+        for (uint32_t i = 0u; i < n; i++) {
+            if (is_branch_target_op(ops[i].op) && ops[i].imm < n) {
+                ops[(uint32_t)ops[i].imm].flags |= 1u;
+            }
+        }
+        // 3) Invert `JCC cc, L_next; JMP L_tgt` -> `JCC (cc^1), L_tgt` and drop fallthrough `JMP L_next`
+        for (uint32_t i = 3u; i < n; i++) {
+            uint8_t op = ops[i].op;
+            if (op == IR_JMP && ops[i].imm < n) {
+                uint32_t eff_t = next_non_nop((uint32_t)ops[i].imm);
+                uint32_t nxt = next_non_nop(i + 1u);
+                if (eff_t == nxt) {
+                    ops[i].op = IR_NOP;
+                }
+            } else if (op == IR_JCC && ops[i].imm < n && ops[i].r1 <= 0xFu) {
+                uint32_t eff_t = next_non_nop((uint32_t)ops[i].imm);
+                uint32_t j = next_non_nop(i + 1u);
+                if (eff_t == j) {
+                    // Conditional jump to immediate next instruction is a pure no-op
+                    ops[i].op = IR_NOP;
+                } else if (j < n && ops[j].op == IR_JMP && ops[j].imm < n &&
+                           (ops[j].flags & 1u) == 0u) {
+                    uint32_t after_j = next_non_nop(j + 1u);
+                    if (eff_t == after_j) {
+                        ops[i].r1 = (uint8_t)(ops[i].r1 ^ 1u);
+                        ops[i].imm = ops[j].imm;
+                        ops[j].op = IR_NOP;
+                    }
+                }
+            }
+        }
+    }
+
     // Pass E: Prune unused callee-saved regs from fm.used_callee_mask + compact IR_NOPs in-place
     uint16_t used_gprs = 0u;
     uint32_t nop_cnt = 0u;
