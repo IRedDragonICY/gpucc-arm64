@@ -71,8 +71,9 @@ struct A64ExtScratch {
     uint32_t ht_last[256];     // max IR op index accessing slot
     int32_t  lea_disp[128];
     int32_t  lea_span[128];
-    uint32_t loop_bits[64];    // 64*32 = 2048 buckets * 32 ops = 65536 ops
-    uint32_t call_bits[64];    // buckets containing a CALL or enclosed by a backward-branch loop with a CALL
+    uint32_t loop_bits[64];      // 64*32 = 2048 buckets * 32 ops = 65536 ops
+    uint32_t call_bits[64];      // buckets containing a raw CALL (IR_CALL_SYM / IR_CALL_R64)
+    uint32_t loop_call_bits[64]; // buckets enclosed by a backward-branch loop containing a CALL
     uint32_t n_leas;
     uint32_t lea_ovf;
 };
@@ -2103,6 +2104,38 @@ __device__ __noinline__ uint32_t try_emit_ext_fuse_arm64(
                                     a64_emit_alu3(o1, ext->a64_reg[ei2], xe, xm, a);
                                     return 3u;
                                 }
+                            } else if (!alu64 && o2.op == IR_MOV_MR32 && k2 == 11u) {
+                                uint8_t xm = 0u;
+                                if (alu_r2) xm = ((o1.r2 & 15u) == tmp) ? xe : x64_to_a64_reg(o1.r2);
+                                else if (alu_cl) xm = (RCX == tmp) ? xe : x64_to_a64_reg(RCX);
+                                if ((!alu_r2 && !alu_cl) || xm != A64_SP) {
+                                    a64_emit_alu3(o1, A64_IP0, xe, xm, a);
+                                    a.bfi64_low32(ext->a64_reg[ei2], A64_IP0);
+                                    return 3u;
+                                }
+                            }
+                        }
+                    } else if (is32_val &&
+                               ((o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64) ||
+                                (o1.op == IR_LEA && (o1.r2 & 15u) == tmp)) &&
+                               (o1.r1 & 15u) == tmp && o2.op == IR_MOV_MR32 &&
+                               (o2.r1 & 15u) == RBP && (o2.r2 & 15u) == tmp && (int32_t)(int64_t)o2.imm < 0 &&
+                               !next_reads_flags(i + 3u) &&
+                               a64_reg_dead_next(i + 3u, n, ops, tmp)) {
+                        int32_t imm = (int32_t)(int64_t)o1.imm;
+                        if (imm != (-2147483647 - 1)) {
+                            if (o1.op == IR_SUB_RI64) imm = -imm;
+                            int ei2 = ext->find((int32_t)(int64_t)o2.imm);
+                            if (ei2 >= 0) {
+                                uint8_t k2 = ext->kind[ei2];
+                                if (k2 == 3u || k2 == 4u || k2 == 12u) {
+                                    a.add_any_imm(false, ext->a64_reg[ei2], xe, imm);
+                                    return 3u;
+                                } else if (k2 == 11u) {
+                                    a.add_any_imm(false, A64_IP0, xe, imm);
+                                    a.bfi64_low32(ext->a64_reg[ei2], A64_IP0);
+                                    return 3u;
+                                }
                             }
                         }
                     }
@@ -2482,7 +2515,7 @@ __device__ __noinline__ void arm64_find_ext_regs(
         ws.ht_disp[s] = 0; ws.ht_state[s] = 0u; ws.ht_lea_span[s] = 0;
         ws.ht_first[s] = 0xFFFFFFFFu; ws.ht_last[s] = 0u;
     }
-    for (uint32_t s = lane; s < 64u; s += 32u) { ws.loop_bits[s] = 0u; ws.call_bits[s] = 0u; }
+    for (uint32_t s = lane; s < 64u; s += 32u) { ws.loop_bits[s] = 0u; ws.call_bits[s] = 0u; ws.loop_call_bits[s] = 0u; }
     if (lane == 0u) { ws.n_leas = 0u; ws.lea_ovf = 0u; }
     __syncwarp();
 
@@ -2515,21 +2548,51 @@ __device__ __noinline__ void arm64_find_ext_regs(
     if (has_call && fm.used_callee_mask == 0u) return;
     __syncwarp();
 
-    // Propagate call_bits across backward-branch loops (2 passes for nested loops)
+    // Exact raw-call range check: O(1) bitset on interior 32-op buckets + exact ops[] scan on boundary buckets
+    auto range_has_raw_call = [&](uint32_t lo, uint32_t hi) -> bool {
+        if (lo > hi || !has_call) return false;
+        uint32_t b0 = lo >> 5, b1 = hi >> 5;
+        if (b1 >= 2048u) b1 = 2047u;
+        for (uint32_t b = b0 + 1u; b < b1; b++) {
+            if (ws.call_bits[b >> 5] & (1u << (b & 31u))) return true;
+        }
+        if (b0 < 2048u && (ws.call_bits[b0 >> 5] & (1u << (b0 & 31u)))) {
+            uint32_t e0 = (b0 << 5) + 31u;
+            if (e0 > hi) e0 = hi;
+            if (e0 >= n) e0 = n - 1u;
+            for (uint32_t k = lo; k <= e0; k++) {
+                if (ops[k].op == IR_CALL_SYM || ops[k].op == IR_CALL_R64) return true;
+            }
+        }
+        if (b1 > b0 && b1 < 2048u && (ws.call_bits[b1 >> 5] & (1u << (b1 & 31u)))) {
+            uint32_t s1 = b1 << 5;
+            if (s1 < lo) s1 = lo;
+            uint32_t e1 = hi < n ? hi : (n - 1u);
+            for (uint32_t k = s1; k <= e1; k++) {
+                if (ops[k].op == IR_CALL_SYM || ops[k].op == IR_CALL_R64) return true;
+            }
+        }
+        return false;
+    };
+
+    // Propagate loop_call_bits across backward-branch loops that actually enclose a call (2 passes for nested loops)
     if (has_call && !has_sw_jt) {
         for (int cpass = 0; cpass < 2; cpass++) {
             for (uint32_t i = lane; i < n; i += 32u) {
                 const IrOp& o = ops[i];
                 if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm < (uint64_t)i) {
-                    uint32_t b0 = ((uint32_t)o.imm) >> 5;
+                    uint32_t lo = (uint32_t)o.imm;
+                    uint32_t b0 = lo >> 5;
                     uint32_t b1 = i >> 5;
                     if (b1 >= 2048u) b1 = 2047u;
-                    bool loop_has_call = false;
-                    for (uint32_t b = b0; b <= b1; b++) {
-                        if (ws.call_bits[b >> 5] & (1u << (b & 31u))) { loop_has_call = true; break; }
+                    bool loop_has_call = (cpass == 0) ? range_has_raw_call(lo, i) : false;
+                    if (!loop_has_call && cpass > 0) {
+                        for (uint32_t b = b0; b <= b1; b++) {
+                            if (ws.loop_call_bits[b >> 5] & (1u << (b & 31u))) { loop_has_call = true; break; }
+                        }
                     }
                     if (loop_has_call) {
-                        for (uint32_t b = b0; b <= b1; b++) atomicOr(&ws.call_bits[b >> 5], 1u << (b & 31u));
+                        for (uint32_t b = b0; b <= b1; b++) atomicOr(&ws.loop_call_bits[b >> 5], 1u << (b & 31u));
                     }
                 }
             }
@@ -2670,12 +2733,12 @@ __device__ __noinline__ void arm64_find_ext_regs(
     }
     __syncwarp();
 
-    // 4. Wave 16: In non-leaf functions, allocate zero-spill call-free locals to x12..x15 FIRST
-    // so call-free locals never waste callee-saved x24..x28 (avoiding prologue/epilogue stp/ldp
-    // and freeing x24..x28 for up to 4 more cross-call locals!).
+    // 4. Wave 16/19: In non-leaf functions, allocate zero-spill call-free locals to x12..x15 (+ x6, x7 when !has_arg67) FIRST
+    // using exact boundary-bucket call range checking so locals dying before a call never spill callee-saved x24..x28!
     if (has_call && !has_sw_jt) {
-        static const uint8_t NONLEAF_CF[4] = {12, 13, 14, 15};
-        for (int r = 0; r < 4 && out.n < 12; r++) {
+        static const uint8_t NONLEAF_CF[6] = {12, 13, 14, 15, 6, 7};
+        int max_cf = has_arg67 ? 4 : 6;
+        for (int r = 0; r < max_cf && out.n < 12; r++) {
             uint32_t best_u = 1u;
             int32_t  best_s = -1;
             for (uint32_t s = lane; s < 256u; s += 32u) {
@@ -2685,12 +2748,12 @@ __device__ __noinline__ void arm64_find_ext_regs(
                     uint32_t u = st & 0x00FFFFFFu;
                     if ((k == 1u || k == 2u || k == 3u || k == 5u || k == 6u || k == 8u || k == 9u || k == 11u || k == 12u || k == 13u || k == 14u) && u > best_u) {
                         uint32_t fi = ws.ht_first[s], li = ws.ht_last[s];
-                        if (fi <= li) {
+                        if (fi <= li && !range_has_raw_call(fi, li)) {
                             uint32_t b0 = fi >> 5, b1 = li >> 5;
                             if (b1 >= 2048u) b1 = 2047u;
                             bool cf_ok = true;
                             for (uint32_t b = b0; b <= b1; b++) {
-                                if (ws.call_bits[b >> 5] & (1u << (b & 31u))) { cf_ok = false; break; }
+                                if (ws.loop_call_bits[b >> 5] & (1u << (b & 31u))) { cf_ok = false; break; }
                             }
                             if (cf_ok) {
                                 best_u = u;
@@ -2726,7 +2789,8 @@ __device__ __noinline__ void arm64_find_ext_regs(
     const uint8_t* avail = has_call ? NONLEAF_AVAIL : (has_arg67 ? LEAF_AVAIL10 : LEAF_AVAIL12);
 
     for (int r = 0; r < max_ext && out.n < 12; r++) {
-        uint32_t best_u = 1u; // require >= 2 weighted uses
+        // Callee-saved x24..x28 cost prologue/epilogue stp/ldp on every call: require >= 4 weighted uses!
+        uint32_t best_u = (avail[r] >= 24u && avail[r] <= 28u) ? 3u : 1u;
         int32_t  best_s = -1;
         for (uint32_t s = lane; s < 256u; s += 32u) {
             if (ws.ht_disp[s] < 0) {
