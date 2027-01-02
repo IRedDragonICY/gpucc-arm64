@@ -6290,7 +6290,7 @@ __global__ void k_arch_d_cleanup_ir(
         }
     }
 
-    if (nop_cnt > 0u && d_o2n != nullptr && n <= 32768u) {
+    if (nop_cnt > 0u && d_o2n != nullptr && n <= 65536u) {
         uint32_t* map_idx = d_o2n + fm.ir_off;
         uint32_t w = 0u;
         for (uint32_t i = 0u; i < n; i++) {
