@@ -5343,7 +5343,7 @@ __global__ void k_arch_d_cleanup_ir(
     // Pass L (Wave 12B): Store-Free Single-Entry Inner-Loop LICM (in-place, zero array growth).
     // Hoists loop-invariant header prefixes (including 1ULL << k shift idioms) and fault-safe
     // invariant loads into dead caller-saved GPRs in store-free, call-free inner loops.
-    if (n <= 4096u) {
+    if (n <= 16384u) {
         bool can_licm = true;
         uint16_t l_bb_start[513];
         uint32_t l_nbb = 0u;
@@ -5490,7 +5490,7 @@ __global__ void k_arch_d_cleanup_ir(
             for (uint32_t B = 5u; B < n; B++) {
                 if (ops[B].op != IR_JMP) continue;
                 uint32_t H = (uint32_t)ops[B].imm;
-                if (H < 4u || H >= B || (B - H) > 128u) continue;
+                if (H < 4u || H >= B || (B - H) > 256u) continue;
                 int hb = l_find_bb(H);
                 if (hb < 0) continue;
                 if (ops[H].op == IR_JCC || ops[H].op == IR_SETCC) continue;

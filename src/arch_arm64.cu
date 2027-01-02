@@ -2978,83 +2978,93 @@ __device__ __noinline__ uint32_t try_emit_3addr_arm64(
 __device__ __noinline__ uint32_t try_emit_ccmp_arm64(
     uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a)
 {
-    // Wave 46: Fuse short-circuit OR/AND branch chains with shared target T:
-    //   JCC cc1, T; CMP/TEST <op>; JCC cc2, T
-    // -> CCMP/CCMN <op>, #nzcv_true(cc2), (cc1 ^ 1); B.cc2 T
+    // Wave 46/47: Fuse 2+ short-circuit OR/AND branch chains with shared target T:
+    //   JCC cc1, T; (CMP/TEST op_k; JCC cc_{k+1}, T)+
+    // -> (CCMP/CCMN op_k, #nzcv_true(cc_{k+1}), (cc_k ^ 1))+; B.cc_last T
+    auto nzcv_true = [](uint8_t c) -> uint8_t {
+        switch (c) {
+            case 0:  return 0x4u; // EQ: Z=1
+            case 1:  return 0x0u; // NE: Z=0
+            case 2:  return 0x2u; // CS/HS: C=1
+            case 3:  return 0x0u; // CC/LO: C=0
+            case 4:  return 0x8u; // MI: N=1
+            case 5:  return 0x0u; // PL: N=0
+            case 8:  return 0x2u; // HI: C=1, Z=0
+            case 9:  return 0x4u; // LS: Z=1
+            case 10: return 0x0u; // GE: N==V
+            case 11: return 0x8u; // LT: N!=V
+            case 12: return 0x0u; // GT: Z=0, N==V
+            case 13: return 0x4u; // LE: Z=1
+            default: return 0xFFu;
+        }
+    };
+    auto can_ccmp = [](const IrOp& o1, uint8_t c2) -> bool {
+        uint8_t op1 = o1.op;
+        if (op1 == IR_CMP_RR64 || op1 == IR_CMP_RR32) {
+            return x64_to_a64_reg(o1.r1) != A64_SP && x64_to_a64_reg(o1.r2) != A64_SP;
+        }
+        if (op1 == IR_CMP_RI64 || op1 == IR_CMP_RI32) {
+            if (x64_to_a64_reg(o1.r1) == A64_SP) return false;
+            int32_t simm = (int32_t)(int64_t)o1.imm;
+            return simm >= -31 && simm <= 31;
+        }
+        if ((op1 == IR_TEST_RR64 || op1 == IR_TEST_RR32) && (o1.r1 & 15u) == (o1.r2 & 15u)) {
+            if (c2 == 2u || c2 == 3u || c2 == 8u || c2 == 9u) return false;
+            return x64_to_a64_reg(o1.r1) != A64_SP;
+        }
+        return false;
+    };
     if (i + 2u >= c_e) return 0u;
     const IrOp& o0 = ops[i];
-    const IrOp& o1 = ops[i + 1u];
-    const IrOp& o2 = ops[i + 2u];
-    if (o0.op != IR_JCC || o2.op != IR_JCC) return 0u;
-    if ((o0.flags & 0x30u) != 0u || (o1.flags & 0x31u) != 0u || (o2.flags & 0x31u) != 0u) return 0u;
-    if (o0.imm != o2.imm) return 0u;
-    uint32_t tgt = (uint32_t)o2.imm;
+    if (o0.op != IR_JCC || (o0.flags & 0x30u) != 0u) return 0u;
+    uint32_t tgt = (uint32_t)o0.imm;
     if (tgt >= n) return 0u;
-    uint32_t after = i + 3u;
+    uint8_t c_prev = x64_cc_to_a64(o0.r1);
+    if (nzcv_true(c_prev) == 0xFFu) return 0u;
+
+    uint32_t links = 0u;
+    uint8_t c_last = c_prev;
+    while (links < 8u && i + 2u + links * 2u < c_e) {
+        const IrOp& oc = ops[i + 1u + links * 2u];
+        const IrOp& oj = ops[i + 2u + links * 2u];
+        if (oj.op != IR_JCC || (oc.flags & 0x31u) != 0u || (oj.flags & 0x31u) != 0u) break;
+        if ((uint32_t)oj.imm != tgt) break;
+        uint8_t c_next = x64_cc_to_a64(oj.r1);
+        if (nzcv_true(c_next) == 0xFFu || !can_ccmp(oc, c_next)) break;
+        links++;
+        c_last = c_next;
+    }
+    if (links == 0u) return 0u;
+
+    uint32_t consumed = 1u + links * 2u;
+    uint32_t after = i + consumed;
     while (after < n && ops[after].op == IR_NOP) after++;
     if (after < n && (ops[after].op == IR_JCC || ops[after].op == IR_SETCC)) return 0u;
-    // Be conservative: ensure target doesn't immediately read flags
     uint32_t t_after = tgt;
     while (t_after < n && ops[t_after].op == IR_NOP) t_after++;
     if (t_after < n && (ops[t_after].op == IR_JCC || ops[t_after].op == IR_SETCC)) return 0u;
 
-    uint8_t c1 = x64_cc_to_a64(o0.r1);
-    uint8_t c2 = x64_cc_to_a64(o2.r1);
-    if (c1 > 13u || c2 > 13u || c1 == 6u || c1 == 7u || c2 == 6u || c2 == 7u) return 0u;
-
-    // Guaranteed NZCV (N=3, Z=2, C=1, V=0) that makes condition c2 evaluate TRUE
-    uint8_t nzcv = 0xFFu;
-    switch (c2) {
-        case 0:  nzcv = 0x4u; break; // EQ: Z=1
-        case 1:  nzcv = 0x0u; break; // NE: Z=0
-        case 2:  nzcv = 0x2u; break; // CS/HS: C=1
-        case 3:  nzcv = 0x0u; break; // CC/LO: C=0
-        case 4:  nzcv = 0x8u; break; // MI: N=1
-        case 5:  nzcv = 0x0u; break; // PL: N=0
-        case 8:  nzcv = 0x2u; break; // HI: C=1, Z=0
-        case 9:  nzcv = 0x4u; break; // LS: Z=1
-        case 10: nzcv = 0x0u; break; // GE: N==V
-        case 11: nzcv = 0x8u; break; // LT: N!=V
-        case 12: nzcv = 0x0u; break; // GT: Z=0, N==V
-        case 13: nzcv = 0x4u; break; // LE: Z=1
-        default: return 0u;
-    }
-    uint8_t inv_c1 = c1 ^ 1u;
-    uint8_t op1 = o1.op;
-    if (op1 == IR_CMP_RR64 || op1 == IR_CMP_RR32) {
-        uint8_t rn = x64_to_a64_reg(o1.r1);
-        uint8_t rm = x64_to_a64_reg(o1.r2);
-        if (rn == A64_SP || rm == A64_SP) return 0u;
-        a.ccmp_rr(op1 == IR_CMP_RR64, rn, rm, nzcv, inv_c1);
-        a.b_cond(c2, 0);
-        return 3u;
-    }
-    if (op1 == IR_CMP_RI64 || op1 == IR_CMP_RI32) {
-        uint8_t rn = x64_to_a64_reg(o1.r1);
-        if (rn == A64_SP) return 0u;
-        int32_t simm = (int32_t)(int64_t)o1.imm;
-        if (simm >= 0 && simm <= 31) {
-            a.ccmp_imm(op1 == IR_CMP_RI64, rn, (uint8_t)simm, nzcv, inv_c1);
-            a.b_cond(c2, 0);
-            return 3u;
+    c_prev = x64_cc_to_a64(o0.r1);
+    for (uint32_t k = 0u; k < links; k++) {
+        const IrOp& oc = ops[i + 1u + k * 2u];
+        const IrOp& oj = ops[i + 2u + k * 2u];
+        uint8_t c_next = x64_cc_to_a64(oj.r1);
+        uint8_t nzcv = nzcv_true(c_next);
+        uint8_t inv_c = c_prev ^ 1u;
+        uint8_t op1 = oc.op;
+        if (op1 == IR_CMP_RR64 || op1 == IR_CMP_RR32) {
+            a.ccmp_rr(op1 == IR_CMP_RR64, x64_to_a64_reg(oc.r1), x64_to_a64_reg(oc.r2), nzcv, inv_c);
+        } else if (op1 == IR_CMP_RI64 || op1 == IR_CMP_RI32) {
+            int32_t simm = (int32_t)(int64_t)oc.imm;
+            if (simm >= 0) a.ccmp_imm(op1 == IR_CMP_RI64, x64_to_a64_reg(oc.r1), (uint8_t)simm, nzcv, inv_c);
+            else           a.ccmn_imm(op1 == IR_CMP_RI64, x64_to_a64_reg(oc.r1), (uint8_t)(-simm), nzcv, inv_c);
+        } else {
+            a.ccmp_imm(op1 == IR_TEST_RR64, x64_to_a64_reg(oc.r1), 0u, nzcv, inv_c);
         }
-        if (simm < 0 && simm >= -31) {
-            a.ccmn_imm(op1 == IR_CMP_RI64, rn, (uint8_t)(-simm), nzcv, inv_c1);
-            a.b_cond(c2, 0);
-            return 3u;
-        }
-        return 0u;
+        c_prev = c_next;
     }
-    if ((op1 == IR_TEST_RR64 || op1 == IR_TEST_RR32) && (o1.r1 & 15u) == (o1.r2 & 15u)) {
-        // cmp rn, #0 produces identical N, Z, V flags as test rn, rn (differs only in C flag)
-        if (c2 == 2u || c2 == 3u || c2 == 8u || c2 == 9u) return 0u;
-        uint8_t rn = x64_to_a64_reg(o1.r1);
-        if (rn == A64_SP) return 0u;
-        a.ccmp_imm(op1 == IR_TEST_RR64, rn, 0u, nzcv, inv_c1);
-        a.b_cond(c2, 0);
-        return 3u;
-    }
-    return 0u;
+    a.b_cond(c_last, 0);
+    return consumed;
 }
 
 __device__ __forceinline__ bool try_emit_cbz_arm64(
@@ -6221,8 +6231,10 @@ __device__ inline void lower_arm64_warp(
         if (c_ccmp > 0u) {
             last_stk.clear();
             ir_pos[i] = start_pos | 0x80000000u;
-            ir_pos[i + 1u] = start_pos;
-            ir_pos[i + 2u] = a.pos - 4u;
+            for (uint32_t k = 1u; k + 1u < c_ccmp; k++) {
+                ir_pos[i + k] = (start_pos + ((k - 1u) >> 1) * 4u) | ((k & 1u) ? 0u : 0x80000000u);
+            }
+            ir_pos[i + c_ccmp - 1u] = a.pos - 4u;
             i += c_ccmp - 1u;
             continue;
         }
