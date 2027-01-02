@@ -357,6 +357,24 @@ struct Arm64Asm {
     __device__ __forceinline__ void subs_imm(bool sf, uint8_t rd, uint8_t rn, uint32_t imm12, bool shift12 = false) {
         emit32((sf ? 0xF1000000u : 0x71000000u) | (shift12 ? (1u << 22) : 0u) | ((imm12 & 0xFFFu) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }
+    // Wave 46: Conditional Compare (register & 5-bit unsigned immediate)
+    __device__ __forceinline__ void ccmp_rr(bool sf, uint8_t rn, uint8_t rm, uint8_t nzcv, uint8_t cond) {
+        emit32((sf ? 0xFA400000u : 0x7A400000u) | ((uint32_t)(rm & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (nzcv & 15u));
+    }
+    __device__ __forceinline__ void ccmp_imm(bool sf, uint8_t rn, uint8_t imm5, uint8_t nzcv, uint8_t cond) {
+        emit32((sf ? 0xFA400800u : 0x7A400800u) | ((uint32_t)(imm5 & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (nzcv & 15u));
+    }
+    __device__ __forceinline__ void ccmn_rr(bool sf, uint8_t rn, uint8_t rm, uint8_t nzcv, uint8_t cond) {
+        emit32((sf ? 0xBA400000u : 0x3A400000u) | ((uint32_t)(rm & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (nzcv & 15u));
+    }
+    __device__ __forceinline__ void ccmn_imm(bool sf, uint8_t rn, uint8_t imm5, uint8_t nzcv, uint8_t cond) {
+        emit32((sf ? 0xBA400800u : 0x3A400800u) | ((uint32_t)(imm5 & 31u) << 16) |
+               ((uint32_t)(cond & 15u) << 12) | ((uint32_t)(rn & 31u) << 5) | (nzcv & 15u));
+    }
+
     __device__ __forceinline__ void adds_imm(bool sf, uint8_t rd, uint8_t rn, uint32_t imm12, bool shift12 = false) {
         emit32((sf ? 0xB1000000u : 0x31000000u) | (shift12 ? (1u << 22) : 0u) | ((imm12 & 0xFFFu) << 10) | ((uint32_t)(rn & 31u) << 5) | (rd & 31u));
     }

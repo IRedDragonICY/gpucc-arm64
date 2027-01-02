@@ -2974,6 +2974,89 @@ __device__ __noinline__ uint32_t try_emit_3addr_arm64(
     return 0u;
 }
 
+
+__device__ __noinline__ uint32_t try_emit_ccmp_arm64(
+    uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a)
+{
+    // Wave 46: Fuse short-circuit OR/AND branch chains with shared target T:
+    //   JCC cc1, T; CMP/TEST <op>; JCC cc2, T
+    // -> CCMP/CCMN <op>, #nzcv_true(cc2), (cc1 ^ 1); B.cc2 T
+    if (i + 2u >= c_e) return 0u;
+    const IrOp& o0 = ops[i];
+    const IrOp& o1 = ops[i + 1u];
+    const IrOp& o2 = ops[i + 2u];
+    if (o0.op != IR_JCC || o2.op != IR_JCC) return 0u;
+    if ((o0.flags & 0x30u) != 0u || (o1.flags & 0x31u) != 0u || (o2.flags & 0x31u) != 0u) return 0u;
+    if (o0.imm != o2.imm) return 0u;
+    uint32_t tgt = (uint32_t)o2.imm;
+    if (tgt >= n) return 0u;
+    uint32_t after = i + 3u;
+    while (after < n && ops[after].op == IR_NOP) after++;
+    if (after < n && (ops[after].op == IR_JCC || ops[after].op == IR_SETCC)) return 0u;
+    // Be conservative: ensure target doesn't immediately read flags
+    uint32_t t_after = tgt;
+    while (t_after < n && ops[t_after].op == IR_NOP) t_after++;
+    if (t_after < n && (ops[t_after].op == IR_JCC || ops[t_after].op == IR_SETCC)) return 0u;
+
+    uint8_t c1 = x64_cc_to_a64(o0.r1);
+    uint8_t c2 = x64_cc_to_a64(o2.r1);
+    if (c1 > 13u || c2 > 13u || c1 == 6u || c1 == 7u || c2 == 6u || c2 == 7u) return 0u;
+
+    // Guaranteed NZCV (N=3, Z=2, C=1, V=0) that makes condition c2 evaluate TRUE
+    uint8_t nzcv = 0xFFu;
+    switch (c2) {
+        case 0:  nzcv = 0x4u; break; // EQ: Z=1
+        case 1:  nzcv = 0x0u; break; // NE: Z=0
+        case 2:  nzcv = 0x2u; break; // CS/HS: C=1
+        case 3:  nzcv = 0x0u; break; // CC/LO: C=0
+        case 4:  nzcv = 0x8u; break; // MI: N=1
+        case 5:  nzcv = 0x0u; break; // PL: N=0
+        case 8:  nzcv = 0x2u; break; // HI: C=1, Z=0
+        case 9:  nzcv = 0x4u; break; // LS: Z=1
+        case 10: nzcv = 0x0u; break; // GE: N==V
+        case 11: nzcv = 0x8u; break; // LT: N!=V
+        case 12: nzcv = 0x0u; break; // GT: Z=0, N==V
+        case 13: nzcv = 0x4u; break; // LE: Z=1
+        default: return 0u;
+    }
+    uint8_t inv_c1 = c1 ^ 1u;
+    uint8_t op1 = o1.op;
+    if (op1 == IR_CMP_RR64 || op1 == IR_CMP_RR32) {
+        uint8_t rn = x64_to_a64_reg(o1.r1);
+        uint8_t rm = x64_to_a64_reg(o1.r2);
+        if (rn == A64_SP || rm == A64_SP) return 0u;
+        a.ccmp_rr(op1 == IR_CMP_RR64, rn, rm, nzcv, inv_c1);
+        a.b_cond(c2, 0);
+        return 3u;
+    }
+    if (op1 == IR_CMP_RI64 || op1 == IR_CMP_RI32) {
+        uint8_t rn = x64_to_a64_reg(o1.r1);
+        if (rn == A64_SP) return 0u;
+        int32_t simm = (int32_t)(int64_t)o1.imm;
+        if (simm >= 0 && simm <= 31) {
+            a.ccmp_imm(op1 == IR_CMP_RI64, rn, (uint8_t)simm, nzcv, inv_c1);
+            a.b_cond(c2, 0);
+            return 3u;
+        }
+        if (simm < 0 && simm >= -31) {
+            a.ccmn_imm(op1 == IR_CMP_RI64, rn, (uint8_t)(-simm), nzcv, inv_c1);
+            a.b_cond(c2, 0);
+            return 3u;
+        }
+        return 0u;
+    }
+    if ((op1 == IR_TEST_RR64 || op1 == IR_TEST_RR32) && (o1.r1 & 15u) == (o1.r2 & 15u)) {
+        // cmp rn, #0 produces identical N, Z, V flags as test rn, rn (differs only in C flag)
+        if (c2 == 2u || c2 == 3u || c2 == 8u || c2 == 9u) return 0u;
+        uint8_t rn = x64_to_a64_reg(o1.r1);
+        if (rn == A64_SP) return 0u;
+        a.ccmp_imm(op1 == IR_TEST_RR64, rn, 0u, nzcv, inv_c1);
+        a.b_cond(c2, 0);
+        return 3u;
+    }
+    return 0u;
+}
+
 __device__ __forceinline__ bool try_emit_cbz_arm64(
     uint32_t i, uint32_t c_e, uint32_t n, const IrOp* __restrict__ ops, Arm64Asm& a)
 {
@@ -6046,6 +6129,8 @@ __device__ inline void lower_arm64_warp(
         uint32_t lim_e = def_ext.next_use(i, c_e);
         uint32_t c_csel = try_emit_csel_arm64(i, lim_e, n, ops, sizer, &ext);
         if (c_csel > 0u) { last_stk.clear(); i += c_csel - 1u; continue; }
+        uint32_t c_ccmp = try_emit_ccmp_arm64(i, lim_e, n, ops, sizer);
+        if (c_ccmp > 0u) { last_stk.clear(); i += c_ccmp - 1u; continue; }
         uint32_t c_tbz = try_emit_tbz_arm64(i, lim_e, n, ops, sizer);
         if (c_tbz > 0u) { last_stk.clear(); i += c_tbz - 1u; continue; }
         uint32_t c_scbz = try_emit_sxtw_cbz_arm64(i, lim_e, n, ops, sizer);
@@ -6130,6 +6215,15 @@ __device__ inline void lower_arm64_warp(
             last_stk.clear();
             for (uint32_t k = 0u; k < c_csel; k++) ir_pos[i + k] = start_pos | 0x80000000u;
             i += c_csel - 1u;
+            continue;
+        }
+        uint32_t c_ccmp = try_emit_ccmp_arm64(i, lim_e, n, ops, a);
+        if (c_ccmp > 0u) {
+            last_stk.clear();
+            ir_pos[i] = start_pos | 0x80000000u;
+            ir_pos[i + 1u] = start_pos;
+            ir_pos[i + 2u] = a.pos - 4u;
+            i += c_ccmp - 1u;
             continue;
         }
         uint32_t c_tbz = try_emit_tbz_arm64(i, lim_e, n, ops, a);
