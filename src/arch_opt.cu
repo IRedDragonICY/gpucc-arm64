@@ -6914,7 +6914,7 @@ __device__ __forceinline__ bool can_inline_callee(
         uint8_t op = o.op;
         if ((o.flags & 0x30u) != 0u) return false;
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_CLABEL ||
-            op == IR_RAW_BYTES || op == IR_UD2 || op == IR_CALL_R64 ||
+            op == IR_RAW_BYTES || op == IR_UD2 ||
             op == IR_REP_MOVSB || op == IR_REP_STOSB || op == IR_PROLOGUE_SUB_RSP ||
             is_sw_jt_op(op))
             return false;

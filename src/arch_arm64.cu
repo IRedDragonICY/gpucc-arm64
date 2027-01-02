@@ -2981,10 +2981,12 @@ __device__ __forceinline__ bool try_emit_cbz_arm64(
     const IrOp& o0 = ops[i];
     const IrOp& o1 = ops[i + 1u];
     if (o1.op != IR_JCC || (o1.flags & 1u) != 0u) return false;
-    if (o1.r1 != 0x4u && o1.r1 != 0x5u) return false; // JE / JNE only
+    bool is_eq_ne = (o1.r1 == 0x4u || o1.r1 == 0x5u);
+    bool is_lt_ge = (o1.r1 == CC_L || o1.r1 == CC_GE); // Wave 45: sign-bit TBZ/TBNZ #31/#63
+    if (!is_eq_ne && !is_lt_ge) return false;
     uint32_t tgt = (uint32_t)o1.imm;
     uint32_t dist = (tgt > i) ? (tgt - i) : (i - tgt);
-    if (dist > 32000u) return false; // guaranteed within ±1 MiB imm19
+    if (is_eq_ne ? (dist > 32000u) : (dist > 1200u)) return false;
     // Ensure flags are not read by the immediately following instruction
     uint32_t after = i + 2u;
     while (after < n && ops[after].op == IR_NOP) after++;
@@ -3002,8 +3004,10 @@ __device__ __forceinline__ bool try_emit_cbz_arm64(
         return false;
     }
     if (rt == A64_SP) return false;
-    if (o1.r1 == 0x4u) a.cbz(is64, rt, 0);
-    else               a.cbnz(is64, rt, 0);
+    if (o1.r1 == 0x4u)      a.cbz(is64, rt, 0);
+    else if (o1.r1 == 0x5u) a.cbnz(is64, rt, 0);
+    else if (o1.r1 == CC_L) a.tbnz(rt, is64 ? 63u : 31u, 0);
+    else                    a.tbz(rt, is64 ? 63u : 31u, 0);
     return true;
 }
 
@@ -4924,6 +4928,39 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
         }
     }
 
+    // Wave 45 symmetric 5-op Branchless Else-Side ALU+CSEL:
+    //   JCC cc, i+3; MOV/ZERO dst, then_src; JMP i+5; MOV_RR dst, a; <ALU3 dst, ...>
+    // -> 2 branchless insns: ALU3 A64_IP0, xa, xm; CSEL xdst, A64_IP0, xthen, cc
+    if (i + 4u < c_e && tgt == i + 3u && (ops[i + 3u].flags & 5u) == 5u &&
+        (ops[i + 1u].flags & 1u) == 0u && (ops[i + 2u].flags & 1u) == 0u && (ops[i + 4u].flags & 1u) == 0u) {
+        const IrOp& o1 = ops[i + 1u];
+        const IrOp& o2 = ops[i + 2u];
+        const IrOp& o3 = ops[i + 3u];
+        const IrOp& o4 = ops[i + 4u];
+        if (o2.op == IR_JMP && (uint32_t)o2.imm == i + 5u &&
+            (o3.op == IR_MOV_RR64 || o3.op == IR_MOV_RR32)) {
+            bool alu64 = false, alu_r2 = false, alu_cl = false;
+            bool is64_t = false; uint8_t rd_t = 0, rs_t = 0;
+            if (a64_is_alu3_op(o4.op, alu64, alu_r2, alu_cl) &&
+                (o3.r1 & 15u) == (o4.r1 & 15u) &&
+                (o3.op == IR_MOV_RR64 || !alu64) &&
+                a64_extract_mov_or_zero(o1, ext, is64_t, rd_t, rs_t) &&
+                rd_t == x64_to_a64_reg(o3.r1) && (alu64 == is64_t || (rs_t == 31u && alu64))) {
+                bool imm_ok = !((o4.op == IR_ADD_RI64 || o4.op == IR_SUB_RI64 ||
+                                 o4.op == IR_ADD_RI32 || o4.op == IR_SUB_RI32)) ||
+                              ((int32_t)(int64_t)o4.imm > -4096 && (int32_t)(int64_t)o4.imm < 4096);
+                uint8_t xa = x64_to_a64_reg(o3.r2);
+                uint8_t xm = alu_r2 ? (((o4.r2 & 15u) == (o3.r1 & 15u)) ? xa : x64_to_a64_reg(o4.r2))
+                                    : (alu_cl ? ((RCX == (o3.r1 & 15u)) ? xa : x64_to_a64_reg(RCX)) : 0u);
+                if (imm_ok && xa != A64_SP && ((!alu_r2 && !alu_cl) || xm != A64_SP)) {
+                    a64_emit_alu3(o4, A64_IP0, xa, xm, a);
+                    a.csel(alu64, rd_t, A64_IP0, rs_t, cond);
+                    return 5u;
+                }
+            }
+        }
+    }
+
     // 4-op CSEL / CSNEG: JCC cc, i+3; <then>; JMP i+4; <else>
     if (i + 3u < c_e && tgt == i + 3u && (ops[i + 3u].flags & 5u) == 5u &&
         (ops[i + 1u].flags & 1u) == 0u && (ops[i + 2u].flags & 1u) == 0u) {
@@ -4945,14 +4982,21 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
                     return 4u;
                 }
             }
-            // 4-op CSET: JCC cc, i+3; MOV dst, 1; JMP i+4; MOV dst, 0 (or swapped 0/1)
-            if ((o1.op == IR_MOV_RI32 || o1.op == IR_MOV_RI64) &&
-                (o3.op == IR_MOV_RI32 || o3.op == IR_MOV_RI64) &&
-                (o1.r1 & 15u) == (o3.r1 & 15u)) {
-                uint8_t rd = x64_to_a64_reg(o1.r1);
-                if (rd != A64_SP) {
-                    if (o1.imm == 1ULL && o3.imm == 0ULL) { a.cset(rd, cond ^ 1u); return 4u; }
-                    if (o1.imm == 0ULL && o3.imm == 1ULL) { a.cset(rd, cond);      return 4u; }
+            // 4-op CSET: JCC cc, i+3; MOV dst, 1; JMP i+4; MOV/XOR dst, 0 (or swapped 0/1)
+            {
+                auto is_const0 = [](const IrOp& x) -> bool {
+                    return ((x.op == IR_MOV_RI32 || x.op == IR_MOV_RI64) && x.imm == 0ULL) ||
+                           ((x.op == IR_XOR_RR32 || x.op == IR_XOR_RR64) && (x.r1 & 15u) == (x.r2 & 15u));
+                };
+                auto is_const1 = [](const IrOp& x) -> bool {
+                    return (x.op == IR_MOV_RI32 || x.op == IR_MOV_RI64) && x.imm == 1ULL;
+                };
+                if ((o1.r1 & 15u) == (o3.r1 & 15u)) {
+                    uint8_t rd = x64_to_a64_reg(o1.r1);
+                    if (rd != A64_SP) {
+                        if (is_const1(o1) && is_const0(o3)) { a.cset(rd, cond ^ 1u); return 4u; }
+                        if (is_const0(o1) && is_const1(o3)) { a.cset(rd, cond);      return 4u; }
+                    }
                 }
             }
             // 4-op CSEL: JCC cc, i+3; MOV/ZERO dst, then; JMP i+4; MOV/ZERO dst, else
@@ -5085,6 +5129,30 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
                     }
                 }
             }
+            // Wave 45: 4-op 2-sided ALU3 diamond: JCC cc, i+3; <ALU3_1 dst>; JMP i+4; <ALU3_2 dst>
+            if (!ok_t && !ok_e && (o1.r1 & 15u) == (o3.r1 & 15u)) {
+                bool a64_1 = false, r2_1 = false, cl_1 = false;
+                bool a64_2 = false, r2_2 = false, cl_2 = false;
+                bool no_logic_imm2 = (o3.op != IR_AND_RI64 && o3.op != IR_OR_RI64 && o3.op != IR_XOR_RI64 &&
+                                      o3.op != IR_AND_RI32 && o3.op != IR_OR_RI32 && o3.op != IR_XOR_RI32);
+                if (no_logic_imm2 && a64_is_alu3_op(o1.op, a64_1, r2_1, cl_1) &&
+                    a64_is_alu3_op(o3.op, a64_2, r2_2, cl_2) && a64_1 == a64_2) {
+                    bool iok1 = !((o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64 || o1.op == IR_ADD_RI32 || o1.op == IR_SUB_RI32)) ||
+                                ((int32_t)(int64_t)o1.imm > -4096 && (int32_t)(int64_t)o1.imm < 4096);
+                    bool iok2 = !((o3.op == IR_ADD_RI64 || o3.op == IR_SUB_RI64 || o3.op == IR_ADD_RI32 || o3.op == IR_SUB_RI32)) ||
+                                ((int32_t)(int64_t)o3.imm > -4096 && (int32_t)(int64_t)o3.imm < 4096);
+                    uint8_t rd  = x64_to_a64_reg(o1.r1);
+                    uint8_t xm1 = r2_1 ? x64_to_a64_reg(o1.r2) : (cl_1 ? x64_to_a64_reg(RCX) : 0u);
+                    uint8_t xm2 = r2_2 ? x64_to_a64_reg(o3.r2) : (cl_2 ? x64_to_a64_reg(RCX) : 0u);
+                    if (iok1 && iok2 && rd != A64_SP &&
+                        ((!r2_1 && !cl_1) || xm1 != A64_SP) && ((!r2_2 && !cl_2) || xm2 != A64_SP)) {
+                        a64_emit_alu3(o1, A64_IP0, rd, xm1, a);
+                        a64_emit_alu3(o3, A64_IP1, rd, xm2, a);
+                        a.csel(a64_1, rd, A64_IP1, A64_IP0, cond);
+                        return 4u;
+                    }
+                }
+            }
         }
     }
 
@@ -5109,6 +5177,33 @@ __device__ __noinline__ uint32_t try_emit_csel_arm64(
             } else if (o1.op == IR_NOT64 || o1.op == IR_NOT32) {
                 uint8_t rd = x64_to_a64_reg(o1.r1);
                 if (rd != A64_SP) { a.csinv(o1.op == IR_NOT64, rd, rd, rd, cond); return 2u; }
+            } else if (o1.op == IR_MOV_RI64 || o1.op == IR_MOV_RI32) {
+                // Wave 45: 2-op half-diamond 1-insn imm: if (!cond) rd = imm -> mov ip0, #imm; csel rd, rd, ip0, cond
+                uint8_t rd = x64_to_a64_reg(o1.r1);
+                uint64_t v = (o1.op == IR_MOV_RI32) ? (uint64_t)(uint32_t)o1.imm : o1.imm;
+                bool fits = (v <= 0xFFFFULL) || ((o1.op == IR_MOV_RI64) ? (~v <= 0xFFFFULL) : (((~v) & 0xFFFFFFFFULL) <= 0xFFFFULL));
+                if (rd != A64_SP && fits) {
+                    bool use64 = (o1.op == IR_MOV_RI64);
+                    if (use64) a.mov_imm64(A64_IP0, v);
+                    else       a.mov_imm32(A64_IP0, (uint32_t)v);
+                    a.csel(use64, rd, rd, A64_IP0, cond);
+                    return 2u;
+                }
+            } else {
+                // Wave 45: 2-op half-diamond general ALU3: if (!cond) rd op= y -> alu3 ip0, rd, y; csel rd, rd, ip0, cond
+                bool alu64 = false, alu_r2 = false, alu_cl = false;
+                if (a64_is_alu3_op(o1.op, alu64, alu_r2, alu_cl)) {
+                    bool imm_ok = !((o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64 ||
+                                     o1.op == IR_ADD_RI32 || o1.op == IR_SUB_RI32)) ||
+                                  ((int32_t)(int64_t)o1.imm > -4096 && (int32_t)(int64_t)o1.imm < 4096);
+                    uint8_t rd = x64_to_a64_reg(o1.r1);
+                    uint8_t xm = alu_r2 ? x64_to_a64_reg(o1.r2) : (alu_cl ? x64_to_a64_reg(RCX) : 0u);
+                    if (imm_ok && rd != A64_SP && ((!alu_r2 && !alu_cl) || xm != A64_SP)) {
+                        a64_emit_alu3(o1, A64_IP0, rd, xm, a);
+                        a.csel(alu64, rd, rd, A64_IP0, cond);
+                        return 2u;
+                    }
+                }
             }
         }
     }
